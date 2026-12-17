@@ -19,6 +19,7 @@ private IMAGE_SCN_ALIGN_16BYTES : U32 = 0x00500000
 private IMAGE_SCN_MEM_EXECUTE : U32 = 0x20000000
 private IMAGE_SCN_MEM_READ : U32 = 0x40000000
 private IMAGE_SCN_MEM_WRITE : U32 = 0x80000000
+private IMAGE_SCN_LNK_NRELOC_OVFL : U32 = 0x01000000
 
 private IMAGE_SYM_CLASS_EXTERNAL : U8 = 2
 private IMAGE_SYM_CLASS_STATIC : U8 = 3
@@ -194,12 +195,23 @@ public emitCoff64 = fun
                     ri_a <- ri_a + 1
 
         ;; Emit 10-byte COFF relocation records for this section.
+        ;; PE/COFF requires `IMAGE_SCN_LNK_NRELOC_OVFL` (`0x01000000`), `NumberOfRelocations = 0xFFFF`,
+        ;; and a leading header record `{ VirtualAddress = rels.len + 1, SymbolTableIndex = 0, Type = 0 }`
+        ;; whenever a section has 65,535 or more relocations.
         rels = s.relocs.slice ()
         rel_ptr = local U32 0
         rel_cnt = local U16 0
+        sec_chars = local coffSecChars s.kind s.align
         when rels.len > 0.
             rel_ptr <- /instr/castWrap U32 (padAlign out 4)
-            rel_cnt <- /instr/castWrap U16 rels.len
+            if rels.len >= 0xFFFF.
+                rel_cnt <- 0xFFFF
+                sec_chars <- sec_chars bor IMAGE_SCN_LNK_NRELOC_OVFL
+                sec/pushU32 out (/instr/castWrap U32 (rels.len + 1))
+                sec/pushU32 out 0
+                sec/pushU16 out 0
+            else
+                rel_cnt <- /instr/castWrap U16 rels.len
             ri = local USize 0
             while ri < rels.len.
                 rel = rels[ri]
@@ -214,7 +226,7 @@ public emitCoff64 = fun
             .raw_ptr = raw_ptr
             .reloc_ptr = rel_ptr
             .reloc_cnt = rel_cnt
-            .chars = coffSecChars s.kind s.align
+            .chars = sec_chars
         }
         si <- si + 1
 

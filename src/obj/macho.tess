@@ -378,8 +378,11 @@ public emitMachO64 = fun
     sec/pushU32 @hdr MH_OBJECT
     sec/pushU32 @hdr 4
     sec/pushU32 @hdr sizeofcmds
-    ;; Leave MH_SUBSECTIONS_VIA_SYMBOLS unset so local jump-table labels remain intact across sections.
-    sec/pushU32 @hdr 0
+    ;; Enable `MH_SUBSECTIONS_VIA_SYMBOLS` on AArch64 so `ld64` splits `__text` at per-function atoms
+    ;; and can insert ARM64 branch islands when `__text` exceeds the +/-128 MiB `arm64_b26` range.
+    ;; Keep it unset on x86_64 where jump tables use `pc32` relocations targeting `.text`.
+    mh_flags : U32 = if obj.target.arch == .aarch64. MH_SUBSECTIONS_VIA_SYMBOLS else 0
+    sec/pushU32 @hdr mh_flags
     sec/pushU32 @hdr 0
 
     ;; LC_SEGMENT_64 (72 bytes + n_secs * 80 bytes)

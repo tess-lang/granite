@@ -1406,7 +1406,7 @@ private emitCtrlMetaInst = fun
             jt_off = ro.alignTo 4 0
             jt_nm = local (/mem/ArrayList R U8).empty
             defer jt_nm.deinit ()
-            jt_nm.appendSlice (if ectx.is_darwin. "Ljt_" else ".Ljt_")
+            jt_nm.appendSlice (if ectx.is_darwin. "l_jt_" else ".Ljt_")
             buf_n = local [U8 0] ** 20
             jt_nm.appendSlice (/str/formatUInt (@buf_n)[0 ..< 20] (U64 ectx.func_sym_idx) catch unreachable)
             jt_nm.append (U8 '_')
@@ -1508,7 +1508,8 @@ public emitModuleWithPipeline = fun
     /mem/Alloc R
     /ctrl/Err
 ].
-    text_idx = obj.getOrCreateSection ".text" .text 16
+    text_idx = local obj.getOrCreateSection ".text" .text 16
+    text_chunk_idx = local U32 0
     rodata_idx = obj.getOrCreateSection ".rodata" .rodata 16
     is_pic = tgt/isPic mod.target
     is_darwin = mod.target.os == .macos
@@ -1597,6 +1598,17 @@ public emitModuleWithPipeline = fun
 
         alloc = local ra/allocateWithCfg R f bank_cfg @cinfo
         defer alloc.deinit ()
+
+        ;; On ELF AArch64, split `.text` into <= 32 MiB chunk sections so `ld`/`lld` can
+        ;; insert ARM64 branch-island veneers between input sections when total code > 128 MiB.
+        when not is_darwin and (obj.getSectionPtr text_idx).bytes.len () >= 33_554_432.
+            text_chunk_idx <- text_chunk_idx + 1
+            cnm = local (/mem/ArrayList R U8).empty
+            defer cnm.deinit ()
+            cnm.appendSlice ".text."
+            cbuf = local [U8 0] ** 20
+            cnm.appendSlice (/str/formatUInt (@cbuf)[0 ..< 20] (U64 text_chunk_idx) catch unreachable)
+            text_idx <- obj.getOrCreateSection (cnm.slice ()) .text 16
 
         ectx = local (EmitCtx R){
             .text_sec_idx = text_idx
@@ -1981,22 +1993,18 @@ public disassembleObj = fun
     /mem/Alloc R
     /ctrl/Err
 ].
-    text_idx = local U32 0xFFFFFFFF
-    si = local USize 0
-    while si < obj.sections.len ().
-        when obj.sections[si].kind == .text.
-            text_idx <- /instr/castWrap U32 si
-            break
-        si <- si + 1
-    when text_idx == 0xFFFFFFFF. return
-    text = (obj.getSectionPtr text_idx).bytes.slice ()
-
     line_buf = local [U8 0] ** 128
     hex_buf = local [U8 0] ** 20
     sym_i = local USize 0
     while sym_i < obj.syms.len ().
         s = obj.syms[sym_i]
-        when s.kind == .func and s.sec_idx == text_idx and s.size > 0.
+        when
+            s.kind == .func
+            s.sec_idx != 0xFFFFFFFF
+            s.size > 0
+            obj.sections[USize s.sec_idx].kind == .text
+        .
+            text = (obj.getSectionPtr s.sec_idx).bytes.slice ()
             out.appendSlice (obj.symName (/instr/castWrap U32 sym_i))
             out.appendSlice ":\n"
             base_off = /instr/castWrap USize s.offset

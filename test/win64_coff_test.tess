@@ -7,8 +7,10 @@ ids = ~/ir/ids
 m = ~/ir/module
 bld = ~/ir/builder
 comp = ~/compile
+sec = ~/obj/section
+coff = ~/obj/coff
 
-private test_heap = shared (array 1048576 U8) undefined
+private test_heap = shared (array 6291456 U8) undefined
 
 private withHeap = fun body: fun () -> () with [
     /mem/Alloc 'Shared
@@ -17,11 +19,14 @@ private withHeap = fun body: fun () -> () with [
 ] -> ()
     with [/mem/ReadWrite 'Shared, /ctrl/Err].
         fl = local (/mem/FreeListAllocator 'Shared).empty
-        t/expect. fl.initSlice test_heap[0 ..< 1048576]
+        t/expect. fl.initSlice test_heap[0 ..< 6291456]
         fl.run body
 
 private readU16Le = fun bs: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
     U16 bs[off] bor (U16 bs[off + 1] bshl 8)
+
+private readU32Le = fun bs: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    U32 bs[off] bor (U32 bs[off + 1] bshl 8) bor (U32 bs[off + 2] bshl 16) bor (U32 bs[off + 3] bshl 24)
 
 private buildWin64Sample = fun R: Region -> m/Module R
     with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
@@ -123,3 +128,54 @@ test aarch64_windows_coff_machine_header = fun () -> () with [
         bs = co.obj_bytes.slice ()
         t/expectEqual (U16 0xAA64) (readU16Le bs 0)
         t/expect. /str/contains bs "arm_win_add"
+
+test coff_extended_relocations_overflow_header = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
+        obj = local (sec/ObjFile 'Shared).init target
+        defer obj.deinit ()
+
+        text_idx = obj.getOrCreateSection ".text" .text 16
+        sym_idx = obj.getOrAddSym "ext_target" .func .import false
+        text = obj.getSectionPtr text_idx
+        text.bytes.append 0xE8
+        text.bytes.append 0
+        text.bytes.append 0
+        text.bytes.append 0
+        text.bytes.append 0
+
+        n_rels = USize 65536
+        text.relocs.ensureCapacity n_rels
+        ri = local USize 0
+        while ri < n_rels.
+            text.relocs.append sec/ObjReloc{
+                .offset = 1
+                .sym_idx = sym_idx
+                .addend = -4
+                .kind = .plt32
+            }
+            ri <- ri + 1
+
+        out = local (/mem/ArrayList 'Shared U8).empty
+        defer out.deinit ()
+        coff/emitCoff64 'Shared @obj @out
+        bs = out.slice ()
+
+        ;; Section header 0 starts at offset 20:
+        ;;   +24 PointerToRelocations (U32), +32 NumberOfRelocations (U16), +36 Characteristics (U32).
+        reloc_ptr = USize (readU32Le bs 44)
+        reloc_cnt = readU16Le bs 52
+        chars = readU32Le bs 56
+        t/expectEqual (U16 0xFFFF) reloc_cnt
+        t/expect. chars band 0x01000000 != 0
+        ;; Leading extended relocation record holds total count (`n_rels + 1`), sym=0, type=0.
+        t/expectEqual (U32 65537) (readU32Le bs reloc_ptr)
+        t/expectEqual (U32 0) (readU32Le bs (reloc_ptr + 4))
+        t/expectEqual (U16 0) (readU16Le bs (reloc_ptr + 8))
+        ;; First real relocation immediately follows at `reloc_ptr + 10`.
+        t/expectEqual (U32 1) (readU32Le bs (reloc_ptr + 10))
+        t/expectEqual sym_idx (readU32Le bs (reloc_ptr + 14))
+        t/expectEqual (U16 0x0004) (readU16Le bs (reloc_ptr + 18))

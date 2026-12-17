@@ -128,12 +128,14 @@ test aarch64_macho64_emit_and_header = fun () -> () with [/mem/ReadWrite 'Shared
         t/expect. c1.isOk ()
 
         bs = c1.obj_bytes.slice ()
-        ;; Mach-O 64 magic `0xFEEDFACF`, CPU_TYPE_ARM64 `0x0100000C`, MH_OBJECT `1`, 4 load commands.
+        ;; Mach-O 64 magic `0xFEEDFACF`, CPU_TYPE_ARM64 `0x0100000C`, MH_OBJECT `1`, 4 load commands,
+        ;; and `MH_SUBSECTIONS_VIA_SYMBOLS` (`0x2000`) so `ld64` splits atoms and inserts ARM64 branch islands.
         t/expect. bs.len >= 128
         t/expectEqual (U32 0xFEEDFACF) (readU32Le bs 0)
         t/expectEqual (U32 0x0100000C) (readU32Le bs 4)
         t/expectEqual (U32 1) (readU32Le bs 12)
         t/expectEqual (U32 4) (readU32Le bs 16)
+        t/expectEqual (U32 0x2000) (readU32Le bs 24)
         ;; Leading underscore Darwin symbol prefix in string table.
         t/expect. /str/contains bs "_arm_kernel"
         t/expect. /str/contains bs "_ext_sink"
@@ -162,6 +164,7 @@ test x86_64_macho64_emit_and_header = fun () -> () with [/mem/ReadWrite 'Shared,
         t/expectEqual (U32 0xFEEDFACF) (readU32Le bs 0)
         t/expectEqual (U32 0x01000007) (readU32Le bs 4)
         t/expectEqual (U32 1) (readU32Le bs 12)
+        t/expectEqual (U32 0) (readU32Le bs 24)
         t/expect. /str/contains bs "_mac_add"
 
 test aarch64_large_frame_spill_load_preserves_scratch_gpr0 = fun () -> () with [
