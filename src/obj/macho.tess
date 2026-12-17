@@ -67,17 +67,19 @@ private machoSegName = fun kind: sec/SectionKind -> ptr 'Constant slice U8.
         .text | .rodata | .eh_frame | .custom_ro => "__TEXT"
         _ => "__DATA"
 
-private machoSectName = fun kind: sec/SectionKind -> ptr 'Constant slice U8.
-    match kind.
-        .text => "__text"
-        .rodata => "__const"
-        .data => "__data"
-        .bss => "__bss"
-        .tdata => "__thread_data"
-        .tbss => "__thread_bss"
-        .eh_frame => "__eh_frame"
-        .custom_ro => "__tess_meta"
-        _ => "__tess_data"
+private machoSectName = fun kind: sec/SectionKind, name: ptr $Rn slice U8 -> ptr 'Constant slice U8
+    with [/mem/Read Rn].
+        when /str/eql name ".data.rel.ro". return "__const"
+        match kind.
+            .text => "__text"
+            .rodata => "__const"
+            .data => "__data"
+            .bss => "__bss"
+            .tdata => "__thread_data"
+            .tbss => "__thread_bss"
+            .eh_frame => "__eh_frame"
+            .custom_ro => "__tess_meta"
+            _ => "__tess_data"
 
 private machoSecFlags = fun kind: sec/SectionKind -> U32.
     match kind.
@@ -90,7 +92,8 @@ private machoSecFlags = fun kind: sec/SectionKind -> U32.
 private addMachoStr = fun tab: ptr $Rt (/mem/ArrayList $R U8), s: ptr $Rs slice U8, add_underscore: Bool -> U32
     with [/mem/Read Rs, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         off = /instr/castWrap U32 (tab.len ())
-        when add_underscore and (s.len == 0 or (s[0] != U8 '.' and s[0] != U8 '_')).
+        ;; Mach-O prefixes every external C/Tess symbol with `_`, even when the symbol name already begins with `_`.
+        when add_underscore and (s.len == 0 or s[0] != U8 '.').
             tab.append (U8 '_')
         tab.appendSlice s
         tab.append 0
@@ -140,7 +143,7 @@ private appendMachoReloc = fun
             .arm64_tlsle_lo12 => 9
             _ => 0
         pcrel : U32 = match rel.kind.
-            .arm64_call26 | .arm64_jump26 | .arm64_adr_prel_pg_hi21 | .arm64_adr_got_page => 1
+            .arm64_call26 | .arm64_jump26 | .arm64_adr_prel_pg_hi21 | .arm64_adr_got_page | .arm64_tlsle_hi12 => 1
             _ => 0
         len_log2 : U32 = if rel.kind == .abs64. 3 else 2
         sec/pushU32 out (/instr/castWrap U32 rel.offset)
@@ -192,7 +195,7 @@ public emitMachO64 = fun
         sz = s.size ()
         is_zf = s.kind == .bss or s.kind == .tbss
         m_secs.append MachoSecInfo{
-            .sectname = copyFixed16 (machoSectName s.kind)
+            .sectname = copyFixed16 (machoSectName s.kind (obj.sectionName (/instr/castWrap U32 si0)))
             .segname = copyFixed16 (machoSegName s.kind)
             .vm_addr = vm_cur
             .size = sz
@@ -221,8 +224,15 @@ public emitMachO64 = fun
         out.append 0
         z0 <- z0 + 1
 
-    ;; Emit section raw payloads (non-zerofill sections), starting at max section alignment (16).
-    seg_fileoff = padAlign out 16
+    ;; Emit section raw payloads (non-zerofill sections), aligned to max section alignment.
+    max_sec_al = local USize 16
+    si_al = local USize 0
+    while si_al < n_secs.
+        s_al = obj.getSectionPtr (/instr/castWrap U32 si_al)
+        al_v = USize s_al.align
+        when al_v > max_sec_al. max_sec_al <- al_v
+        si_al <- si_al + 1
+    seg_fileoff = padAlign out max_sec_al
     si1 = local USize 0
     while si1 < n_secs.
         ms = m_secs.getPtr si1 catch unreachable
@@ -232,6 +242,22 @@ public emitMachO64 = fun
             foff = padAlign out al
             ms.file_off <- /instr/castWrap U32 foff
             out.appendSlice (s.bytes.slice ())
+            ;; Mach-O stores `.abs64` (`UNSIGNED`) addends in-place inside the section payload.
+            srels = s.relocs.slice ()
+            sri = local USize 0
+            while sri < srels.len.
+                sr = srels[sri]
+                when sr.kind == .abs64 and sr.addend != 0.
+                    patch_pos = foff + /instr/castWrap USize sr.offset
+                    when patch_pos + 8 <= out.len ().
+                        out_sl = out.slice ()
+                        existing = U64 out_sl[patch_pos] bor (U64 out_sl[patch_pos + 1] bshl 8) bor (U64 out_sl[patch_pos + 2] bshl 16) bor (U64 out_sl[patch_pos + 3] bshl 24) bor (U64 out_sl[patch_pos + 4] bshl 32) bor (U64 out_sl[patch_pos + 5] bshl 40) bor (U64 out_sl[patch_pos + 6] bshl 48) bor (U64 out_sl[patch_pos + 7] bshl 56)
+                        patched = /instr/addWrap U64 existing (/refl/bitCast U64 sr.addend)
+                        bi = local USize 0
+                        while bi < 8.
+                            out_sl[patch_pos + bi] <- /instr/castWrap U8 ((patched bshr (bi * 8)) band 0xFF)
+                            bi <- bi + 1
+                sri <- sri + 1
         si1 <- si1 + 1
     seg_filesize = U64 (out.len () - seg_fileoff)
     seg_vmsize = if seg_filesize > vm_cur. seg_filesize else vm_cur
@@ -352,7 +378,8 @@ public emitMachO64 = fun
     sec/pushU32 @hdr MH_OBJECT
     sec/pushU32 @hdr 4
     sec/pushU32 @hdr sizeofcmds
-    sec/pushU32 @hdr MH_SUBSECTIONS_VIA_SYMBOLS
+    ;; Leave MH_SUBSECTIONS_VIA_SYMBOLS unset so local jump-table labels remain intact across sections.
+    sec/pushU32 @hdr 0
     sec/pushU32 @hdr 0
 
     ;; LC_SEGMENT_64 (72 bytes + n_secs * 80 bytes)

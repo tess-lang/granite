@@ -146,11 +146,12 @@ public emitEhFrame = fun
                     appendCfaOffsetReg @eh.bytes fc.saved_dwarf_reg[si] (U64 (fc.saved_cfa_off[si] / 8))
                     si <- si + 1
         else
-            ;; AArch64 standard prologue (`stp x29, x30, [sp, #-frame]! ; mov x29, sp`)
+            ;; AArch64 standard prologue (`stp x29, x30, [sp, #-16]! ; mov x29, sp`): CFA = x29 + 16.
             when fc.set_fp_end > 0.
                 appendAdvanceLoc @eh.bytes (fc.set_fp_end / 4)
-                eh.bytes.append 0x0D
+                eh.bytes.append 0x0C
                 eh.bytes.append 29
+                eh.bytes.append 16
                 si = local USize 0
                 while si < USize fc.saved_regs_count.
                     appendCfaOffsetReg @eh.bytes fc.saved_dwarf_reg[si] (U64 (fc.saved_cfa_off[si] / 8))

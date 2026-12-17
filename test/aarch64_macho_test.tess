@@ -163,3 +163,98 @@ test x86_64_macho64_emit_and_header = fun () -> () with [/mem/ReadWrite 'Shared,
         t/expectEqual (U32 0x01000007) (readU32Le bs 4)
         t/expectEqual (U32 1) (readU32Le bs 12)
         t/expect. /str/contains bs "_mac_add"
+
+test aarch64_large_frame_spill_load_preserves_scratch_gpr0 = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+        fid = mod.addFunc "large_spill_kernel" .export .aapcs64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+
+        ;; Allocate a >4096-byte stack slot plus >30 simultaneously live values to force deep spill slots.
+        big_slot = b.addStackSlot 4352 16 ids/StrId.invalid
+        entry = b.createBlock ()
+        c0 = b.createBlock ()
+        c1 = b.createBlock ()
+        c2 = b.createBlock ()
+        x = b.addBlockParam entry .i64
+        b.switchTo entry
+        bp = b.slotAddr big_slot 0
+        _ = b.store bp x 0 8
+        vals = local [ids/ValueId.invalid] ** 36
+        i = local USize 0
+        while i < 36.
+            k = b.iconst .i64 (U64 (i + 1))
+            vals[i] <- b.binary .add .i64 x k
+            i <- i + 1
+        acc = local vals[0]
+        j = local USize 1
+        while j < 36.
+            acc <- b.binary .add .i64 acc vals[j]
+            j <- j + 1
+        ;; Exercise br_table with PC-relative `adr` jump table (zero `.rodata` relocs).
+        jts = local [c0, c1, c2]
+        jtid = fp.addJumpTable c2 (@jts)[0 ..< 3]
+        _ = b.brTable x jtid
+
+        b.switchTo c0
+        _ = b.ret acc
+        b.switchTo c1
+        _ = b.ret (b.binary .sub .i64 acc x)
+        b.switchTo c2
+        _ = b.ret (b.load .i64 bp 0 8)
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        dis = co.disasm.slice ()
+        ;; Spill loads into x17 must never use x16 as the effective-address register (would clobber LHS in x16).
+        t/expect. not /str/contains dis "ldr x17, [x16"
+        t/expect. /str/contains dis "adr x17, "
+        t/expect. /str/contains dis "br x16"
+
+test aarch64_macho64_underscore_symbol_and_abs64_addend = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+
+        ;; External C symbol starting with `_` must still receive Mach-O's leading `_` (`__exit`).
+        ext_u = mod.declareSymbol "_exit" .func .import false
+        buf = local [U8 0] ** 16
+        _ = mod.addDataBytes "payload" .internal .rodata 8 (@buf)[0 ..< 16] (/mem/emptySlice 'Shared m/DataReloc)
+        psym = (mod.lookupSymbol "payload") orelse /ctrl/fail 'MissingSym "payload missing"
+        rel_buf = local [U8 0] ** 8
+        rel = local [m/DataReloc{ .offset = 0, .target = psym, .addend = 0x12345678, .kind = .abs64 }]
+        _ = mod.addDataBytes "rel_table" .export .rodata 8 (@rel_buf)[0 ..< 8] (@rel)[0 ..< 1]
+
+        fid = mod.addFunc "call_exit" .export .darwin_aapcs64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i32 }
+        e = b.createBlock ()
+        code = b.addBlockParam e .i32
+        b.switchTo e
+        ca = local [code]
+        _ = b.call .void_ty ext_u (@ca)[0 ..< 1]
+        _ = b.ret null
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        bs = co.obj_bytes.slice ()
+        t/expect. /str/contains bs "__exit"
+        t/expect. /str/contains bs "__DATA"
+        ;; In-place 64-bit little-endian addend 0x12345678 must appear in the emitted Mach-O payload.
+        needle = local [U8 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0]
+        t/expect. /str/contains bs (@needle)[0 ..< 8]
