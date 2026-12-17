@@ -3,7 +3,7 @@
 
 public target = ~/target
 public ir = ~/ir/mod
-public opt = ~/opt/mod
+public \opt = ~/opt/mod
 public regalloc = ~/regalloc/mod
 public obj = ~/obj/mod
 public x86_64 = ~/arch/x86_64/mod

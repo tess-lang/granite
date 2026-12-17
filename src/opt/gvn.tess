@@ -74,111 +74,128 @@ private makeGvnEntry = fun ix: m/Inst, ra: ids/ValueId, rb: ids/ValueId, rc: ids
     e.hash <- hashGvn e
     e
 
+;;; Performs iterative dominator-scoped Global Value Numbering (CSE) on `f` using precomputed `info`.
+;;; Returns the number of redundant instructions eliminated.
+public runGvnWithCfg = fun
+    R: Region
+    f: ptr $Rf (m/Function $Rm)
+    info: ptr $Rc (cfg/CfgInfo $Rcfg)
+-> USize with [
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Rm
+    /mem/Read Rc
+    /mem/Read Rcfg
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    nb = f.blockCount ()
+    when nb == 0 or not f.entry.isValid () or not info.isReachable f.entry. return 0
+
+    dom_children = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
+    defer do
+        ds = dom_children.slice ()
+        di = local USize 0
+        while di < ds.len.
+            ds[di].deinit ()
+            di <- di + 1
+        dom_children.deinit ()
+    dom_children.ensureCapacity nb
+    i0 = local USize 0
+    while i0 < nb.
+        dom_children.append (/mem/ArrayList R ids/BlockId).empty
+        i0 <- i0 + 1
+
+    rpo = info.rpo_order.slice ()
+    ri = local USize 1
+    while ri < rpo.len.
+        b = rpo[ri]
+        p = info.idom[b.toUSize ()]
+        when p.isValid () and p != b.
+            (dom_children.getPtr (p.toUSize ()) catch unreachable).append b
+        ri <- ri + 1
+
+    nv = f.valueCount ()
+    remap = local (/mem/ArrayList R ids/ValueId).empty
+    defer remap.deinit ()
+    remap.ensureCapacity nv
+    v0 = local USize 0
+    while v0 < nv.
+        remap.append ids/ValueId.invalid
+        v0 <- v0 + 1
+    rm_sl = remap.slice ()
+
+    scope = local (/mem/ArrayList R GvnEntry).empty
+    defer scope.deinit ()
+    buckets = local (/mem/HashMap R U64 U32).empty
+    defer buckets.deinit ()
+
+    work = local (/mem/ArrayList R GvnFrame).empty
+    defer work.deinit ()
+    work.append GvnFrame{ .bid = f.entry, .next_child = 0, .saved_len = 0, .entered = false }
+
+    eliminated = local USize 0
+    while work.len () > 0.
+        top_idx = work.len () - 1
+        fr = work.getPtr top_idx catch unreachable
+        bid = fr.bid
+        bidx = bid.toUSize ()
+        unless fr.entered.
+            fr.entered <- true
+            fr.saved_len <- /instr/castWrap U32 (scope.len ())
+
+            cur = local f.blocks[bidx].first
+            while cur.isValid ().
+                ix = f.getInst cur
+                nxt = ix.next
+                when isPureGvnEligible ix.op and ix.res0.isValid ().
+                    ra = resolveRemap rm_sl ix.a
+                    rb = resolveRemap rm_sl ix.b
+                    rc = resolveRemap rm_sl ix.c
+                    cand = local makeGvnEntry ix ra rb rc
+                    found = local ids/ValueId.invalid
+                    head = buckets.get cand.hash orelse U32 0xFFFFFFFF
+                    bi_s = local head
+                    while bi_s != 0xFFFFFFFF.
+                        ent = scope[USize bi_s]
+                        when gvnEql ent cand.
+                            found <- ent.val_id
+                            break
+                        bi_s <- ent.prev_in_bucket
+                    if found.isValid ().
+                        rm_sl[ix.res0.toUSize ()] <- found
+                        f.removeInst cur
+                        eliminated <- eliminated + 1
+                    else
+                        cand.prev_in_bucket <- head
+                        new_idx = /instr/castWrap U32 (scope.len ())
+                        scope.append cand
+                        buckets.put cand.hash new_idx
+                cur <- nxt
+
+        kids = dom_children[bidx].slice ()
+        if USize fr.next_child < kids.len.
+            child_b = kids[USize fr.next_child]
+            fr.next_child <- fr.next_child + 1
+            work.append GvnFrame{ .bid = child_b, .next_child = 0, .saved_len = 0, .entered = false }
+        else
+            sl_mark = USize fr.saved_len
+            while scope.len () > sl_mark.
+                e = scope.pop () orelse break
+                buckets.put e.hash e.prev_in_bucket
+            _ = work.pop ()
+
+    when eliminated > 0.
+        f.applyValueRemap rm_sl
+    eliminated
+
 ;;; Performs iterative dominator-scoped Global Value Numbering (CSE) on `f` in O(n_insts) time.
 ;;; Returns the number of redundant instructions eliminated.
 public runGvn = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
     with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        info = local cfg/analyze R f
+        info = local cfg/analyzeWithOpts R f cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
         defer info.deinit ()
-        nb = f.blockCount ()
-        when nb == 0 or not f.entry.isValid () or not info.isReachable f.entry. return 0
-
-        dom_children = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
-        defer do
-            ds = dom_children.slice ()
-            di = local USize 0
-            while di < ds.len.
-                ds[di].deinit ()
-                di <- di + 1
-            dom_children.deinit ()
-        dom_children.ensureCapacity nb
-        i0 = local USize 0
-        while i0 < nb.
-            dom_children.append (/mem/ArrayList R ids/BlockId).empty
-            i0 <- i0 + 1
-
-        rpo = info.rpo_order.slice ()
-        ri = local USize 1
-        while ri < rpo.len.
-            b = rpo[ri]
-            p = info.idom[b.toUSize ()]
-            when p.isValid () and p != b.
-                (dom_children.getPtr (p.toUSize ()) catch unreachable).append b
-            ri <- ri + 1
-
-        nv = f.valueCount ()
-        remap = local (/mem/ArrayList R ids/ValueId).empty
-        defer remap.deinit ()
-        remap.ensureCapacity nv
-        v0 = local USize 0
-        while v0 < nv.
-            remap.append ids/ValueId.invalid
-            v0 <- v0 + 1
-        rm_sl = remap.slice ()
-
-        scope = local (/mem/ArrayList R GvnEntry).empty
-        defer scope.deinit ()
-        buckets = local (/mem/HashMap R U64 U32).empty
-        defer buckets.deinit ()
-
-        work = local (/mem/ArrayList R GvnFrame).empty
-        defer work.deinit ()
-        work.append GvnFrame{ .bid = f.entry, .next_child = 0, .saved_len = 0, .entered = false }
-
-        eliminated = local USize 0
-        while work.len () > 0.
-            top_idx = work.len () - 1
-            fr = work.getPtr top_idx catch unreachable
-            bid = fr.bid
-            bidx = bid.toUSize ()
-            unless fr.entered.
-                fr.entered <- true
-                fr.saved_len <- /instr/castWrap U32 (scope.len ())
-
-                cur = local f.blocks[bidx].first
-                while cur.isValid ().
-                    ix = f.getInst cur
-                    nxt = ix.next
-                    when isPureGvnEligible ix.op and ix.res0.isValid ().
-                        ra = resolveRemap rm_sl ix.a
-                        rb = resolveRemap rm_sl ix.b
-                        rc = resolveRemap rm_sl ix.c
-                        cand = local makeGvnEntry ix ra rb rc
-                        found = local ids/ValueId.invalid
-                        head = buckets.get cand.hash orelse U32 0xFFFFFFFF
-                        bi_s = local head
-                        while bi_s != 0xFFFFFFFF.
-                            ent = scope[USize bi_s]
-                            when gvnEql ent cand.
-                                found <- ent.val_id
-                                break
-                            bi_s <- ent.prev_in_bucket
-                        if found.isValid ().
-                            rm_sl[ix.res0.toUSize ()] <- found
-                            f.removeInst cur
-                            eliminated <- eliminated + 1
-                        else
-                            cand.prev_in_bucket <- head
-                            new_idx = /instr/castWrap U32 (scope.len ())
-                            scope.append cand
-                            buckets.put cand.hash new_idx
-                    cur <- nxt
-
-            kids = dom_children[bidx].slice ()
-            if USize fr.next_child < kids.len.
-                child_b = kids[USize fr.next_child]
-                fr.next_child <- fr.next_child + 1
-                work.append GvnFrame{ .bid = child_b, .next_child = 0, .saved_len = 0, .entered = false }
-            else
-                sl_mark = USize fr.saved_len
-                while scope.len () > sl_mark.
-                    e = scope.pop () orelse break
-                    buckets.put e.hash e.prev_in_bucket
-                _ = work.pop ()
-
-        when eliminated > 0.
-            f.applyValueRemap rm_sl
-        eliminated
+        runGvnWithCfg R f @info
 
 private PredEdge = struct {
     .term: ids/InstId = ids/InstId.invalid
@@ -238,20 +255,12 @@ public runDce = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
 
         val_live = local (/mem/ArrayList R Bool).empty
         defer val_live.deinit ()
-        val_live.ensureCapacity nv
-        v0 = local USize 0
-        while v0 < nv.
-            val_live.append false
-            v0 <- v0 + 1
+        val_live.resizeFill nv false
         vl_sl = val_live.slice ()
 
         inst_live = local (/mem/ArrayList R Bool).empty
         defer inst_live.deinit ()
-        inst_live.ensureCapacity ni
-        i0 = local USize 0
-        while i0 < ni.
-            inst_live.append false
-            i0 <- i0 + 1
+        inst_live.resizeFill ni false
         il_sl = inst_live.slice ()
 
         ;; Collect incoming `jmp`/`br_if` edges per block for backward block-param liveness.

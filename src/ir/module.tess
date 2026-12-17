@@ -23,6 +23,7 @@ public StackSlot = struct {
     .size: U32 = 0
     .align: U32 = 1
     .name: ids/StrId = ids/StrId.invalid
+    .no_escape: Bool = false
 }
 
 ;;; Source-level debug variable metadata (1.3 DWARF/CodeView hook).
@@ -138,22 +139,22 @@ public Function = fun R: Region -> Type.
             /mem/Read R2
             /mem/Read R
         ].
-            self.values[v.toUSize ()].ty
+            (self.values.slice ())[v.toUSize ()].ty
 
         getInst = fun self: ptr $R2 Self, id: ids/InstId -> Inst with [/mem/Read R2, /mem/Read R].
-            self.insts[id.toUSize ()]
+            (self.insts.slice ())[id.toUSize ()]
 
         getInstPtr = fun self: ptr $R2 Self, id: ids/InstId -> ptr R Inst with [
             /mem/Read R2
             /mem/Read R
         ].
-            self.insts.getPtr (id.toUSize ()) catch unreachable
+            @((self.insts.slice ())[id.toUSize ()])
 
         getBlockPtr = fun self: ptr $R2 Self, bid: ids/BlockId -> ptr R (Block R) with [
             /mem/Read R2
             /mem/Read R
         ].
-            self.blocks.getPtr (bid.toUSize ()) catch unreachable
+            @((self.blocks.slice ())[bid.toUSize ()])
 
         blockParams = fun self: ptr $R2 Self, bid: ids/BlockId -> ptr R slice ids/ValueId with [
             /mem/Read R2
@@ -208,7 +209,14 @@ public Function = fun R: Region -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 al = if align == 0. U32 1 else align
                 sid = ids/SlotId.fromUSize (self.slots.len ())
-                self.slots.append StackSlot{ .size = size, .align = al, .name = name }
+                self.slots.append StackSlot{ .size = size, .align = al, .name = name, .no_escape = false }
+                sid
+
+        addNoEscapeStackSlot = fun self: ptr $R2 Self, size: U32, align: U32, name: ids/StrId -> ids/SlotId
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                al = if align == 0. U32 1 else align
+                sid = ids/SlotId.fromUSize (self.slots.len ())
+                self.slots.append StackSlot{ .size = size, .align = al, .name = name, .no_escape = true }
                 sid
 
         addDebugVar = fun self: ptr $R2 Self, dv: DebugVar -> ids/VarId

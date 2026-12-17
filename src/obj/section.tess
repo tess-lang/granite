@@ -110,6 +110,7 @@ public ObjFile = fun R: Region -> Type.
         .names: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
         .sections: /mem/ArrayList R (ObjSection R) = (/mem/ArrayList R (ObjSection R)).empty
         .syms: /mem/ArrayList R ObjSym = (/mem/ArrayList R ObjSym).empty
+        .sym_buckets: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
     } with
         init = fun target: tgt/Target -> Self.
             Self{ .target = target }
@@ -127,6 +128,7 @@ public ObjFile = fun R: Region -> Type.
             self.sections.deinit ()
             self.names.deinit ()
             self.syms.deinit ()
+            self.sym_buckets.deinit ()
 
         internName = fun self: ptr $R2 Self, s: ptr $Rs slice U8 -> U32
             with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
@@ -183,7 +185,31 @@ public ObjFile = fun R: Region -> Type.
         ].
             self.sections.getPtr (USize sec_idx) catch unreachable
 
-        ;;; Finds a symbol by name or adds a new undefined/imported symbol entry.
+        rehashSyms = fun self: ptr $R2 Self, new_cap: USize -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.sym_buckets.clear ()
+                self.sym_buckets.ensureCapacity new_cap
+                z = local USize 0
+                while z < new_cap.
+                    self.sym_buckets.append 0
+                    z <- z + 1
+                bs = self.sym_buckets.slice ()
+                mask = new_cap - 1
+                syms_sl = self.syms.slice ()
+                names_sl = self.names.slice ()
+                si = local USize 0
+                while si < syms_sl.len.
+                    sym = syms_sl[si]
+                    st = USize sym.name_start
+                    nm = names_sl[st ..< (st + USize sym.name_len)]
+                    h = /hash/fnv1aBytes nm
+                    slot = local (/instr/castWrap USize h) band mask
+                    while bs[slot] != 0.
+                        slot <- (slot + 1) band mask
+                    bs[slot] <- /instr/castWrap U32 (si + 1)
+                    si <- si + 1
+
+        ;;; Finds a symbol by name or adds a new undefined/imported symbol entry in O(1) amortized time.
         getOrAddSym = fun
             self: ptr $R2 Self
             name: ptr $Rn slice U8
@@ -191,15 +217,23 @@ public ObjFile = fun R: Region -> Type.
             linkage: op/Linkage
             is_tls: Bool
         -> U32 with [/mem/Read Rn, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-            i = local USize 0
-            while i < self.syms.len ().
+            cap0 = self.sym_buckets.len ()
+            when cap0 == 0 or (self.syms.len () + 1) * 2 >= cap0.
+                next_cap = if cap0 == 0. USize 64 else cap0 * 2
+                self.rehashSyms next_cap
+            bs = self.sym_buckets.slice ()
+            mask = bs.len - 1
+            h = /hash/fnv1aBytes name
+            slot = local (/instr/castWrap USize h) band mask
+            while bs[slot] != 0.
+                i = USize (bs[slot] - 1)
                 s = self.syms[i]
                 when /str/eql (self.getName s.name_start s.name_len) name.
                     sp = self.syms.getPtr i catch unreachable
                     when linkage != .import. sp.linkage <- linkage
                     when is_tls. sp.is_tls <- true
                     return /instr/castWrap U32 i
-                i <- i + 1
+                slot <- (slot + 1) band mask
             idx = /instr/castWrap U32 (self.syms.len ())
             ns = self.internName name
             self.syms.append ObjSym{
@@ -209,6 +243,7 @@ public ObjFile = fun R: Region -> Type.
                 .linkage = linkage
                 .is_tls = is_tls
             }
+            (self.sym_buckets.slice ())[slot] <- idx + 1
             idx
 
         defineSym = fun self: ptr $R2 Self, sym_idx: U32, sec_idx: U32, offset: U64, size: U64 -> ()

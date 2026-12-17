@@ -58,10 +58,568 @@ private disqualifySlotVal = fun
         when sr != 0xFFFFFFFF.
             slot_prom[USize sr].promotable <- false
 
+;;; Promotes all non-address-taken uniform-type scalar `StackSlot`s in `f` to SSA values using precomputed `info`.
+;;; Returns the number of promoted stack slots.
+public runMem2RegWithCfg = fun
+    R: Region
+    f: ptr $Rf (m/Function $Rm)
+    info: ptr $Rc (cfg/CfgInfo $Rcfg)
+-> USize with [
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/Read Rc
+    /mem/Read Rcfg
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ns = f.slots.len ()
+    nb = f.blockCount ()
+    when ns == 0 or nb == 0 or not f.entry.isValid () or not info.isReachable f.entry. return 0
+
+    slot_prom = local (/mem/ArrayList R SlotPromo).empty
+    defer slot_prom.deinit ()
+    slot_prom.ensureCapacity ns
+    si0 = local USize 0
+    while si0 < ns.
+        slot_prom.append SlotPromo{ .promotable = true }
+        si0 <- si0 + 1
+    sp_sl = slot_prom.slice ()
+
+    nv = f.valueCount ()
+    val_to_slot = local (/mem/ArrayList R U32).empty
+    defer val_to_slot.deinit ()
+    val_to_slot.ensureCapacity nv
+    vi0 = local USize 0
+    while vi0 < nv.
+        val_to_slot.append 0xFFFFFFFF
+        vi0 <- vi0 + 1
+    vts_sl = val_to_slot.slice ()
+
+    rpo = info.rpo_order.slice ()
+
+    ;; Collect `slot_addr` values (offset 0 only) and disqualify slots with non-zero offset.
+    ri = local USize 0
+    while ri < rpo.len.
+        cur = local f.blocks[rpo[ri].toUSize ()].first
+        while cur.isValid ().
+            ix = f.getInst cur
+            when ix.op == .slot_addr.
+                s_idx = USize ix.aux_u32
+                if ix.aux_u64 == 0 and s_idx < ns.
+                    vts_sl[ix.res0.toUSize ()] <- ix.aux_u32
+                else when s_idx < ns.
+                    sp_sl[s_idx].promotable <- false
+            cur <- ix.next
+        ri <- ri + 1
+
+    ;; Check all uses of `slot_addr` values: allow only offset-0 `load` and `store` of one uniform scalar type.
+    def_blocks = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
+    defer do
+        dbs = def_blocks.slice ()
+        di = local USize 0
+        while di < dbs.len.
+            dbs[di].deinit ()
+            di <- di + 1
+        def_blocks.deinit ()
+    def_blocks.ensureCapacity ns
+    use_blocks = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
+    defer do
+        ubs = use_blocks.slice ()
+        ui = local USize 0
+        while ui < ubs.len.
+            ubs[ui].deinit ()
+            ui <- ui + 1
+        use_blocks.deinit ()
+    use_blocks.ensureCapacity ns
+    seen_def_blk = local (/mem/ArrayList R U32).empty
+    defer seen_def_blk.deinit ()
+    seen_def_blk.ensureCapacity ns
+    seen_use_blk = local (/mem/ArrayList R U32).empty
+    defer seen_use_blk.deinit ()
+    seen_use_blk.ensureCapacity ns
+    db0 = local USize 0
+    while db0 < ns.
+        def_blocks.append (/mem/ArrayList R ids/BlockId).empty
+        use_blocks.append (/mem/ArrayList R ids/BlockId).empty
+        seen_def_blk.append 0
+        seen_use_blk.append 0
+        db0 <- db0 + 1
+    sdb_sl = seen_def_blk.slice ()
+    sub_sl = seen_use_blk.slice ()
+
+    ri2 = local USize 0
+    while ri2 < rpo.len.
+        bid = rpo[ri2]
+        blk_gen = /instr/castWrap U32 (ri2 + 1)
+        cur = local f.blocks[bid.toUSize ()].first
+        while cur.isValid ().
+            ix = f.getInst cur
+            if
+                ix.op == .load
+                ix.aux_u64 == 0
+                ix.a.isValid ()
+                ix.a.toUSize () < nv
+                vts_sl[ix.a.toUSize ()] != 0xFFFFFFFF
+            .
+                s_idx = USize vts_sl[ix.a.toUSize ()]
+                if not sp_sl[s_idx].has_ty.
+                    sp_sl[s_idx].has_ty <- true
+                    sp_sl[s_idx].ty <- ix.ty
+                else when sp_sl[s_idx].ty != ix.ty.
+                    sp_sl[s_idx].promotable <- false
+                when sdb_sl[s_idx] != blk_gen and sub_sl[s_idx] != blk_gen.
+                    sub_sl[s_idx] <- blk_gen
+                    (use_blocks.getPtr s_idx catch unreachable).append bid
+            else if ix.op == .store and ix.aux_u64 == 0 and ix.a.isValid () and ix.a.toUSize () < nv and vts_sl[ix.a.toUSize ()] != 0xFFFFFFFF.
+                disqualifySlotVal sp_sl vts_sl nv ix.b
+                s_idx = USize vts_sl[ix.a.toUSize ()]
+                val_ty = f.valueType ix.b
+                if not sp_sl[s_idx].has_ty.
+                    sp_sl[s_idx].has_ty <- true
+                    sp_sl[s_idx].ty <- val_ty
+                else when sp_sl[s_idx].ty != val_ty.
+                    sp_sl[s_idx].promotable <- false
+                when sdb_sl[s_idx] != blk_gen.
+                    sdb_sl[s_idx] <- blk_gen
+                    (def_blocks.getPtr s_idx catch unreachable).append bid
+            else
+                disqualifySlotVal sp_sl vts_sl nv ix.a
+                disqualifySlotVal sp_sl vts_sl nv ix.b
+                disqualifySlotVal sp_sl vts_sl nv ix.c
+                when ix.args_len > 0.
+                    args = f.instArgs ix
+                    ai = local USize 0
+                    while ai < args.len.
+                        disqualifySlotVal sp_sl vts_sl nv args[ai]
+                        ai <- ai + 1
+            cur <- ix.next
+        ri2 <- ri2 + 1
+
+    ;; Disqualify `br_table` targets from receiving promoted phis (`br_table` takes no block args).
+    has_br_table_target = local (/mem/ArrayList R Bool).empty
+    defer has_br_table_target.deinit ()
+    has_br_table_target.ensureCapacity nb
+    bt0 = local USize 0
+    while bt0 < nb.
+        has_br_table_target.append false
+        bt0 <- bt0 + 1
+    jti = local USize 0
+    while jti < f.jump_tables.len ().
+        jt = f.jump_tables[jti]
+        when jt.default_block.toUSize () < nb. (has_br_table_target.slice ())[jt.default_block.toUSize ()] <- true
+        ts = f.jtTargets (ids/JtId.fromUSize jti)
+        ti = local USize 0
+        while ti < ts.len.
+            when ts[ti].toUSize () < nb. (has_br_table_target.slice ())[ts[ti].toUSize ()] <- true
+            ti <- ti + 1
+        jti <- jti + 1
+
+    ;; Compact promotable slots to dense indices `0 ..< n_prom`.
+    slot_to_prom = local (/mem/ArrayList R U32).empty
+    defer slot_to_prom.deinit ()
+    slot_to_prom.ensureCapacity ns
+    prom_slots = local (/mem/ArrayList R U32).empty
+    defer prom_slots.deinit ()
+    prom_tys = local (/mem/ArrayList R tgt/Type).empty
+    defer prom_tys.deinit ()
+
+    si1 = local USize 0
+    while si1 < ns.
+        when not sp_sl[si1].has_ty or sp_sl[si1].ty == .void_ty.
+            sp_sl[si1].promotable <- false
+        if sp_sl[si1].promotable.
+            slot_to_prom.append (/instr/castWrap U32 (prom_slots.len ()))
+            prom_slots.append (/instr/castWrap U32 si1)
+            prom_tys.append sp_sl[si1].ty
+        else
+            slot_to_prom.append 0xFFFFFFFF
+        si1 <- si1 + 1
+
+    n_prom = prom_slots.len ()
+    when n_prom == 0. return 0
+
+    ;; Compute dominance frontiers per block (Cytron et al.).
+    df = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
+    defer do
+        dfs = df.slice ()
+        i = local USize 0
+        while i < dfs.len.
+            dfs[i].deinit ()
+            i <- i + 1
+        df.deinit ()
+    df.ensureCapacity nb
+    df0 = local USize 0
+    while df0 < nb.
+        df.append (/mem/ArrayList R ids/BlockId).empty
+        df0 <- df0 + 1
+
+    ri3 = local USize 0
+    while ri3 < rpo.len.
+        b = rpo[ri3]
+        ps = info.predsOf b
+        when ps.len >= 2.
+            id_b = info.idom[b.toUSize ()]
+            pi = local USize 0
+            while pi < ps.len.
+                runner = local ps[pi]
+                while runner.isValid () and runner != id_b.
+                    df_r = df.getPtr (runner.toUSize ()) catch unreachable
+                    dup = local false
+                    ds = df_r.slice ()
+                    di = local USize 0
+                    while di < ds.len.
+                        when ds[di] == b.
+                            dup <- true
+                            break
+                        di <- di + 1
+                    unless dup. df_r.append b
+                    next_r = info.idom[runner.toUSize ()]
+                    when next_r == runner. break
+                    runner <- next_r
+                pi <- pi + 1
+        ri3 <- ri3 + 1
+
+    ;; Place block-parameter phis sparsely per block using generation-tagged O(nb) scratch arrays.
+    block_phis = local (/mem/ArrayList R (/mem/ArrayList R PhiEntry)).empty
+    defer do
+        bps = block_phis.slice ()
+        bi = local USize 0
+        while bi < bps.len.
+            bps[bi].deinit ()
+            bi <- bi + 1
+        block_phis.deinit ()
+    block_phis.ensureCapacity nb
+    bp0 = local USize 0
+    while bp0 < nb.
+        block_phis.append (/mem/ArrayList R PhiEntry).empty
+        bp0 <- bp0 + 1
+
+    in_work = local (/mem/ArrayList R U32).empty
+    defer in_work.deinit ()
+    has_phi_gen = local (/mem/ArrayList R U32).empty
+    defer has_phi_gen.deinit ()
+    live_in_gen = local (/mem/ArrayList R U32).empty
+    defer live_in_gen.deinit ()
+    has_def_gen = local (/mem/ArrayList R U32).empty
+    defer has_def_gen.deinit ()
+    in_work.ensureCapacity nb
+    has_phi_gen.ensureCapacity nb
+    live_in_gen.ensureCapacity nb
+    has_def_gen.ensureCapacity nb
+    iw0 = local USize 0
+    while iw0 < nb.
+        in_work.append 0
+        has_phi_gen.append 0
+        live_in_gen.append 0
+        has_def_gen.append 0
+        iw0 <- iw0 + 1
+    iw_sl = in_work.slice ()
+    hp_sl = has_phi_gen.slice ()
+    li_sl = live_in_gen.slice ()
+    hd_sl = has_def_gen.slice ()
+
+    work = local (/mem/ArrayList R ids/BlockId).empty
+    defer work.deinit ()
+    slot_phi_blks = local (/mem/ArrayList R ids/BlockId).empty
+    defer slot_phi_blks.deinit ()
+
+    promoted = local n_prom
+    stp_sl = slot_to_prom.slice ()
+    p_idx = local USize 0
+    while p_idx < n_prom.
+        s_idx = USize prom_slots[p_idx]
+        gen = /instr/castWrap U32 (p_idx + 1)
+        dbs = def_blocks[s_idx].slice ()
+        ubs = use_blocks[s_idx].slice ()
+
+        ;; Compute exact per-slot `live_in` blocks for pruned SSA: a slot is live-in at `b` iff
+        ;; a path from `b`'s entry reaches a `load` before any `store` to that slot.
+        when ubs.len > 0.
+            di0 = local USize 0
+            while di0 < dbs.len.
+                hd_sl[dbs[di0].toUSize ()] <- gen
+                di0 <- di0 + 1
+            work.clear ()
+            ui0 = local USize 0
+            while ui0 < ubs.len.
+                ub = ubs[ui0]
+                uidx = ub.toUSize ()
+                when li_sl[uidx] != gen.
+                    li_sl[uidx] <- gen
+                    work.append ub
+                ui0 <- ui0 + 1
+            while work.len () > 0.
+                cur_u = work.pop () orelse break
+                ps = info.predsOf cur_u
+                pi = local USize 0
+                while pi < ps.len.
+                    pr = ps[pi]
+                    pidx = pr.toUSize ()
+                    when li_sl[pidx] != gen and hd_sl[pidx] != gen.
+                        li_sl[pidx] <- gen
+                        work.append pr
+                    pi <- pi + 1
+
+        work.clear ()
+        slot_phi_blks.clear ()
+        when ubs.len > 0.
+            di = local USize 0
+            while di < dbs.len.
+                b = dbs[di]
+                when iw_sl[b.toUSize ()] != gen.
+                    iw_sl[b.toUSize ()] <- gen
+                    work.append b
+                di <- di + 1
+        needs_cancel = local false
+        while work.len () > 0.
+            cur_b = work.pop () orelse break
+            fs = df[cur_b.toUSize ()].slice ()
+            fi = local USize 0
+            while fi < fs.len.
+                y = fs[fi]
+                yidx = y.toUSize ()
+                when li_sl[yidx] == gen.
+                    when has_br_table_target[yidx].
+                        needs_cancel <- true
+                        break
+                    when hp_sl[yidx] != gen.
+                        hp_sl[yidx] <- gen
+                        slot_phi_blks.append y
+                        when iw_sl[yidx] != gen.
+                            iw_sl[yidx] <- gen
+                            work.append y
+                fi <- fi + 1
+            when needs_cancel. break
+        if needs_cancel.
+            sp_sl[s_idx].promotable <- false
+            stp_sl[s_idx] <- 0xFFFFFFFF
+            promoted <- promoted - 1
+        else
+            pblks = slot_phi_blks.slice ()
+            pty = prom_tys[p_idx]
+            pbi = local USize 0
+            while pbi < pblks.len.
+                yb = pblks[pbi]
+                new_p = f.addBlockParam yb pty
+                (block_phis.getPtr (yb.toUSize ()) catch unreachable).append PhiEntry{
+                    .prom_idx = /instr/castWrap U32 p_idx
+                    .val = new_p
+                }
+                pbi <- pbi + 1
+        p_idx <- p_idx + 1
+
+    when promoted == 0. return 0
+
+    ;; Build dominator children for iterative preorder renaming.
+    dom_children = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
+    defer do
+        dcs = dom_children.slice ()
+        i = local USize 0
+        while i < dcs.len.
+            dcs[i].deinit ()
+            i <- i + 1
+        dom_children.deinit ()
+    dom_children.ensureCapacity nb
+    dc0 = local USize 0
+    while dc0 < nb.
+        dom_children.append (/mem/ArrayList R ids/BlockId).empty
+        dc0 <- dc0 + 1
+    ri4 = local USize 1
+    while ri4 < rpo.len.
+        b = rpo[ri4]
+        p = info.idom[b.toUSize ()]
+        when p.isValid () and p != b.
+            (dom_children.getPtr (p.toUSize ()) catch unreachable).append b
+        ri4 <- ri4 + 1
+
+    ;; Iterative dominator-tree renaming with undo log and batched single `pushArgs` per terminator.
+    cur_val = local (/mem/ArrayList R ids/ValueId).empty
+    defer cur_val.deinit ()
+    cur_val.ensureCapacity n_prom
+    cv0 = local USize 0
+    while cv0 < n_prom.
+        cur_val.append ids/ValueId.invalid
+        cv0 <- cv0 + 1
+    cv_sl = cur_val.slice ()
+
+    val_remap = local (/mem/ArrayList R ids/ValueId).empty
+    defer val_remap.deinit ()
+    val_remap.ensureCapacity nv
+    vr0 = local USize 0
+    while vr0 < nv.
+        val_remap.append ids/ValueId.invalid
+        vr0 <- vr0 + 1
+    vr_sl = val_remap.slice ()
+
+    undo = local (/mem/ArrayList R UndoEntry).empty
+    defer undo.deinit ()
+    arg_buf = local (/mem/ArrayList R ids/ValueId).empty
+    defer arg_buf.deinit ()
+    stack = local (/mem/ArrayList R RenameFrame).empty
+    defer stack.deinit ()
+    stack.append RenameFrame{ .bid = f.entry, .next_child = 0, .undo_mark = 0, .entered = false }
+
+    while stack.len () > 0.
+        top_idx = stack.len () - 1
+        fr = stack.getPtr top_idx catch unreachable
+        bid = fr.bid
+        bidx = bid.toUSize ()
+        unless fr.entered.
+            fr.entered <- true
+            fr.undo_mark <- /instr/castWrap U32 (undo.len ())
+
+            ;; Bind sparse block-parameter phis at entry of `bid`.
+            bphis = block_phis[bidx].slice ()
+            bpi = local USize 0
+            while bpi < bphis.len.
+                pe = bphis[bpi]
+                pui = USize pe.prom_idx
+                undo.append UndoEntry{ .prom_idx = pe.prom_idx, .prev = cv_sl[pui] }
+                cv_sl[pui] <- pe.val
+                bpi <- bpi + 1
+
+            ;; Walk instructions: record load remaps, update reaching defs on stores, remove both.
+            cur = local f.blocks[bidx].first
+            while cur.isValid ().
+                ix = f.getInst cur
+                nxt = ix.next
+                if
+                    ix.op == .load
+                    ix.aux_u64 == 0
+                    ix.a.isValid ()
+                    ix.a.toUSize () < nv
+                .
+                    slot_raw = vts_sl[ix.a.toUSize ()]
+                    when slot_raw != 0xFFFFFFFF.
+                        p_raw = stp_sl[USize slot_raw]
+                        when p_raw != 0xFFFFFFFF.
+                            v_def = cv_sl[USize p_raw]
+                            if v_def.isValid ().
+                                vr_sl[ix.res0.toUSize ()] <- v_def
+                                f.removeInst cur
+                            else
+                                z = f.allocInst m/Inst{ .op = if tgt/isFloat ix.ty. .fconst else .iconst, .ty = ix.ty, .aux_u64 = 0, .loc = ix.loc }
+                                f.insertInstBefore cur z
+                                zv = (f.getInst z).res0
+                                vr_sl[ix.res0.toUSize ()] <- zv
+                                f.removeInst cur
+                else when ix.op == .store and ix.aux_u64 == 0 and ix.a.isValid () and ix.a.toUSize () < nv.
+                    slot_raw = vts_sl[ix.a.toUSize ()]
+                    when slot_raw != 0xFFFFFFFF.
+                        p_raw = stp_sl[USize slot_raw]
+                        when p_raw != 0xFFFFFFFF.
+                            pui = USize p_raw
+                            undo.append UndoEntry{ .prom_idx = p_raw, .prev = cv_sl[pui] }
+                            cv_sl[pui] <- ix.b
+                            f.removeInst cur
+                cur <- nxt
+
+            ;; Patch outgoing edge arguments in a single `pushArgs` call per terminator.
+            last_id = f.blocks[bidx].last
+            when last_id.isValid ().
+                term = f.getInst last_id
+                if term.op == .jmp and term.target0.isValid ().
+                    tphis = block_phis[term.target0.toUSize ()].slice ()
+                    when tphis.len > 0.
+                        arg_buf.clear ()
+                        arg_buf.appendSlice (f.instArgs term)
+                        ti = local USize 0
+                        while ti < tphis.len.
+                            pe = tphis[ti]
+                            pui = USize pe.prom_idx
+                            v_pass = local cv_sl[pui]
+                            unless v_pass.isValid ().
+                                ty = prom_tys[pui]
+                                z = f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = term.loc }
+                                f.insertInstBefore last_id z
+                                v_pass <- (f.getInst z).res0
+                            arg_buf.append v_pass
+                            ti <- ti + 1
+                        ns_args = f.pushArgs (arg_buf.slice ())
+                        tp = f.getInstPtr last_id
+                        tp.args_start <- ns_args
+                        tp.args_len <- /instr/castWrap U32 (arg_buf.len ())
+                else when term.op == .br_if.
+                    tphis0 = if term.target0.isValid (). block_phis[term.target0.toUSize ()].slice () else /mem/emptySlice R PhiEntry
+                    tphis1 = if term.target1.isValid (). block_phis[term.target1.toUSize ()].slice () else /mem/emptySlice R PhiEntry
+                    when tphis0.len > 0 or tphis1.len > 0.
+                        arg_buf.clear ()
+                        old_args = f.instArgs term
+                        sp_idx = USize term.aux_u32
+                        arg_buf.appendSlice old_args[0 ..< sp_idx]
+                        ti0 = local USize 0
+                        while ti0 < tphis0.len.
+                            pe = tphis0[ti0]
+                            pui = USize pe.prom_idx
+                            v_pass = local cv_sl[pui]
+                            unless v_pass.isValid ().
+                                ty = prom_tys[pui]
+                                z = f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = term.loc }
+                                f.insertInstBefore last_id z
+                                v_pass <- (f.getInst z).res0
+                            arg_buf.append v_pass
+                            ti0 <- ti0 + 1
+                        new_sp = /instr/castWrap U32 (arg_buf.len ())
+                        arg_buf.appendSlice old_args[sp_idx ..< old_args.len]
+                        ti1 = local USize 0
+                        while ti1 < tphis1.len.
+                            pe = tphis1[ti1]
+                            pui = USize pe.prom_idx
+                            v_pass = local cv_sl[pui]
+                            unless v_pass.isValid ().
+                                ty = prom_tys[pui]
+                                z = f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = term.loc }
+                                f.insertInstBefore last_id z
+                                v_pass <- (f.getInst z).res0
+                            arg_buf.append v_pass
+                            ti1 <- ti1 + 1
+                        ns_args = f.pushArgs (arg_buf.slice ())
+                        tp = f.getInstPtr last_id
+                        tp.args_start <- ns_args
+                        tp.args_len <- /instr/castWrap U32 (arg_buf.len ())
+                        tp.aux_u32 <- new_sp
+
+        kids = dom_children[bidx].slice ()
+        if USize fr.next_child < kids.len.
+            child_b = kids[USize fr.next_child]
+            fr.next_child <- fr.next_child + 1
+            stack.append RenameFrame{ .bid = child_b, .next_child = 0, .undo_mark = 0, .entered = false }
+        else
+            mark = USize fr.undo_mark
+            while undo.len () > mark.
+                ue = undo.pop () orelse break
+                cv_sl[USize ue.prom_idx] <- ue.prev
+            _ = stack.pop ()
+
+    ;; Single linear pass rewriting all operands and edge args using `val_remap`.
+    ri5 = local USize 0
+    while ri5 < rpo.len.
+        bid = rpo[ri5]
+        cur = local f.blocks[bid.toUSize ()].first
+        while cur.isValid ().
+            ip = f.getInstPtr cur
+            when ip.a.isValid (). ip.a <- resolveRemap vr_sl ip.a
+            when ip.b.isValid (). ip.b <- resolveRemap vr_sl ip.b
+            when ip.c.isValid (). ip.c <- resolveRemap vr_sl ip.c
+            when ip.args_len > 0.
+                s = USize ip.args_start
+                e = s + USize ip.args_len
+                ap = (f.arg_pool.slice ())[s ..< e]
+                ai = local USize 0
+                while ai < ap.len.
+                    when ap[ai].isValid (). ap[ai] <- resolveRemap vr_sl ap[ai]
+                    ai <- ai + 1
+            cur <- ip.next
+        ri5 <- ri5 + 1
+
+    promoted
+
 ;;; Promotes all non-address-taken uniform-type scalar `StackSlot`s in `f` to SSA values.
 ;;; Returns the number of promoted stack slots.
 public runMem2Reg = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
-    with [
+with [
         /mem/ReadWrite Rf
         /mem/ReadWrite Rm
         /mem/Alloc Rm
@@ -72,545 +630,6 @@ public runMem2Reg = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
         ns = f.slots.len ()
         nb = f.blockCount ()
         when ns == 0 or nb == 0 or not f.entry.isValid (). return 0
-
-        info = local cfg/analyze R f
+        info = local cfg/analyzeWithOpts R f cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
         defer info.deinit ()
-        unless info.isReachable f.entry. return 0
-
-        slot_prom = local (/mem/ArrayList R SlotPromo).empty
-        defer slot_prom.deinit ()
-        slot_prom.ensureCapacity ns
-        si0 = local USize 0
-        while si0 < ns.
-            slot_prom.append SlotPromo{ .promotable = true }
-            si0 <- si0 + 1
-        sp_sl = slot_prom.slice ()
-
-        nv = f.valueCount ()
-        val_to_slot = local (/mem/ArrayList R U32).empty
-        defer val_to_slot.deinit ()
-        val_to_slot.ensureCapacity nv
-        vi0 = local USize 0
-        while vi0 < nv.
-            val_to_slot.append 0xFFFFFFFF
-            vi0 <- vi0 + 1
-        vts_sl = val_to_slot.slice ()
-
-        rpo = info.rpo_order.slice ()
-
-        ;; Collect `slot_addr` values (offset 0 only) and disqualify slots with non-zero offset.
-        ri = local USize 0
-        while ri < rpo.len.
-            cur = local f.blocks[rpo[ri].toUSize ()].first
-            while cur.isValid ().
-                ix = f.getInst cur
-                when ix.op == .slot_addr.
-                    s_idx = USize ix.aux_u32
-                    if ix.aux_u64 == 0 and s_idx < ns.
-                        vts_sl[ix.res0.toUSize ()] <- ix.aux_u32
-                    else when s_idx < ns.
-                        sp_sl[s_idx].promotable <- false
-                cur <- ix.next
-            ri <- ri + 1
-
-        ;; Check all uses of `slot_addr` values: allow only offset-0 `load` and `store` of one uniform scalar type.
-        def_blocks = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
-        defer do
-            dbs = def_blocks.slice ()
-            di = local USize 0
-            while di < dbs.len.
-                dbs[di].deinit ()
-                di <- di + 1
-            def_blocks.deinit ()
-        def_blocks.ensureCapacity ns
-        use_blocks = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
-        defer do
-            ubs = use_blocks.slice ()
-            ui = local USize 0
-            while ui < ubs.len.
-                ubs[ui].deinit ()
-                ui <- ui + 1
-            use_blocks.deinit ()
-        use_blocks.ensureCapacity ns
-        seen_def_blk = local (/mem/ArrayList R U32).empty
-        defer seen_def_blk.deinit ()
-        seen_def_blk.ensureCapacity ns
-        seen_use_blk = local (/mem/ArrayList R U32).empty
-        defer seen_use_blk.deinit ()
-        seen_use_blk.ensureCapacity ns
-        db0 = local USize 0
-        while db0 < ns.
-            def_blocks.append (/mem/ArrayList R ids/BlockId).empty
-            use_blocks.append (/mem/ArrayList R ids/BlockId).empty
-            seen_def_blk.append 0
-            seen_use_blk.append 0
-            db0 <- db0 + 1
-        sdb_sl = seen_def_blk.slice ()
-        sub_sl = seen_use_blk.slice ()
-
-        ri2 = local USize 0
-        while ri2 < rpo.len.
-            bid = rpo[ri2]
-            blk_gen = /instr/castWrap U32 (ri2 + 1)
-            cur = local f.blocks[bid.toUSize ()].first
-            while cur.isValid ().
-                ix = f.getInst cur
-                if
-                    ix.op == .load
-                    ix.aux_u64 == 0
-                    ix.a.isValid ()
-                    ix.a.toUSize () < nv
-                    vts_sl[ix.a.toUSize ()] != 0xFFFFFFFF
-                .
-                    s_idx = USize vts_sl[ix.a.toUSize ()]
-                    if not sp_sl[s_idx].has_ty.
-                        sp_sl[s_idx].has_ty <- true
-                        sp_sl[s_idx].ty <- ix.ty
-                    else when sp_sl[s_idx].ty != ix.ty.
-                        sp_sl[s_idx].promotable <- false
-                    when sdb_sl[s_idx] != blk_gen and sub_sl[s_idx] != blk_gen.
-                        sub_sl[s_idx] <- blk_gen
-                        (use_blocks.getPtr s_idx catch unreachable).append bid
-                else if ix.op == .store and ix.aux_u64 == 0 and ix.a.isValid () and ix.a.toUSize () < nv and vts_sl[ix.a.toUSize ()] != 0xFFFFFFFF.
-                    disqualifySlotVal sp_sl vts_sl nv ix.b
-                    s_idx = USize vts_sl[ix.a.toUSize ()]
-                    val_ty = f.valueType ix.b
-                    if not sp_sl[s_idx].has_ty.
-                        sp_sl[s_idx].has_ty <- true
-                        sp_sl[s_idx].ty <- val_ty
-                    else when sp_sl[s_idx].ty != val_ty.
-                        sp_sl[s_idx].promotable <- false
-                    when sdb_sl[s_idx] != blk_gen.
-                        sdb_sl[s_idx] <- blk_gen
-                        (def_blocks.getPtr s_idx catch unreachable).append bid
-                else
-                    disqualifySlotVal sp_sl vts_sl nv ix.a
-                    disqualifySlotVal sp_sl vts_sl nv ix.b
-                    disqualifySlotVal sp_sl vts_sl nv ix.c
-                    when ix.args_len > 0.
-                        args = f.instArgs ix
-                        ai = local USize 0
-                        while ai < args.len.
-                            disqualifySlotVal sp_sl vts_sl nv args[ai]
-                            ai <- ai + 1
-                cur <- ix.next
-            ri2 <- ri2 + 1
-
-        ;; Disqualify `br_table` targets from receiving promoted phis (`br_table` takes no block args).
-        has_br_table_target = local (/mem/ArrayList R Bool).empty
-        defer has_br_table_target.deinit ()
-        has_br_table_target.ensureCapacity nb
-        bt0 = local USize 0
-        while bt0 < nb.
-            has_br_table_target.append false
-            bt0 <- bt0 + 1
-        jti = local USize 0
-        while jti < f.jump_tables.len ().
-            jt = f.jump_tables[jti]
-            when jt.default_block.toUSize () < nb. (has_br_table_target.slice ())[jt.default_block.toUSize ()] <- true
-            ts = f.jtTargets (ids/JtId.fromUSize jti)
-            ti = local USize 0
-            while ti < ts.len.
-                when ts[ti].toUSize () < nb. (has_br_table_target.slice ())[ts[ti].toUSize ()] <- true
-                ti <- ti + 1
-            jti <- jti + 1
-
-        ;; Compact promotable slots to dense indices `0 ..< n_prom`.
-        slot_to_prom = local (/mem/ArrayList R U32).empty
-        defer slot_to_prom.deinit ()
-        slot_to_prom.ensureCapacity ns
-        prom_slots = local (/mem/ArrayList R U32).empty
-        defer prom_slots.deinit ()
-        prom_tys = local (/mem/ArrayList R tgt/Type).empty
-        defer prom_tys.deinit ()
-
-        si1 = local USize 0
-        while si1 < ns.
-            when not sp_sl[si1].has_ty or sp_sl[si1].ty == .void_ty.
-                sp_sl[si1].promotable <- false
-            if sp_sl[si1].promotable.
-                slot_to_prom.append (/instr/castWrap U32 (prom_slots.len ()))
-                prom_slots.append (/instr/castWrap U32 si1)
-                prom_tys.append sp_sl[si1].ty
-            else
-                slot_to_prom.append 0xFFFFFFFF
-            si1 <- si1 + 1
-
-        n_prom = prom_slots.len ()
-        when n_prom == 0. return 0
-
-        ;; Compute dominance frontiers per block (Cytron et al.).
-        df = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
-        defer do
-            dfs = df.slice ()
-            i = local USize 0
-            while i < dfs.len.
-                dfs[i].deinit ()
-                i <- i + 1
-            df.deinit ()
-        df.ensureCapacity nb
-        df0 = local USize 0
-        while df0 < nb.
-            df.append (/mem/ArrayList R ids/BlockId).empty
-            df0 <- df0 + 1
-
-        ri3 = local USize 0
-        while ri3 < rpo.len.
-            b = rpo[ri3]
-            ps = info.predsOf b
-            when ps.len >= 2.
-                id_b = info.idom[b.toUSize ()]
-                pi = local USize 0
-                while pi < ps.len.
-                    runner = local ps[pi]
-                    while runner.isValid () and runner != id_b.
-                        df_r = df.getPtr (runner.toUSize ()) catch unreachable
-                        dup = local false
-                        ds = df_r.slice ()
-                        di = local USize 0
-                        while di < ds.len.
-                            when ds[di] == b.
-                                dup <- true
-                                break
-                            di <- di + 1
-                        unless dup. df_r.append b
-                        next_r = info.idom[runner.toUSize ()]
-                        when next_r == runner. break
-                        runner <- next_r
-                    pi <- pi + 1
-            ri3 <- ri3 + 1
-
-        ;; Place block-parameter phis sparsely per block using generation-tagged O(nb) scratch arrays.
-        block_phis = local (/mem/ArrayList R (/mem/ArrayList R PhiEntry)).empty
-        defer do
-            bps = block_phis.slice ()
-            bi = local USize 0
-            while bi < bps.len.
-                bps[bi].deinit ()
-                bi <- bi + 1
-            block_phis.deinit ()
-        block_phis.ensureCapacity nb
-        bp0 = local USize 0
-        while bp0 < nb.
-            block_phis.append (/mem/ArrayList R PhiEntry).empty
-            bp0 <- bp0 + 1
-
-        in_work = local (/mem/ArrayList R U32).empty
-        defer in_work.deinit ()
-        has_phi_gen = local (/mem/ArrayList R U32).empty
-        defer has_phi_gen.deinit ()
-        live_in_gen = local (/mem/ArrayList R U32).empty
-        defer live_in_gen.deinit ()
-        has_def_gen = local (/mem/ArrayList R U32).empty
-        defer has_def_gen.deinit ()
-        in_work.ensureCapacity nb
-        has_phi_gen.ensureCapacity nb
-        live_in_gen.ensureCapacity nb
-        has_def_gen.ensureCapacity nb
-        iw0 = local USize 0
-        while iw0 < nb.
-            in_work.append 0
-            has_phi_gen.append 0
-            live_in_gen.append 0
-            has_def_gen.append 0
-            iw0 <- iw0 + 1
-        iw_sl = in_work.slice ()
-        hp_sl = has_phi_gen.slice ()
-        li_sl = live_in_gen.slice ()
-        hd_sl = has_def_gen.slice ()
-
-        work = local (/mem/ArrayList R ids/BlockId).empty
-        defer work.deinit ()
-        slot_phi_blks = local (/mem/ArrayList R ids/BlockId).empty
-        defer slot_phi_blks.deinit ()
-
-        promoted = local n_prom
-        stp_sl = slot_to_prom.slice ()
-        p_idx = local USize 0
-        while p_idx < n_prom.
-            s_idx = USize prom_slots[p_idx]
-            gen = /instr/castWrap U32 (p_idx + 1)
-            dbs = def_blocks[s_idx].slice ()
-            ubs = use_blocks[s_idx].slice ()
-
-            ;; Compute exact per-slot `live_in` blocks for pruned SSA: a slot is live-in at `b` iff
-            ;; a path from `b`'s entry reaches a `load` before any `store` to that slot.
-            when ubs.len > 0.
-                di0 = local USize 0
-                while di0 < dbs.len.
-                    hd_sl[dbs[di0].toUSize ()] <- gen
-                    di0 <- di0 + 1
-                work.clear ()
-                ui0 = local USize 0
-                while ui0 < ubs.len.
-                    ub = ubs[ui0]
-                    uidx = ub.toUSize ()
-                    when li_sl[uidx] != gen.
-                        li_sl[uidx] <- gen
-                        work.append ub
-                    ui0 <- ui0 + 1
-                while work.len () > 0.
-                    cur_u = work.pop () orelse break
-                    ps = info.predsOf cur_u
-                    pi = local USize 0
-                    while pi < ps.len.
-                        pr = ps[pi]
-                        pidx = pr.toUSize ()
-                        when li_sl[pidx] != gen and hd_sl[pidx] != gen.
-                            li_sl[pidx] <- gen
-                            work.append pr
-                        pi <- pi + 1
-
-            work.clear ()
-            slot_phi_blks.clear ()
-            when ubs.len > 0.
-                di = local USize 0
-                while di < dbs.len.
-                    b = dbs[di]
-                    when iw_sl[b.toUSize ()] != gen.
-                        iw_sl[b.toUSize ()] <- gen
-                        work.append b
-                    di <- di + 1
-            needs_cancel = local false
-            while work.len () > 0.
-                cur_b = work.pop () orelse break
-                fs = df[cur_b.toUSize ()].slice ()
-                fi = local USize 0
-                while fi < fs.len.
-                    y = fs[fi]
-                    yidx = y.toUSize ()
-                    when li_sl[yidx] == gen.
-                        when has_br_table_target[yidx].
-                            needs_cancel <- true
-                            break
-                        when hp_sl[yidx] != gen.
-                            hp_sl[yidx] <- gen
-                            slot_phi_blks.append y
-                            when iw_sl[yidx] != gen.
-                                iw_sl[yidx] <- gen
-                                work.append y
-                    fi <- fi + 1
-                when needs_cancel. break
-            if needs_cancel.
-                sp_sl[s_idx].promotable <- false
-                stp_sl[s_idx] <- 0xFFFFFFFF
-                promoted <- promoted - 1
-            else
-                pblks = slot_phi_blks.slice ()
-                pty = prom_tys[p_idx]
-                pbi = local USize 0
-                while pbi < pblks.len.
-                    yb = pblks[pbi]
-                    new_p = f.addBlockParam yb pty
-                    (block_phis.getPtr (yb.toUSize ()) catch unreachable).append PhiEntry{
-                        .prom_idx = /instr/castWrap U32 p_idx
-                        .val = new_p
-                    }
-                    pbi <- pbi + 1
-            p_idx <- p_idx + 1
-
-        when promoted == 0. return 0
-
-        ;; Build dominator children for iterative preorder renaming.
-        dom_children = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
-        defer do
-            dcs = dom_children.slice ()
-            i = local USize 0
-            while i < dcs.len.
-                dcs[i].deinit ()
-                i <- i + 1
-            dom_children.deinit ()
-        dom_children.ensureCapacity nb
-        dc0 = local USize 0
-        while dc0 < nb.
-            dom_children.append (/mem/ArrayList R ids/BlockId).empty
-            dc0 <- dc0 + 1
-        ri4 = local USize 1
-        while ri4 < rpo.len.
-            b = rpo[ri4]
-            p = info.idom[b.toUSize ()]
-            when p.isValid () and p != b.
-                (dom_children.getPtr (p.toUSize ()) catch unreachable).append b
-            ri4 <- ri4 + 1
-
-        ;; Iterative dominator-tree renaming with undo log and batched single `pushArgs` per terminator.
-        cur_val = local (/mem/ArrayList R ids/ValueId).empty
-        defer cur_val.deinit ()
-        cur_val.ensureCapacity n_prom
-        cv0 = local USize 0
-        while cv0 < n_prom.
-            cur_val.append ids/ValueId.invalid
-            cv0 <- cv0 + 1
-        cv_sl = cur_val.slice ()
-
-        val_remap = local (/mem/ArrayList R ids/ValueId).empty
-        defer val_remap.deinit ()
-        val_remap.ensureCapacity nv
-        vr0 = local USize 0
-        while vr0 < nv.
-            val_remap.append ids/ValueId.invalid
-            vr0 <- vr0 + 1
-        vr_sl = val_remap.slice ()
-
-        undo = local (/mem/ArrayList R UndoEntry).empty
-        defer undo.deinit ()
-        arg_buf = local (/mem/ArrayList R ids/ValueId).empty
-        defer arg_buf.deinit ()
-        stack = local (/mem/ArrayList R RenameFrame).empty
-        defer stack.deinit ()
-        stack.append RenameFrame{ .bid = f.entry, .next_child = 0, .undo_mark = 0, .entered = false }
-
-        while stack.len () > 0.
-            top_idx = stack.len () - 1
-            fr = stack.getPtr top_idx catch unreachable
-            bid = fr.bid
-            bidx = bid.toUSize ()
-            unless fr.entered.
-                fr.entered <- true
-                fr.undo_mark <- /instr/castWrap U32 (undo.len ())
-
-                ;; Bind sparse block-parameter phis at entry of `bid`.
-                bphis = block_phis[bidx].slice ()
-                bpi = local USize 0
-                while bpi < bphis.len.
-                    pe = bphis[bpi]
-                    pui = USize pe.prom_idx
-                    undo.append UndoEntry{ .prom_idx = pe.prom_idx, .prev = cv_sl[pui] }
-                    cv_sl[pui] <- pe.val
-                    bpi <- bpi + 1
-
-                ;; Walk instructions: record load remaps, update reaching defs on stores, remove both.
-                cur = local f.blocks[bidx].first
-                while cur.isValid ().
-                    ix = f.getInst cur
-                    nxt = ix.next
-                    if
-                        ix.op == .load
-                        ix.aux_u64 == 0
-                        ix.a.isValid ()
-                        ix.a.toUSize () < nv
-                    .
-                        slot_raw = vts_sl[ix.a.toUSize ()]
-                        when slot_raw != 0xFFFFFFFF.
-                            p_raw = stp_sl[USize slot_raw]
-                            when p_raw != 0xFFFFFFFF.
-                                v_def = cv_sl[USize p_raw]
-                                if v_def.isValid ().
-                                    vr_sl[ix.res0.toUSize ()] <- v_def
-                                    f.removeInst cur
-                                else
-                                    z = f.allocInst m/Inst{ .op = if tgt/isFloat ix.ty. .fconst else .iconst, .ty = ix.ty, .aux_u64 = 0, .loc = ix.loc }
-                                    f.insertInstBefore cur z
-                                    zv = (f.getInst z).res0
-                                    vr_sl[ix.res0.toUSize ()] <- zv
-                                    f.removeInst cur
-                    else when ix.op == .store and ix.aux_u64 == 0 and ix.a.isValid () and ix.a.toUSize () < nv.
-                        slot_raw = vts_sl[ix.a.toUSize ()]
-                        when slot_raw != 0xFFFFFFFF.
-                            p_raw = stp_sl[USize slot_raw]
-                            when p_raw != 0xFFFFFFFF.
-                                pui = USize p_raw
-                                undo.append UndoEntry{ .prom_idx = p_raw, .prev = cv_sl[pui] }
-                                cv_sl[pui] <- ix.b
-                                f.removeInst cur
-                    cur <- nxt
-
-                ;; Patch outgoing edge arguments in a single `pushArgs` call per terminator.
-                last_id = f.blocks[bidx].last
-                when last_id.isValid ().
-                    term = f.getInst last_id
-                    if term.op == .jmp and term.target0.isValid ().
-                        tphis = block_phis[term.target0.toUSize ()].slice ()
-                        when tphis.len > 0.
-                            arg_buf.clear ()
-                            arg_buf.appendSlice (f.instArgs term)
-                            ti = local USize 0
-                            while ti < tphis.len.
-                                pe = tphis[ti]
-                                pui = USize pe.prom_idx
-                                v_pass = local cv_sl[pui]
-                                unless v_pass.isValid ().
-                                    ty = prom_tys[pui]
-                                    z = f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = term.loc }
-                                    f.insertInstBefore last_id z
-                                    v_pass <- (f.getInst z).res0
-                                arg_buf.append v_pass
-                                ti <- ti + 1
-                            ns_args = f.pushArgs (arg_buf.slice ())
-                            tp = f.getInstPtr last_id
-                            tp.args_start <- ns_args
-                            tp.args_len <- /instr/castWrap U32 (arg_buf.len ())
-                    else when term.op == .br_if.
-                        tphis0 = if term.target0.isValid (). block_phis[term.target0.toUSize ()].slice () else /mem/emptySlice R PhiEntry
-                        tphis1 = if term.target1.isValid (). block_phis[term.target1.toUSize ()].slice () else /mem/emptySlice R PhiEntry
-                        when tphis0.len > 0 or tphis1.len > 0.
-                            arg_buf.clear ()
-                            old_args = f.instArgs term
-                            sp_idx = USize term.aux_u32
-                            arg_buf.appendSlice old_args[0 ..< sp_idx]
-                            ti0 = local USize 0
-                            while ti0 < tphis0.len.
-                                pe = tphis0[ti0]
-                                pui = USize pe.prom_idx
-                                v_pass = local cv_sl[pui]
-                                unless v_pass.isValid ().
-                                    ty = prom_tys[pui]
-                                    z = f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = term.loc }
-                                    f.insertInstBefore last_id z
-                                    v_pass <- (f.getInst z).res0
-                                arg_buf.append v_pass
-                                ti0 <- ti0 + 1
-                            new_sp = /instr/castWrap U32 (arg_buf.len ())
-                            arg_buf.appendSlice old_args[sp_idx ..< old_args.len]
-                            ti1 = local USize 0
-                            while ti1 < tphis1.len.
-                                pe = tphis1[ti1]
-                                pui = USize pe.prom_idx
-                                v_pass = local cv_sl[pui]
-                                unless v_pass.isValid ().
-                                    ty = prom_tys[pui]
-                                    z = f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = term.loc }
-                                    f.insertInstBefore last_id z
-                                    v_pass <- (f.getInst z).res0
-                                arg_buf.append v_pass
-                                ti1 <- ti1 + 1
-                            ns_args = f.pushArgs (arg_buf.slice ())
-                            tp = f.getInstPtr last_id
-                            tp.args_start <- ns_args
-                            tp.args_len <- /instr/castWrap U32 (arg_buf.len ())
-                            tp.aux_u32 <- new_sp
-
-            kids = dom_children[bidx].slice ()
-            if USize fr.next_child < kids.len.
-                child_b = kids[USize fr.next_child]
-                fr.next_child <- fr.next_child + 1
-                stack.append RenameFrame{ .bid = child_b, .next_child = 0, .undo_mark = 0, .entered = false }
-            else
-                mark = USize fr.undo_mark
-                while undo.len () > mark.
-                    ue = undo.pop () orelse break
-                    cv_sl[USize ue.prom_idx] <- ue.prev
-                _ = stack.pop ()
-
-        ;; Single linear pass rewriting all operands and edge args using `val_remap`.
-        ri5 = local USize 0
-        while ri5 < rpo.len.
-            bid = rpo[ri5]
-            cur = local f.blocks[bid.toUSize ()].first
-            while cur.isValid ().
-                ip = f.getInstPtr cur
-                when ip.a.isValid (). ip.a <- resolveRemap vr_sl ip.a
-                when ip.b.isValid (). ip.b <- resolveRemap vr_sl ip.b
-                when ip.c.isValid (). ip.c <- resolveRemap vr_sl ip.c
-                when ip.args_len > 0.
-                    s = USize ip.args_start
-                    e = s + USize ip.args_len
-                    ap = (f.arg_pool.slice ())[s ..< e]
-                    ai = local USize 0
-                    while ai < ap.len.
-                        when ap[ai].isValid (). ap[ai] <- resolveRemap vr_sl ap[ai]
-                        ai <- ai + 1
-                cur <- ip.next
-            ri5 <- ri5 + 1
-
-        promoted
+        runMem2RegWithCfg R f @info

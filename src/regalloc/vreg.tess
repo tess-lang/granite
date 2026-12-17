@@ -4,6 +4,7 @@
 tgt = ~/target
 ids = ~/ir/ids
 m = ~/ir/module
+cfg = ~/opt/cfg
 
 ;;; Physical register bank classification.
 public RegClass = enum [/attr/backing U8] {
@@ -226,36 +227,135 @@ public resolveParallelMoves = fun
                     ps[k].src <- scr
                 k <- k + 1
 
-private markSlotUse = fun
-    slot_state: ptr $Rs slice U32
+private sBitWords = fun n: USize -> USize.
+    (n + 63) / 64
+
+private sBitSet = fun bits: ptr $R slice U64, base_w: USize, idx: USize -> () with [/mem/ReadWrite R].
+    wi = base_w + (idx / 64)
+    bits[wi] <- bits[wi] bor (U64 1 bshl U64 (idx % 64))
+
+private sBitGet = fun bits: ptr $R slice U64, base_w: USize, idx: USize -> Bool with [/mem/Read R].
+    bits[base_w + (idx / 64)] band (U64 1 bshl U64 (idx % 64)) != 0
+
+private alignUpI32 = fun v: I32, al: I32 -> I32.
+    rem = v % al
+    if rem != 0. v + (al - rem) else v
+
+private classifySlotRef = fun
+    slots: ptr $Rsl slice m/StackSlot
+    slot_kind: ptr $Rs slice U8
+    slot_blk: ptr $Rb slice U32
     val_slot: ptr $Rv slice U32
     v: ids/ValueId
-    bid_raw: U32
-    escapes: Bool
--> () with [/mem/ReadWrite Rs, /mem/Read Rv].
+    bidx_u32: U32
+    escapes_if_normal: Bool
+    always_escapes: Bool
+-> () with [/mem/Read Rsl, /mem/ReadWrite Rs, /mem/ReadWrite Rb, /mem/Read Rv].
     unless v.isValid (). return
     vi = v.toUSize ()
     when vi >= val_slot.len. return
     s = val_slot[vi]
     when s == 0xFFFFFFFF. return
     si = USize s
-    when escapes or slot_state[si] != bid_raw.
-        slot_state[si] <- 0xFFFFFFFE
+    if always_escapes or (escapes_if_normal and not slots[si].no_escape).
+        slot_kind[si] <- 2
+    else
+        when slot_kind[si] == 0.
+            slot_kind[si] <- 1
+        prev_b = slot_blk[si]
+        if prev_b == 0xFFFFFFFF.
+            slot_blk[si] <- bidx_u32
+        else when prev_b != bidx_u32.
+            slot_blk[si] <- 0xFFFFFFFE
+
+private recordSbPos = fun
+    slot_to_l: ptr $Rsc slice U32
+    val_slot: ptr $Rv slice U32
+    v: ids/ValueId
+    pos: U32
+    first_pos: ptr $Rf slice U32
+    last_pos: ptr $Rl slice U32
+-> () with [/mem/Read Rsc, /mem/Read Rv, /mem/ReadWrite Rf, /mem/ReadWrite Rl].
+    unless v.isValid (). return
+    vi = v.toUSize ()
+    when vi >= val_slot.len. return
+    s = val_slot[vi]
+    when s == 0xFFFFFFFF. return
+    li_u32 = slot_to_l[USize s]
+    when li_u32 == 0xFFFFFFFF. return
+    li = USize li_u32
+    when first_pos[li] == 0 or pos < first_pos[li]. first_pos[li] <- pos
+    when pos > last_pos[li]. last_pos[li] <- pos
+
+private recordSlotAccess = fun
+    slot_to_c: ptr $Rsc slice U32
+    val_slot: ptr $Rv slice U32
+    v: ids/ValueId
+    has_acc: ptr $Rh slice U64
+    base_w: USize
+-> () with [/mem/Read Rsc, /mem/Read Rv, /mem/ReadWrite Rh].
+    unless v.isValid (). return
+    vi = v.toUSize ()
+    when vi >= val_slot.len. return
+    s = val_slot[vi]
+    when s == 0xFFFFFFFF. return
+    ci = slot_to_c[USize s]
+    when ci != 0xFFFFFFFF.
+        sBitSet has_acc base_w (USize ci)
+
+private recordSlotPos = fun
+    slot_to_c: ptr $Rsc slice U32
+    val_slot: ptr $Rv slice U32
+    v: ids/ValueId
+    pos: U32
+    cur_gen: U32
+    seen_gen: ptr $Rg slice U32
+    first_pos: ptr $Rf slice U32
+    last_pos: ptr $Rl slice U32
+    blk_active: ptr $Ra (/mem/ArrayList $R USize)
+-> () with [
+    /mem/Read Rsc
+    /mem/Read Rv
+    /mem/ReadWrite Rg
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Rl
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless v.isValid (). return
+    vi = v.toUSize ()
+    when vi >= val_slot.len. return
+    s = val_slot[vi]
+    when s == 0xFFFFFFFF. return
+    ci_u32 = slot_to_c[USize s]
+    when ci_u32 == 0xFFFFFFFF. return
+    ci = USize ci_u32
+    if seen_gen[ci] != cur_gen.
+        seen_gen[ci] <- cur_gen
+        first_pos[ci] <- pos
+        last_pos[ci] <- pos
+        blk_active.append ci
+    else
+        when pos < first_pos[ci]. first_pos[ci] <- pos
+        when pos > last_pos[ci]. last_pos[ci] <- pos
 
 ;;; Computes negative frame-pointer offsets for `f.slots`, skipping unreferenced slots
-;;; and packing non-escaping single-block temporary slots across disjoint basic blocks.
+;;; and packing non-escaping slots via CFG bidirectional-reachability liveness coloring.
 public layoutStackSlots = fun
     R: Region
     mod: ptr $Rmod (m/Module $Rm)
     f: ptr $Rf (m/Function Rm)
-    rpo: ptr $Rr slice ids/BlockId
+    cinfo: ptr $Rc (cfg/CfgInfo $Rcfg)
     cur_depth: ptr $Rd I32
     out_offsets: ptr $Ro (/mem/ArrayList R I32)
 -> () with [
     /mem/Read Rmod
     /mem/Read Rf
     /mem/Read Rm
-    /mem/Read Rr
+    /mem/Read Rc
+    /mem/Read Rcfg
     /mem/ReadWrite Rd
     /mem/ReadWrite Ro
     /mem/ReadWrite R
@@ -264,43 +364,40 @@ public layoutStackSlots = fun
 ].
     slots = f.slots.slice ()
     ns = slots.len
-    out_offsets.ensureCapacity ns
     when ns == 0. return
+    out_offsets.resizeFill ns 0
+    off_sl = out_offsets.slice ()
 
     nb = f.blockCount ()
     nv = f.valueCount ()
+    rpo = cinfo.rpo_order.slice ()
 
-    ;; `slot_state`: 0xFFFFFFFF = unused, 0xFFFFFFFE = persistent/escaped, else single-block `bid.raw ()`.
-    slot_state = local (/mem/ArrayList R U32).empty
-    defer slot_state.deinit ()
-    slot_state.ensureCapacity ns
-    s0 = local USize 0
-    while s0 < ns.
-        slot_state.append 0xFFFFFFFF
-        s0 <- s0 + 1
-    ss_sl = slot_state.slice ()
+    ;; `slot_kind`: 0 = unused, 1 = colorable (non-escaping), 2 = persistent (escaped).
+    ;; `slot_blk`: `0xFFFFFFFF` = unaccessed, `< nb` = accessed only in that block, `0xFFFFFFFE` = multi-block.
+    slot_kind = local (/mem/ArrayList R U8).empty
+    defer slot_kind.deinit ()
+    slot_blk = local (/mem/ArrayList R U32).empty
+    defer slot_blk.deinit ()
+    slot_kind.resizeFill ns 0
+    slot_blk.resizeFill ns 0xFFFFFFFF
+    sk_sl = slot_kind.slice ()
+    sb_sl = slot_blk.slice ()
 
     val_slot = local (/mem/ArrayList R U32).empty
     defer val_slot.deinit ()
-    val_slot.ensureCapacity nv
-    v0 = local USize 0
-    while v0 < nv.
-        val_slot.append 0xFFFFFFFF
-        v0 <- v0 + 1
+    val_slot.resizeFill nv 0xFFFFFFFF
     vs_sl = val_slot.slice ()
 
-    ;; Pass 1: discover slot references and propagate derived pointer values (`add`/`sub`/`bitcast`/`copy`).
+    ;; Pass 1: discover `slot_addr` values and propagate derived pointers (`add`/`sub`/`bitcast`/`copy`).
     ri1 = local USize 0
     while ri1 < rpo.len.
         bid = rpo[ri1]
-        braw = bid.raw ()
         cur = local f.blocks[bid.toUSize ()].first
         while cur.isValid ().
             ix = f.getInst cur
             if ix.op == .slot_addr and USize ix.aux_u32 < ns.
                 si = USize ix.aux_u32
-                if ss_sl[si] == 0xFFFFFFFF. ss_sl[si] <- braw
-                else when ss_sl[si] != braw. ss_sl[si] <- 0xFFFFFFFE
+                when sk_sl[si] == 0. sk_sl[si] <- 1
                 when ix.res0.isValid (). vs_sl[ix.res0.toUSize ()] <- ix.aux_u32
             else when ix.res0.isValid () and (ix.op == .add or ix.op == .sub or ix.op == .bitcast or ix.op == .copy).
                 sa : U32 = if ix.a.isValid (). vs_sl[ix.a.toUSize ()] else 0xFFFFFFFF
@@ -308,36 +405,54 @@ public layoutStackSlots = fun
                 if sa != 0xFFFFFFFF and sb == 0xFFFFFFFF. vs_sl[ix.res0.toUSize ()] <- sa
                 else if sb != 0xFFFFFFFF and sa == 0xFFFFFFFF. vs_sl[ix.res0.toUSize ()] <- sb
                 else when sa != 0xFFFFFFFF and sb != 0xFFFFFFFF.
-                    ;; Both operands derive from stack slots: conservatively mark both persistent.
-                    ss_sl[USize sa] <- 0xFFFFFFFE
-                    ss_sl[USize sb] <- 0xFFFFFFFE
+                    sk_sl[USize sa] <- 2
+                    sk_sl[USize sb] <- 2
             cur <- ix.next
         ri1 <- ri1 + 1
 
-    ;; Pass 2: mark any slot whose address escapes or crosses blocks as persistent (`0xFFFFFFFE`).
+    ;; Build flat CSR successors and detect blocks participating in any CFG cycle.
+    succs_start = local (/mem/ArrayList R U32).empty
+    defer succs_start.deinit ()
+    succs_len = local (/mem/ArrayList R U32).empty
+    defer succs_len.deinit ()
+    succs_pool = local (/mem/ArrayList R ids/BlockId).empty
+    defer succs_pool.deinit ()
+    in_cycle = local (/mem/ArrayList R Bool).empty
+    defer in_cycle.deinit ()
+    succs_start.resizeFill nb 0
+    succs_len.resizeFill nb 0
+    in_cycle.resizeFill nb false
+    ss_start_sl = succs_start.slice ()
+    ss_len_sl = succs_len.slice ()
+    ic_sl = in_cycle.slice ()
+
+    ;; Pass 2: classify escaping vs colorable slots, record single-block ownership, and collect CFG successors.
     ri2 = local USize 0
     while ri2 < rpo.len.
         bid = rpo[ri2]
-        braw = bid.raw ()
-        cur = local f.blocks[bid.toUSize ()].first
+        bidx = bid.toUSize ()
+        bidx_u32 = /instr/castWrap U32 bidx
+        cur = local f.blocks[bidx].first
         while cur.isValid ().
             ix = f.getInst cur
             match ix.op.
-                .load => markSlotUse ss_sl vs_sl ix.a braw false
+                .load => classifySlotRef slots sk_sl sb_sl vs_sl ix.a bidx_u32 false false
                 .store => do
-                    markSlotUse ss_sl vs_sl ix.a braw false
-                    markSlotUse ss_sl vs_sl ix.b braw true
-                .memcpy | .memfill => do
-                    markSlotUse ss_sl vs_sl ix.a braw false
-                    markSlotUse ss_sl vs_sl ix.b braw false
-                    markSlotUse ss_sl vs_sl ix.c braw true
-                .add | .sub | .bitcast | .copy => do
-                    markSlotUse ss_sl vs_sl ix.a braw false
-                    markSlotUse ss_sl vs_sl ix.b braw false
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.a bidx_u32 false false
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.b bidx_u32 true true
+                .memcpy => do
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.a bidx_u32 false false
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.b bidx_u32 false false
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.c bidx_u32 true true
+                .memfill => do
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.a bidx_u32 false false
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.b bidx_u32 true true
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.c bidx_u32 true true
+                .add | .sub | .bitcast | .copy => ()
+                .ret => classifySlotRef slots sk_sl sb_sl vs_sl ix.a bidx_u32 true false
                 .call | .call_indirect => do
-                    markSlotUse ss_sl vs_sl ix.a braw true
-                    ;; `ix.b` is the hidden `sret` destination written by the callee before return.
-                    markSlotUse ss_sl vs_sl ix.b braw false
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.a bidx_u32 true true
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.b bidx_u32 false false
                     has_sig = ix.aux_u64 != 0
                     sig_id = if has_sig. /instr/castWrap U32 (ix.aux_u64 - 1) else U32 0
                     sig_ps = if has_sig. mod.callSigParams sig_id else /mem/emptySlice Rm tgt/AbiParam
@@ -345,62 +460,599 @@ public layoutStackSlots = fun
                     ai = local USize 0
                     while ai < cargs.len.
                         is_byval = has_sig and ai < sig_ps.len and sig_ps[ai].kind == .by_val
-                        markSlotUse ss_sl vs_sl cargs[ai] braw (not is_byval)
+                        classifySlotRef slots sk_sl sb_sl vs_sl cargs[ai] bidx_u32 (not is_byval) false
                         ai <- ai + 1
                 _ => do
-                    markSlotUse ss_sl vs_sl ix.a braw true
-                    markSlotUse ss_sl vs_sl ix.b braw true
-                    markSlotUse ss_sl vs_sl ix.c braw true
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.a bidx_u32 true true
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.b bidx_u32 true true
+                    classifySlotRef slots sk_sl sb_sl vs_sl ix.c bidx_u32 true true
                     when ix.args_len > 0.
                         cargs = f.instArgs ix
                         ai = local USize 0
                         while ai < cargs.len.
-                            markSlotUse ss_sl vs_sl cargs[ai] braw true
+                            classifySlotRef slots sk_sl sb_sl vs_sl cargs[ai] bidx_u32 true true
                             ai <- ai + 1
             cur <- ix.next
+        s_begin = /instr/castWrap U32 (succs_pool.len ())
+        cfg/collectSuccs f bid @succs_pool
+        ss_start_sl[bidx] <- s_begin
+        ss_len_sl[bidx] <- /instr/castWrap U32 (succs_pool.len ()) - s_begin
         ri2 <- ri2 + 1
 
-    ;; Pass 3: lay out persistent slots first, then pack block-local slots starting from a shared base.
-    si0 = local USize 0
-    while si0 < ns.
-        out_offsets.append 0
-        si0 <- si0 + 1
-    off_sl = out_offsets.slice ()
+    ;; Mark blocks inside any loop (natural backedge walk; irreducible edges conservatively mark all blocks).
+    sp_pool = succs_pool.slice ()
+    cyc_work = local (/mem/ArrayList R ids/BlockId).empty
+    defer cyc_work.deinit ()
+    has_irreducible = local false
+    ri_c = local USize 0
+    while ri_c < rpo.len and not has_irreducible.
+        bid = rpo[ri_c]
+        bidx = bid.toUSize ()
+        b_rpo = cinfo.rpo_num[bidx]
+        s_lo = USize ss_start_sl[bidx]
+        s_hi = s_lo + USize ss_len_sl[bidx]
+        si = local s_lo
+        while si < s_hi.
+            dst = sp_pool[si]
+            didx = dst.toUSize ()
+            when didx < nb and cinfo.isReachable dst and cinfo.rpo_num[didx] <= b_rpo.
+                if cinfo.dominates dst bid.
+                    ic_sl[didx] <- true
+                    unless ic_sl[bidx].
+                        ic_sl[bidx] <- true
+                        cyc_work.clear ()
+                        cyc_work.append bid
+                        while cyc_work.len () > 0.
+                            cur_b = cyc_work.pop () orelse break
+                            ps = cinfo.predsOf cur_b
+                            pi = local USize 0
+                            while pi < ps.len.
+                                pr = ps[pi]
+                                pr_i = pr.toUSize ()
+                                unless ic_sl[pr_i].
+                                    ic_sl[pr_i] <- true
+                                    cyc_work.append pr
+                                pi <- pi + 1
+                else
+                    has_irreducible <- true
+                    break
+            si <- si + 1
+        ri_c <- ri_c + 1
+    when has_irreducible.
+        bi_ir = local USize 0
+        while bi_ir < nb.
+            ic_sl[bi_ir] <- true
+            bi_ir <- bi_ir + 1
 
+    ;; Partition colorable slots into multi-block/loop slots vs non-loop single-block slots.
+    color_slots = local (/mem/ArrayList R USize).empty
+    defer color_slots.deinit ()
+    blk_sb_len = local (/mem/ArrayList R U32).empty
+    defer blk_sb_len.deinit ()
+    blk_sb_len.ensureCapacity nb
+    zbl = local USize 0
+    while zbl < nb.
+        blk_sb_len.append 0
+        zbl <- zbl + 1
+    bsl_sl = blk_sb_len.slice ()
+    total_sb = local USize 0
+
+    si_c = local USize 0
+    while si_c < ns.
+        when sk_sl[si_c] == 1.
+            ob = sb_sl[si_c]
+            if ob == 0xFFFFFFFE.
+                color_slots.append si_c
+            else when ob != 0xFFFFFFFF.
+                obi = USize ob
+                if obi < nb and not ic_sl[obi].
+                    bsl_sl[obi] <- bsl_sl[obi] + 1
+                    total_sb <- total_sb + 1
+                else
+                    color_slots.append si_c
+        si_c <- si_c + 1
+
+    ;; Sort multi-block colorable slots descending by `(size, align)` via shell sort.
+    nc_all = color_slots.len ()
+    cs_sl = color_slots.slice ()
+    gap = local nc_all / 2
+    while gap > 0.
+        gi = local gap
+        while gi < nc_all.
+            tmp = cs_sl[gi]
+            tsz = slots[tmp].size
+            tal = slots[tmp].align
+            gj = local gi
+            while gj >= gap.
+                prev = cs_sl[gj - gap]
+                psz = slots[prev].size
+                pal = slots[prev].align
+                when psz > tsz or (psz == tsz and pal >= tal). break
+                cs_sl[gj] <- prev
+                gj <- gj - gap
+            cs_sl[gj] <- tmp
+            gi <- gi + 1
+        gap <- gap / 2
+
+    max_colorable : USize = 2048
+    nc = if nc_all > max_colorable. max_colorable else nc_all
+    ;; Any multi-block colorable slots beyond the cap fall back to persistent layout.
+    ex_i = local nc
+    while ex_i < nc_all.
+        sk_sl[cs_sl[ex_i]] <- 2
+        ex_i <- ex_i + 1
+
+    ;; Lay out persistent slots first.
     si1 = local USize 0
     while si1 < ns.
-        when ss_sl[si1] == 0xFFFFFFFE.
+        when sk_sl[si1] == 2.
             al = /instr/castWrap I32 (if slots[si1].align == 0. U32 1 else slots[si1].align)
             sz = /instr/castWrap I32 (if slots[si1].size == 0. U32 1 else slots[si1].size)
-            cur_depth.* <- cur_depth.* + sz
-            rem = cur_depth.* % al
-            when rem != 0. cur_depth.* <- cur_depth.* + (al - rem)
-            off_sl[si1] <- -cur_depth.*
+            d = alignUpI32 (cur_depth.* + sz) al
+            cur_depth.* <- d
+            off_sl[si1] <- -d
         si1 <- si1 + 1
 
-    local_base = cur_depth.*
-    max_depth = local local_base
-    blk_depth = local (/mem/ArrayList R I32).empty
-    defer blk_depth.deinit ()
-    blk_depth.ensureCapacity nb
-    b0 = local USize 0
-    while b0 < nb.
-        blk_depth.append local_base
-        b0 <- b0 + 1
-    bd_sl = blk_depth.slice ()
+    slot_to_c = local (/mem/ArrayList R U32).empty
+    defer slot_to_c.deinit ()
+    slot_to_c.ensureCapacity ns
+    s1 = local USize 0
+    while s1 < ns.
+        slot_to_c.append 0xFFFFFFFF
+        s1 <- s1 + 1
+    s2c_sl = slot_to_c.slice ()
 
-    si2 = local USize 0
-    while si2 < ns.
-        st = ss_sl[si2]
-        when USize st < nb.
-            al = /instr/castWrap I32 (if slots[si2].align == 0. U32 1 else slots[si2].align)
-            sz = /instr/castWrap I32 (if slots[si2].size == 0. U32 1 else slots[si2].size)
-            d = local bd_sl[USize st] + sz
-            rem = d % al
-            when rem != 0. d <- d + (al - rem)
-            bd_sl[USize st] <- d
-            off_sl[si2] <- -d
-            when d > max_depth. max_depth <- d
-        si2 <- si2 + 1
+    when nc > 0.
+        ci0 = local USize 0
+        while ci0 < nc.
+            s2c_sl[cs_sl[ci0]] <- /instr/castWrap U32 ci0
+            ci0 <- ci0 + 1
 
-    cur_depth.* <- max_depth
+        bw_s = sBitWords nc
+        tot_sb = nb * bw_s
+        has_acc = local (/mem/ArrayList R U64).empty
+        defer has_acc.deinit ()
+        fwd_in = local (/mem/ArrayList R U64).empty
+        defer fwd_in.deinit ()
+        fwd_out = local (/mem/ArrayList R U64).empty
+        defer fwd_out.deinit ()
+        bwd_in = local (/mem/ArrayList R U64).empty
+        defer bwd_in.deinit ()
+        bwd_out = local (/mem/ArrayList R U64).empty
+        defer bwd_out.deinit ()
+        has_acc.resizeFill tot_sb 0
+        fwd_in.resizeFill tot_sb 0
+        fwd_out.resizeFill tot_sb 0
+        bwd_in.resizeFill tot_sb 0
+        bwd_out.resizeFill tot_sb 0
+        ha_sl = has_acc.slice ()
+        fi_sl = fwd_in.slice ()
+        fo_sl = fwd_out.slice ()
+        bi_sl = bwd_in.slice ()
+        bo_sl = bwd_out.slice ()
+
+        ri3 = local USize 0
+        while ri3 < rpo.len.
+            bid = rpo[ri3]
+            bidx = bid.toUSize ()
+            base_w = bidx * bw_s
+            cur = local f.blocks[bidx].first
+            while cur.isValid ().
+                ix = f.getInst cur
+                match ix.op.
+                    .slot_addr | .add | .sub | .bitcast | .copy => ()
+                    .load | .ret => recordSlotAccess s2c_sl vs_sl ix.a ha_sl base_w
+                    .store | .memfill => recordSlotAccess s2c_sl vs_sl ix.a ha_sl base_w
+                    .memcpy => do
+                        recordSlotAccess s2c_sl vs_sl ix.a ha_sl base_w
+                        recordSlotAccess s2c_sl vs_sl ix.b ha_sl base_w
+                    .call | .call_indirect => do
+                        recordSlotAccess s2c_sl vs_sl ix.b ha_sl base_w
+                        cargs = f.instArgs ix
+                        ai = local USize 0
+                        while ai < cargs.len.
+                            recordSlotAccess s2c_sl vs_sl cargs[ai] ha_sl base_w
+                            ai <- ai + 1
+                    _ => ()
+                cur <- ix.next
+            ri3 <- ri3 + 1
+
+        ;; Forward reachability from any multi-block slot access (`fwd_out[b] = fwd_in[b] | has_acc[b]`).
+        fwd_changed = local true
+        while fwd_changed.
+            fwd_changed <- false
+            ri_f = local USize 0
+            while ri_f < rpo.len.
+                bid = rpo[ri_f]
+                bidx = bid.toUSize ()
+                base_w = bidx * bw_s
+                ps = cinfo.predsOf bid
+                pi = local USize 0
+                while pi < ps.len.
+                    pbase = ps[pi].toUSize () * bw_s
+                    w = local USize 0
+                    while w < bw_s.
+                        old = fi_sl[base_w + w]
+                        nw = old bor fo_sl[pbase + w]
+                        when nw != old.
+                            fi_sl[base_w + w] <- nw
+                            fwd_changed <- true
+                        w <- w + 1
+                    pi <- pi + 1
+                w2 = local USize 0
+                while w2 < bw_s.
+                    old_o = fo_sl[base_w + w2]
+                    nw_o = fi_sl[base_w + w2] bor ha_sl[base_w + w2]
+                    when nw_o != old_o.
+                        fo_sl[base_w + w2] <- nw_o
+                        fwd_changed <- true
+                    w2 <- w2 + 1
+                ri_f <- ri_f + 1
+
+        ;; Backward reachability to any multi-block slot access (`bwd_in[b] = bwd_out[b] | has_acc[b]`).
+        bwd_changed = local true
+        while bwd_changed.
+            bwd_changed <- false
+            ri_b = local rpo.len
+            while ri_b > 0.
+                ri_b <- ri_b - 1
+                bid = rpo[ri_b]
+                bidx = bid.toUSize ()
+                base_w = bidx * bw_s
+                s_lo = USize ss_start_sl[bidx]
+                s_hi = s_lo + USize ss_len_sl[bidx]
+                si = local s_lo
+                while si < s_hi.
+                    sbase = sp_pool[si].toUSize () * bw_s
+                    w = local USize 0
+                    while w < bw_s.
+                        old = bo_sl[base_w + w]
+                        nw = old bor bi_sl[sbase + w]
+                        when nw != old.
+                            bo_sl[base_w + w] <- nw
+                            bwd_changed <- true
+                        w <- w + 1
+                    si <- si + 1
+                w2 = local USize 0
+                while w2 < bw_s.
+                    old_i = bi_sl[base_w + w2]
+                    nw_i = bo_sl[base_w + w2] bor ha_sl[base_w + w2]
+                    when nw_i != old_i.
+                        bi_sl[base_w + w2] <- nw_i
+                        bwd_changed <- true
+                    w2 <- w2 + 1
+
+        ;; Build symmetric interference bitmatrix for multi-block slots.
+        interf = local (/mem/ArrayList R U64).empty
+        defer interf.deinit ()
+        tot_if = nc * bw_s
+        interf.resizeFill tot_if 0
+        if_sl = interf.slice ()
+
+        seen_gen = local (/mem/ArrayList R U32).empty
+        defer seen_gen.deinit ()
+        first_pos = local (/mem/ArrayList R U32).empty
+        defer first_pos.deinit ()
+        last_pos = local (/mem/ArrayList R U32).empty
+        defer last_pos.deinit ()
+        seen_gen.resizeFill nc 0
+        first_pos.resizeFill nc 0
+        last_pos.resizeFill nc 0
+        sg_sl = seen_gen.slice ()
+        fp_sl = first_pos.slice ()
+        lp_sl = last_pos.slice ()
+
+        blk_active = local (/mem/ArrayList R USize).empty
+        defer blk_active.deinit ()
+        gen = local U32 0
+
+        ri4 = local USize 0
+        while ri4 < rpo.len.
+            bid = rpo[ri4]
+            bidx = bid.toUSize ()
+            base_w = bidx * bw_s
+            gen <- gen + 1
+            cur_gen = gen
+            blk_active.clear ()
+
+            pos = local U32 1
+            cur = local f.blocks[bidx].first
+            while cur.isValid ().
+                ix = f.getInst cur
+                match ix.op.
+                    .slot_addr | .add | .sub | .bitcast | .copy => ()
+                    .load | .ret => recordSlotPos s2c_sl vs_sl ix.a pos cur_gen sg_sl fp_sl lp_sl @blk_active
+                    .store | .memfill => recordSlotPos s2c_sl vs_sl ix.a pos cur_gen sg_sl fp_sl lp_sl @blk_active
+                    .memcpy => do
+                        recordSlotPos s2c_sl vs_sl ix.a pos cur_gen sg_sl fp_sl lp_sl @blk_active
+                        recordSlotPos s2c_sl vs_sl ix.b pos cur_gen sg_sl fp_sl lp_sl @blk_active
+                    .call | .call_indirect => do
+                        recordSlotPos s2c_sl vs_sl ix.b pos cur_gen sg_sl fp_sl lp_sl @blk_active
+                        cargs = f.instArgs ix
+                        ai = local USize 0
+                        while ai < cargs.len.
+                            recordSlotPos s2c_sl vs_sl cargs[ai] pos cur_gen sg_sl fp_sl lp_sl @blk_active
+                            ai <- ai + 1
+                    _ => ()
+                pos <- pos + 1
+                cur <- ix.next
+
+            end_pos = pos
+            ba = blk_active.slice ()
+            ai0 = local USize 0
+            while ai0 < ba.len.
+                c = ba[ai0]
+                when sBitGet fi_sl base_w c. fp_sl[c] <- 0
+                when sBitGet bo_sl base_w c. lp_sl[c] <- end_pos
+                row_c = c * bw_s
+                w = local USize 0
+                while w < bw_s.
+                    thru = fi_sl[base_w + w] band bo_sl[base_w + w]
+                    when thru != 0.
+                        if_sl[row_c + w] <- if_sl[row_c + w] bor thru
+                    w <- w + 1
+                ai0 <- ai0 + 1
+
+            ai1 = local USize 0
+            while ai1 < ba.len.
+                c1 = ba[ai1]
+                f1 = fp_sl[c1]
+                l1 = lp_sl[c1]
+                row1 = c1 * bw_s
+                ai2 = local ai1 + 1
+                while ai2 < ba.len.
+                    c2 = ba[ai2]
+                    when f1 <= lp_sl[c2] and fp_sl[c2] <= l1.
+                        sBitSet if_sl row1 c2
+                        sBitSet if_sl (c2 * bw_s) c1
+                    ai2 <- ai2 + 1
+                ai1 <- ai1 + 1
+            ri4 <- ri4 + 1
+
+        sc1 = local USize 0
+        while sc1 < nc.
+            row1 = sc1 * bw_s
+            ws = local USize 0
+            while ws < bw_s.
+                word = local if_sl[row1 + ws]
+                while word != 0.
+                    bit = /instr/castWrap USize (/instr/ctz U64 word)
+                    sc2 = (ws * 64) + bit
+                    when sc2 != sc1.
+                        sBitSet if_sl (sc2 * bw_s) sc1
+                    word <- word band (word - 1)
+                ws <- ws + 1
+            sc1 <- sc1 + 1
+
+        ;; Single-pass sorted greedy largest-first first-fit offset assignment (`O(nc^2)` instead of `O(nc^3)`).
+        local_base = cur_depth.*
+        max_depth = local local_base
+        placed_lo = local (/mem/ArrayList R I32).empty
+        defer placed_lo.deinit ()
+        placed_hi = local (/mem/ArrayList R I32).empty
+        defer placed_hi.deinit ()
+        placed_ord = local (/mem/ArrayList R USize).empty
+        defer placed_ord.deinit ()
+        placed_lo.ensureCapacity nc
+        placed_hi.ensureCapacity nc
+        placed_ord.ensureCapacity nc
+        ci2 = local USize 0
+        while ci2 < nc.
+            placed_lo.append 0
+            placed_hi.append 0
+            ci2 <- ci2 + 1
+        plo_sl = placed_lo.slice ()
+        phi_sl = placed_hi.slice ()
+
+        c_idx = local USize 0
+        while c_idx < nc.
+            orig_s = cs_sl[c_idx]
+            al = /instr/castWrap I32 (if slots[orig_s].align == 0. U32 1 else slots[orig_s].align)
+            sz = /instr/castWrap I32 (if slots[orig_s].size == 0. U32 1 else slots[orig_s].size)
+            row = c_idx * bw_s
+
+            d_top = local local_base
+            d_bot = local alignUpI32 (d_top + sz) al
+            pord = placed_ord.slice ()
+            pi_o = local USize 0
+            while pi_o < pord.len.
+                nb_c = pord[pi_o]
+                when plo_sl[nb_c] >= d_bot. break
+                when phi_sl[nb_c] > d_bot - sz and sBitGet if_sl row nb_c.
+                    d_top <- phi_sl[nb_c]
+                    d_bot <- alignUpI32 (d_top + sz) al
+                pi_o <- pi_o + 1
+
+            my_lo = d_bot - sz
+            plo_sl[c_idx] <- my_lo
+            phi_sl[c_idx] <- d_bot
+            off_sl[orig_s] <- -d_bot
+            when d_bot > max_depth. max_depth <- d_bot
+            ;; Keep `placed_ord` sorted ascending by `plo_sl`.
+            placed_ord.append c_idx
+            pord2 = placed_ord.slice ()
+            ins = local pord2.len - 1
+            while ins > 0 and plo_sl[pord2[ins - 1]] > my_lo.
+                pord2[ins] <- pord2[ins - 1]
+                ins <- ins - 1
+            pord2[ins] <- c_idx
+            c_idx <- c_idx + 1
+
+        cur_depth.* <- max_depth
+        ;; Clear `s2c_sl` entries used by multi-block slots so we can reuse `s2c_sl` for single-block packing.
+        ci_clr = local USize 0
+        while ci_clr < nc.
+            s2c_sl[cs_sl[ci_clr]] <- 0xFFFFFFFF
+            ci_clr <- ci_clr + 1
+
+    ;; Pack non-loop single-block slots per block starting at `sb_base` (disjoint from persistent + multi-block slots).
+    sb_base = cur_depth.*
+    sb_max = local sb_base
+    when total_sb > 0.
+        blk_sb_start = local (/mem/ArrayList R U32).empty
+        defer blk_sb_start.deinit ()
+        blk_sb_cur = local (/mem/ArrayList R U32).empty
+        defer blk_sb_cur.deinit ()
+        blk_sb_pool = local (/mem/ArrayList R USize).empty
+        defer blk_sb_pool.deinit ()
+        blk_sb_start.ensureCapacity nb
+        blk_sb_cur.ensureCapacity nb
+        blk_sb_pool.ensureCapacity total_sb
+        acc_sb = local U32 0
+        bi_s = local USize 0
+        while bi_s < nb.
+            blk_sb_start.append acc_sb
+            blk_sb_cur.append acc_sb
+            acc_sb <- acc_sb + bsl_sl[bi_s]
+            bi_s <- bi_s + 1
+        zp = local USize 0
+        while zp < total_sb.
+            blk_sb_pool.append 0
+            zp <- zp + 1
+        bss_sl = blk_sb_start.slice ()
+        bsc_sl = blk_sb_cur.slice ()
+        bsp_sl = blk_sb_pool.slice ()
+
+        si_f = local USize 0
+        while si_f < ns.
+            when sk_sl[si_f] == 1.
+                ob = sb_sl[si_f]
+                when ob != 0xFFFFFFFF and ob != 0xFFFFFFFE.
+                    obi = USize ob
+                    when obi < nb and not ic_sl[obi].
+                        p_idx = USize bsc_sl[obi]
+                        bsp_sl[p_idx] <- si_f
+                        bsc_sl[obi] <- bsc_sl[obi] + 1
+            si_f <- si_f + 1
+
+        sb_fp = local (/mem/ArrayList R U32).empty
+        defer sb_fp.deinit ()
+        sb_lp = local (/mem/ArrayList R U32).empty
+        defer sb_lp.deinit ()
+        sb_ord = local (/mem/ArrayList R USize).empty
+        defer sb_ord.deinit ()
+        sb_plo = local (/mem/ArrayList R I32).empty
+        defer sb_plo.deinit ()
+        sb_phi = local (/mem/ArrayList R I32).empty
+        defer sb_phi.deinit ()
+        sb_pord = local (/mem/ArrayList R USize).empty
+        defer sb_pord.deinit ()
+
+        bi_p = local USize 0
+        while bi_p < nb.
+            cnt = USize bsl_sl[bi_p]
+            when cnt > 0.
+                lo_p = USize bss_sl[bi_p]
+                sb_fp.clear ()
+                sb_lp.clear ()
+                sb_ord.clear ()
+                sb_plo.clear ()
+                sb_phi.clear ()
+                k0 = local USize 0
+                while k0 < cnt.
+                    s2c_sl[bsp_sl[lo_p + k0]] <- /instr/castWrap U32 k0
+                    sb_fp.append 0
+                    sb_lp.append 0
+                    sb_ord.append k0
+                    sb_plo.append 0
+                    sb_phi.append 0
+                    k0 <- k0 + 1
+                sfp = sb_fp.slice ()
+                slp = sb_lp.slice ()
+                sord = sb_ord.slice ()
+                splo = sb_plo.slice ()
+                sphi = sb_phi.slice ()
+
+                pos = local U32 1
+                cur = local f.blocks[bi_p].first
+                while cur.isValid ().
+                    ix = f.getInst cur
+                    match ix.op.
+                        .slot_addr | .add | .sub | .bitcast | .copy => ()
+                        .load | .ret => recordSbPos s2c_sl vs_sl ix.a pos sfp slp
+                        .store | .memfill => recordSbPos s2c_sl vs_sl ix.a pos sfp slp
+                        .memcpy => do
+                            recordSbPos s2c_sl vs_sl ix.a pos sfp slp
+                            recordSbPos s2c_sl vs_sl ix.b pos sfp slp
+                        .call | .call_indirect => do
+                            recordSbPos s2c_sl vs_sl ix.b pos sfp slp
+                            cargs = f.instArgs ix
+                            ai = local USize 0
+                            while ai < cargs.len.
+                                recordSbPos s2c_sl vs_sl cargs[ai] pos sfp slp
+                                ai <- ai + 1
+                        _ => ()
+                    pos <- pos + 1
+                    cur <- ix.next
+
+                ;; Sort block-local slots descending by `(size, align)`.
+                gi = local USize 1
+                while gi < cnt.
+                    tk = sord[gi]
+                    ts = bsp_sl[lo_p + tk]
+                    tsz = slots[ts].size
+                    tal = slots[ts].align
+                    gj = local gi
+                    while gj > 0.
+                        pk = sord[gj - 1]
+                        ps = bsp_sl[lo_p + pk]
+                        psz = slots[ps].size
+                        pal = slots[ps].align
+                        when psz > tsz or (psz == tsz and pal >= tal). break
+                        sord[gj] <- pk
+                        gj <- gj - 1
+                    sord[gj] <- tk
+                    gi <- gi + 1
+
+                sb_pord.clear ()
+                oi = local USize 0
+                while oi < cnt.
+                    lk = sord[oi]
+                    orig_s = bsp_sl[lo_p + lk]
+                    al = /instr/castWrap I32 (if slots[orig_s].align == 0. U32 1 else slots[orig_s].align)
+                    sz = /instr/castWrap I32 (if slots[orig_s].size == 0. U32 1 else slots[orig_s].size)
+                    f1 = sfp[lk]
+                    l1 = slp[lk]
+                    d_top = local sb_base
+                    d_bot = local alignUpI32 (d_top + sz) al
+                    spord = sb_pord.slice ()
+                    oj = local USize 0
+                    while oj < spord.len.
+                        pk = spord[oj]
+                        when splo[pk] >= d_bot. break
+                        when sphi[pk] > d_bot - sz and f1 <= slp[pk] and sfp[pk] <= l1.
+                            d_top <- sphi[pk]
+                            d_bot <- alignUpI32 (d_top + sz) al
+                        oj <- oj + 1
+                    my_lo = d_bot - sz
+                    splo[lk] <- my_lo
+                    sphi[lk] <- d_bot
+                    off_sl[orig_s] <- -d_bot
+                    when d_bot > sb_max. sb_max <- d_bot
+                    sb_pord.append lk
+                    spord2 = sb_pord.slice ()
+                    ins = local spord2.len - 1
+                    while ins > 0 and splo[spord2[ins - 1]] > my_lo.
+                        spord2[ins] <- spord2[ins - 1]
+                        ins <- ins - 1
+                    spord2[ins] <- lk
+                    oi <- oi + 1
+
+                k_clr = local USize 0
+                while k_clr < cnt.
+                    s2c_sl[bsp_sl[lo_p + k_clr]] <- 0xFFFFFFFF
+                    k_clr <- k_clr + 1
+            bi_p <- bi_p + 1
+
+    ;; Assign valid in-frame aligned offsets to any referenced-but-never-accessed slots (`slot_blk == 0xFFFFFFFF`).
+    si_d = local USize 0
+    while si_d < ns.
+        when sk_sl[si_d] == 1 and sb_sl[si_d] == 0xFFFFFFFF.
+            al = /instr/castWrap I32 (if slots[si_d].align == 0. U32 1 else slots[si_d].align)
+            sz = /instr/castWrap I32 (if slots[si_d].size == 0. U32 1 else slots[si_d].size)
+            d = alignUpI32 (sb_base + sz) al
+            off_sl[si_d] <- -d
+            when d > sb_max. sb_max <- d
+        si_d <- si_d + 1
+
+    cur_depth.* <- sb_max

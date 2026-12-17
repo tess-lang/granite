@@ -14,6 +14,51 @@ public OptLevel = enum [/attr/backing U8] {
     .full = 2
 }
 
+;;; Runs the selected SSA optimization pipeline on a single function `f`, reusing and updating `info`.
+public optimizeFuncWithCfg = fun
+    R: Region
+    f: ptr $Rf (m/Function $Rm)
+    info: ptr $Rc (cfg/CfgInfo R)
+    level: OptLevel
+-> () with [
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Rc
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when level == .none. return
+    opts_dom = cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
+
+    ;; Prune dead blocks without recomputing CFG (reachable set is unchanged).
+    _ = cfg/pruneUnreachableWithCfg f info
+    _ = m2r/runMem2RegWithCfg R f info
+    fr0 = fold/foldFuncWithCfg R f info
+    when fr0.cfg_changed.
+        info.deinit ()
+        info.* <- cfg/analyzeWithOpts R f opts_dom
+        _ = cfg/pruneUnreachableWithCfg f info
+    _ = gvn/runDce R f
+
+    when level == .full.
+        round = local USize 0
+        while round < 2.
+            fr = if round == 0.
+                fold/FoldResult{}
+            else
+                fold/foldFuncWithCfg R f info
+            c1 = local USize 0
+            when fr.cfg_changed.
+                info.deinit ()
+                info.* <- cfg/analyzeWithOpts R f opts_dom
+                c1 <- cfg/pruneUnreachableWithCfg f info
+            c2 = gvn/runGvnWithCfg R f info
+            c3 = if fr.rewrites + c1 + c2 > 0. gvn/runDce R f else USize 0
+            when fr.rewrites + c1 + c2 + c3 == 0. break
+            round <- round + 1
+
 ;;; Runs the selected SSA optimization pipeline on a single function `f`.
 public optimizeFunc = fun R: Region, f: ptr $Rf (m/Function $Rm), level: OptLevel -> ()
     with [
@@ -25,20 +70,10 @@ public optimizeFunc = fun R: Region, f: ptr $Rf (m/Function $Rm), level: OptLeve
         /ctrl/Err
     ].
         when level == .none. return
-        _ = cfg/pruneUnreachable R f
-        _ = m2r/runMem2Reg R f
-        _ = fold/foldFunc R f
-        _ = cfg/pruneUnreachable R f
-        _ = gvn/runDce R f
-        when level == .full.
-            round = local USize 0
-            while round < 3.
-                c0 = fold/foldFunc R f
-                c1 = cfg/pruneUnreachable R f
-                c2 = gvn/runGvn R f
-                c3 = gvn/runDce R f
-                when c0 + c1 + c2 + c3 == 0. break
-                round <- round + 1
+        opts_dom = cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
+        info = local cfg/analyzeWithOpts R f opts_dom
+        defer info.deinit ()
+        optimizeFuncWithCfg R f @info level
 
 ;;; Runs the selected SSA optimization pipeline across all defined functions in `mod`.
 public optimizeModule = fun R: Region, mod: ptr $Rmod (m/Module $Rm), level: OptLevel -> ()

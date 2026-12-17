@@ -104,12 +104,21 @@ private checkEdgeArgs = fun
         i <- i + 1
     null
 
-;;; Verifies a single `Function` inside `mod` for CFG, SSA dominance, and opcode type invariants.
-public verifyFunc = fun
+;;; Verifies a single `Function` inside `mod` using a precomputed `cinfo`.
+public verifyFuncWithCfg = fun
     Rs: Region
     mod: ptr $Rmod (m/Module $Rm)
     fid: ids/FuncId
--> VerifyResult with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+    cinfo: ptr $Rc (cfg/CfgInfo $Rcfg)
+-> VerifyResult with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/Read Rc
+    /mem/Read Rcfg
+    /mem/ReadWrite Rs
+    /mem/Alloc Rs
+    /ctrl/Err
+].
     f = mod.getFuncPtr fid
     nb = f.blockCount ()
     when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb or f.blocks[f.entry.toUSize ()].dead.
@@ -120,18 +129,11 @@ public verifyFunc = fun
     when f.abi_params.len () > 0 and eparams.len != f.abi_params.len ().
         return failRes .type_mismatch fid f.entry ids/InstId.invalid "entry block parameter count differs from abi_params"
 
-    cinfo = local cfg/analyze Rs f
-    defer cinfo.deinit ()
-
     ;; Assign per-block sequential order to every live instruction
     ni = f.instCount ()
     inst_order = local (/mem/ArrayList Rs U32).empty
     defer inst_order.deinit ()
-    inst_order.ensureCapacity ni
-    io0 = local USize 0
-    while io0 < ni.
-        inst_order.append 0xFFFFFFFF
-        io0 <- io0 + 1
+    inst_order.resizeFill ni 0xFFFFFFFF
 
     rpo = cinfo.rpo_order.slice ()
     ri = local USize 0
@@ -171,16 +173,16 @@ public verifyFunc = fun
                 .fconst => unless tgt/isFloat ix.ty.
                     return failRes .type_mismatch fid bid cur "fconst must produce f32 or f64"
                 .copy => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     when f.valueType ix.a != ix.ty.
                         return failRes .type_mismatch fid bid cur "copy operand type must match result type"
                 .neg | .not_op | .clz | .ctz | .popcnt => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless tgt/isInt ix.ty and f.valueType ix.a == ix.ty.
                         return failRes .type_mismatch fid bid cur "integer unary op requires matching integer operand and result"
                 .add | .sub | .mul | .sdiv | .udiv | .srem | .urem | .and_op | .or_op | .xor_op | .shl | .lshr | .ashr | .rotl | .rotr | .sadd_ovf | .uadd_ovf | .ssub_ovf | .usub_ovf | .smul_ovf | .umul_ovf => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
                     allow_ptr = ix.op == .add or ix.op == .sub
                     ty_ok = if allow_ptr. tgt/isIntOrPtr ix.ty else tgt/isInt ix.ty
                     unless ty_ok.
@@ -194,12 +196,12 @@ public verifyFunc = fun
                     else unless f.valueType ix.a == ix.ty and f.valueType ix.b == ix.ty.
                         return failRes .type_mismatch fid bid cur "integer binary op operands must match result type"
                 .fneg | .fabs | .fsqrt | .ffloor | .fceil | .ftrunc | .fround => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless tgt/isFloat ix.ty and f.valueType ix.a == ix.ty.
                         return failRes .type_mismatch fid bid cur "float unary op requires matching float type"
                 .fadd | .fsub | .fmul | .fdiv | .fmin | .fmax => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
                     unless
                         tgt/isFloat ix.ty
                         f.valueType ix.a == ix.ty
@@ -207,9 +209,9 @@ public verifyFunc = fun
                     .
                         return failRes .type_mismatch fid bid cur "float binary op requires matching float operands and result"
                 .fma => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
                     unless
                         tgt/isFloat ix.ty
                         f.valueType ix.a == ix.ty
@@ -218,21 +220,21 @@ public verifyFunc = fun
                     .
                         return failRes .type_mismatch fid bid cur "fma requires matching float operands and result"
                 .icmp => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
                     ta = f.valueType ix.a
                     unless ix.ty == .i8 and tgt/isIntOrPtr ta and f.valueType ix.b == ta.
                         return failRes .type_mismatch fid bid cur "icmp requires matching int/ptr operands and i8 result"
                 .fcmp => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
                     ta = f.valueType ix.a
                     unless ix.ty == .i8 and tgt/isFloat ta and f.valueType ix.b == ta.
                         return failRes .type_mismatch fid bid cur "fcmp requires matching float operands and i8 result"
                 .select => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
                     unless
                         f.valueType ix.a == .i8
                         f.valueType ix.b == ix.ty
@@ -240,7 +242,7 @@ public verifyFunc = fun
                     .
                         return failRes .type_mismatch fid bid cur "select expects (i8, T, T) -> T"
                 .sext | .zext => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     ta = f.valueType ix.a
                     unless
                         tgt/isInt ta
@@ -249,7 +251,7 @@ public verifyFunc = fun
                     .
                         return failRes .type_mismatch fid bid cur "sext/zext must widen an integer type"
                 .trunc => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     ta = f.valueType ix.a
                     unless
                         tgt/isInt ta
@@ -258,23 +260,23 @@ public verifyFunc = fun
                     .
                         return failRes .type_mismatch fid bid cur "trunc must narrow an integer type"
                 .sitofp | .uitofp => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless tgt/isInt (f.valueType ix.a) and tgt/isFloat ix.ty.
                         return failRes .type_mismatch fid bid cur "sitofp/uitofp expects int -> float"
                 .fptosi | .fptoui => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless tgt/isFloat (f.valueType ix.a) and tgt/isInt ix.ty.
                         return failRes .type_mismatch fid bid cur "fptosi/fptoui expects float -> int"
                 .fpext => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless f.valueType ix.a == .f32 and ix.ty == .f64.
                         return failRes .type_mismatch fid bid cur "fpext expects f32 -> f64"
                 .fptrunc => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless f.valueType ix.a == .f64 and ix.ty == .f32.
                         return failRes .type_mismatch fid bid cur "fptrunc expects f64 -> f32"
                 .bitcast => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless
                         tgt/typeByteSize (f.valueType ix.a) == tgt/typeByteSize ix.ty
                         ix.ty != .void_ty
@@ -291,18 +293,18 @@ public verifyFunc = fun
                     unless ix.ty == .ptr.
                         return failRes .type_mismatch fid bid cur "sym_addr/tls_addr must produce ptr"
                 .load | .atomic_load => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless f.valueType ix.a == .ptr and ix.ty != .void_ty.
                         return failRes .type_mismatch fid bid cur "load requires ptr address and non-void result"
                 .store | .atomic_store => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
                     unless f.valueType ix.a == .ptr and f.valueType ix.b != .void_ty.
                         return failRes .type_mismatch fid bid cur "store requires (ptr, non-void value)"
                 .memcpy => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
                     unless
                         f.valueType ix.a == .ptr
                         f.valueType ix.b == .ptr
@@ -310,9 +312,9 @@ public verifyFunc = fun
                     .
                         return failRes .type_mismatch fid bid cur "memcpy expects (ptr, ptr, i64)"
                 .memfill => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
                     unless
                         f.valueType ix.a == .ptr
                         f.valueType ix.b == .i8
@@ -320,8 +322,8 @@ public verifyFunc = fun
                     .
                         return failRes .type_mismatch fid bid cur "memfill expects (ptr, i8, i64)"
                 .atomic_rmw => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
                     unless
                         f.valueType ix.a == .ptr
                         tgt/isIntOrPtr ix.ty
@@ -329,9 +331,9 @@ public verifyFunc = fun
                     .
                         return failRes .type_mismatch fid bid cur "atomic_rmw expects (ptr, T) -> T"
                 .atomic_cas => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
                     unless
                         f.valueType ix.a == .ptr
                         tgt/isIntOrPtr ix.ty
@@ -344,37 +346,37 @@ public verifyFunc = fun
                     when USize ix.aux_u32 >= mod.symbols.len ().
                         return failRes .invalid_symbol fid bid cur "call references out-of-range SymId"
                     when ix.b.isValid ().
-                        when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
                     args = f.instArgs ix
                     ai = local USize 0
                     while ai < args.len.
-                        when checkValueDominates f @cinfo ord_sl bid uord fid cur args[ai] is val e. return e
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
                         ai <- ai + 1
                 .call_indirect => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless f.valueType ix.a == .ptr.
                         return failRes .type_mismatch fid bid cur "call_indirect callee must have type ptr"
                     when ix.b.isValid ().
-                        when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
                     args = f.instArgs ix
                     ai = local USize 0
                     while ai < args.len.
-                        when checkValueDominates f @cinfo ord_sl bid uord fid cur args[ai] is val e. return e
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
                         ai <- ai + 1
                 .jmp => do
-                    when checkEdgeArgs f @cinfo ord_sl fid bid cur uord ix.target0 (f.instArgs ix) is val e. return e
+                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord ix.target0 (f.instArgs ix) is val e. return e
                 .br_if => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless f.valueType ix.a == .i8.
                         return failRes .type_mismatch fid bid cur "br_if condition must have type i8"
                     all_a = f.instArgs ix
                     sp = USize ix.aux_u32
                     when sp > all_a.len.
                         return failRes .branch_arg_mismatch fid bid cur "br_if argument split index out of range"
-                    when checkEdgeArgs f @cinfo ord_sl fid bid cur uord ix.target0 all_a[0 ..< sp] is val e. return e
-                    when checkEdgeArgs f @cinfo ord_sl fid bid cur uord ix.target1 all_a[sp ..< all_a.len] is val e. return e
+                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord ix.target0 all_a[0 ..< sp] is val e. return e
+                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord ix.target1 all_a[sp ..< all_a.len] is val e. return e
                 .br_table => do
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless tgt/isInt (f.valueType ix.a).
                         return failRes .type_mismatch fid bid cur "br_table index must be an integer"
                     jtid = ids/JtId.fromRaw ix.aux_u32
@@ -382,15 +384,15 @@ public verifyFunc = fun
                         return failRes .invalid_jt_ref fid bid cur "br_table references invalid JumpTable"
                     jt = f.jump_tables[jtid.toUSize ()]
                     empty_v = /mem/emptySlice 'Constant ids/ValueId
-                    when checkEdgeArgs f @cinfo ord_sl fid bid cur uord jt.default_block empty_v is val e. return e
+                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord jt.default_block empty_v is val e. return e
                     ts = f.jtTargets jtid
                     ti = local USize 0
                     while ti < ts.len.
-                        when checkEdgeArgs f @cinfo ord_sl fid bid cur uord ts[ti] empty_v is val e. return e
+                        when checkEdgeArgs f cinfo ord_sl fid bid cur uord ts[ti] empty_v is val e. return e
                         ti <- ti + 1
                 .ret => do
                     if ix.a.isValid ().
-                        when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                         when f.abi_ret.ty != .void_ty and f.valueType ix.a != f.abi_ret.ty.
                             return failRes .type_mismatch fid bid cur "ret value type does not match function abi_ret"
                     else when f.abi_ret.ty != .void_ty and f.abi_ret.kind != .sret.
@@ -398,7 +400,7 @@ public verifyFunc = fun
                 .dbg_value => do
                     when USize ix.aux_u32 >= f.debug_vars.len ().
                         return failRes .invalid_var_ref fid bid cur "dbg_value references invalid DebugVar"
-                    when checkValueDominates f @cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                 .dbg_declare => do
                     when USize ix.aux_u32 >= f.debug_vars.len ().
                         return failRes .invalid_var_ref fid bid cur "dbg_declare references invalid DebugVar"
@@ -409,7 +411,7 @@ public verifyFunc = fun
                     args = f.instArgs ix
                     ai = local USize 0
                     while ai < args.len.
-                        when checkValueDominates f @cinfo ord_sl bid uord fid cur args[ai] is val e. return e
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
                         ai <- ai + 1
 
             cur <- ix.next
@@ -417,9 +419,23 @@ public verifyFunc = fun
 
     VerifyResult{ .err = .ok }
 
-;;; Verifies every symbol, data object relocation, and defined function in `mod`.
-public verifyModule = fun Rs: Region, mod: ptr $Rmod (m/Module $Rm) -> VerifyResult
-    with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+;;; Verifies a single `Function` inside `mod` for CFG, SSA dominance, and opcode type invariants.
+public verifyFunc = fun
+    Rs: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    fid: ids/FuncId
+-> VerifyResult with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+    f = mod.getFuncPtr fid
+    nb = f.blockCount ()
+    when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb or f.blocks[f.entry.toUSize ()].dead.
+        return failRes .missing_entry fid ids/BlockId.invalid ids/InstId.invalid "function has no live entry block"
+    cinfo = local cfg/analyzeWithOpts Rs f cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
+    defer cinfo.deinit ()
+    verifyFuncWithCfg Rs mod fid @cinfo
+
+;;; Verifies target validity and static data object relocations across `mod` (without scanning functions).
+public verifyModuleHeader = fun mod: ptr $Rmod (m/Module $Rm) -> VerifyResult
+    with [/mem/Read Rmod, /mem/Read Rm].
         unless tgt/isValidTarget mod.target.
             return failRes .invalid_target ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "unsupported target architecture/OS combination"
 
@@ -441,6 +457,13 @@ public verifyModule = fun Rs: Region, mod: ptr $Rmod (m/Module $Rm) -> VerifyRes
                     return failRes .invalid_data_reloc ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "data relocation extends past data buffer"
                 ri <- ri + 1
             di <- di + 1
+        VerifyResult{ .err = .ok }
+
+;;; Verifies every symbol, data object relocation, and defined function in `mod`.
+public verifyModule = fun Rs: Region, mod: ptr $Rmod (m/Module $Rm) -> VerifyResult
+    with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+        hdr = verifyModuleHeader mod
+        unless isOk hdr. return hdr
 
         ;; Verify every defined function
         nf = mod.funcs.len ()

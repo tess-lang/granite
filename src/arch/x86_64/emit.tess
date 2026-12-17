@@ -7,7 +7,9 @@ tgt = ~/target
 ids = ~/ir/ids
 op = ~/ir/op
 m = ~/ir/module
+ver = ~/ir/verify
 cfg = ~/opt/cfg
+pipe = ~/opt/pipeline
 vr = ~/regalloc/vreg
 ra = ~/regalloc/braun_hack
 sec = ~/obj/section
@@ -73,7 +75,7 @@ private EmitCtx = fun R: Region -> Type.
         .block_off: /mem/ArrayList R USize = (/mem/ArrayList R USize).empty
         .fixups: /mem/ArrayList R BranchFixup = (/mem/ArrayList R BranchFixup).empty
         .jt_patches: /mem/ArrayList R JtPatch = (/mem/ArrayList R JtPatch).empty
-        .sym_to_obj: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .sym_to_obj: ptr R slice U32 = /mem/emptySlice R U32
         .debug_ranges: /mem/ArrayList R vr/DebugRange = (/mem/ArrayList R vr/DebugRange).empty
         .jt_counter: U32 = 0
     } with
@@ -87,14 +89,14 @@ private EmitCtx = fun R: Region -> Type.
             self.block_off.deinit ()
             self.fixups.deinit ()
             self.jt_patches.deinit ()
-            self.sym_to_obj.deinit ()
             self.debug_ranges.deinit ()
 
 private emitX86 = fun
     text: ptr $Rt (sec/ObjSection $R)
     ix: x86/Instruction
 -> () with [/mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    match x86/encode ix.
+    ix_loc = local ix
+    match x86/encodePtr @ix_loc.
         .okay eb => do
             e = local eb
             text.bytes.appendSlice (e.slice ())
@@ -1836,12 +1838,16 @@ private IncomingDeferred = struct {
 
 ;;; Emits all functions, static data objects, and `.eh_frame` unwind tables of `mod`
 ;;; into `obj` for `x86_64` System V AMD64 targets.
-public emitModule = fun
+;;; Emits all functions, static data, relocations, and unwind info in `mod` into `obj`,
+;;; optionally running per-function verification and optimization while reusing a single `CfgInfo`.
+public emitModuleWithPipeline = fun
     R: Region
     mod: ptr $Rmod (m/Module $Rm)
     obj: ptr $Ro (sec/ObjFile R)
     debug_out: ptr $Rd (/mem/ArrayList R vr/DebugRange)
--> () with [
+    verify_ir: Bool
+    opt_level: pipe/OptLevel
+-> ver/VerifyResult with [
     /mem/Read Rmod
     /mem/ReadWrite Rm
     /mem/Alloc Rm
@@ -1935,12 +1941,23 @@ public emitModule = fun
         fid = ids/FuncId.fromUSize fi
         f = mod.getFuncPtr fid
 
-        ;; Run Braun-Hack two-phase SSA register allocator.
-        alloc = local ra/allocate R f bank_cfg
-        defer alloc.deinit ()
-
-        cinfo = local cfg/analyze R f
+        ;; Compute CFG once and share across verify, optimize, Braun-Hack regalloc, slot coloring, and emission.
+        when verify_ir.
+            nb = f.blockCount ()
+            when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb or f.blocks[f.entry.toUSize ()].dead.
+                return ver/verifyFunc R mod fid
+        cinfo = local cfg/analyzeWithOpts R f cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
         defer cinfo.deinit ()
+
+        when verify_ir.
+            vr_res = ver/verifyFuncWithCfg R mod fid @cinfo
+            unless ver/isOk vr_res. return vr_res
+
+        when opt_level != .none.
+            pipe/optimizeFuncWithCfg R f @cinfo opt_level
+
+        alloc = local ra/allocateWithCfg R f bank_cfg @cinfo
+        defer alloc.deinit ()
 
         ectx = local (EmitCtx R){
             .text_sec_idx = text_idx
@@ -1951,9 +1968,9 @@ public emitModule = fun
             .scr_fpr1 = if is_win64. abi_w64/win64_scratch_fpr1 else abi/scratch_fpr1
             .tls_index_sym = tls_index_sym
             .func_sym_idx = sym_to_obj[f.sym.toUSize ()]
+            .sym_to_obj = sym_to_obj.slice ()
         }
         defer ectx.deinit ()
-        ectx.sym_to_obj.appendSlice (sym_to_obj.slice ())
 
         ;; Compute stack frame layout below `rbp`.
         cur_depth = local I32 0
@@ -2036,8 +2053,8 @@ public emitModule = fun
                 cur_i <- ix.next
             ri_s <- ri_s + 1
 
-        ;; User stack slots (`f.slots`): skip dead slots and pack non-escaping block-local slots.
-        vr/layoutStackSlots R mod f rpo @cur_depth @ectx.slot_rbp_off
+        ;; User stack slots (`f.slots`): skip dead slots and color non-escaping slots by CFG liveness.
+        vr/layoutStackSlots R mod f @cinfo @cur_depth @ectx.slot_rbp_off
 
         when max_stage_slots > 0.
             ectx.agg_stage_base <- cur_depth + 8
@@ -2302,6 +2319,25 @@ public emitModule = fun
         abi_w64/emitWin64Seh obj (sehs.slice ())
     else
         eh/emitEhFrame obj .x86_64 (cfis.slice ())
+    ver/VerifyResult{ .err = .ok }
+
+;;; Emits all functions, static data, relocations, and unwind info in `mod` into `obj`.
+public emitModule = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    obj: ptr $Ro (sec/ObjFile R)
+    debug_out: ptr $Rd (/mem/ArrayList R vr/DebugRange)
+-> () with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    _ = emitModuleWithPipeline R mod obj debug_out false .none
 
 ;;; Disassembles all functions in `.text` of `obj` into human-readable Intel-syntax assembly
 ;;; using `/isa/x86_64/decode` and `/isa/x86_64/formatToSlice`.

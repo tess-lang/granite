@@ -50,6 +50,10 @@ public FuncBuilder = fun R: Region -> Type.
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.fn_ptr.addStackSlot size align name
 
+        addNoEscapeStackSlot = fun self: ptr $R2 Self, size: U32, align: U32, name: ids/StrId -> ids/SlotId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.fn_ptr.addNoEscapeStackSlot size align name
+
         addDebugVar = fun self: ptr $R2 Self, dv: m/DebugVar -> ids/VarId
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.fn_ptr.addDebugVar dv
@@ -110,7 +114,7 @@ public FuncBuilder = fun R: Region -> Type.
                 iid = self.emit m/Inst{ .op = .fcmp, .ty = .i8, .a = a, .b = b, .aux_u32 = U32 (U8 cond) }
                 (self.fn_ptr.getInst iid).res0
 
-        select = fun self: ptr $R2 Self, ty: tgt/Type, cond: ids/ValueId, t_val: ids/ValueId, f_val: ids/ValueId -> ids/ValueId
+        \select = fun self: ptr $R2 Self, ty: tgt/Type, cond: ids/ValueId, t_val: ids/ValueId, f_val: ids/ValueId -> ids/ValueId
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.ternary .select ty cond t_val f_val
 

@@ -38,15 +38,16 @@ public CfgInfo = fun R: Region -> Type.
             /mem/Read R
         ].
             i = bid.toUSize ()
-            i < self.rpo_num.len () and self.rpo_num[i] != invalid_rpo
+            rn = self.rpo_num.slice ()
+            i < rn.len and rn[i] != invalid_rpo
 
         predsOf = fun self: ptr $R2 Self, bid: ids/BlockId -> ptr R slice ids/BlockId with [
             /mem/Read R2
             /mem/Read R
         ].
             i = bid.toUSize ()
-            s = USize self.preds_start[i]
-            e = s + USize self.preds_len[i]
+            s = USize (self.preds_start.slice ())[i]
+            e = s + USize (self.preds_len.slice ())[i]
             (self.preds_pool.slice ())[s ..< e]
 
         ;;; Returns `true` when block `a` dominates block `b` (reflexive: `a == b` is `true`).
@@ -55,14 +56,18 @@ public CfgInfo = fun R: Region -> Type.
             /mem/Read R
         ].
             when a == b. return true
-            unless self.isReachable a and self.isReachable b. return false
-            ra = self.rpo_num[a.toUSize ()]
+            rn = self.rpo_num.slice ()
+            ai = a.toUSize ()
+            bi = b.toUSize ()
+            when ai >= rn.len or bi >= rn.len or rn[ai] == invalid_rpo or rn[bi] == invalid_rpo. return false
+            ra = rn[ai]
+            id_sl = self.idom.slice ()
             cur = local b
             while cur.isValid ().
                 when cur == a. return true
-                rc = self.rpo_num[cur.toUSize ()]
-                when rc <= ra. return false
-                parent = self.idom[cur.toUSize ()]
+                ci = cur.toUSize ()
+                when rn[ci] <= ra. return false
+                parent = id_sl[ci]
                 when parent == cur. return false
                 cur <- parent
             false
@@ -80,7 +85,7 @@ public collectSuccs = fun
     /mem/Alloc Ra
     /ctrl/Err
 ].
-    b = f.blocks[bid.toUSize ()]
+    b = (f.blocks.slice ())[bid.toUSize ()]
     when b.dead or not b.last.isValid (). return
     term = f.getInst b.last
     match term.op.
@@ -122,40 +127,42 @@ private DfsFrame = struct {
     .succ_len: U32 = 0
 }
 
-;;; Computes RPO, predecessors, Cooper-Harvey-Kennedy dominator tree, and loop nesting depth.
-public analyze = fun
+;;; Controls which analyses `analyzeWithOpts` computes.
+public AnalyzeOpts = struct {
+    .need_dom: Bool = true
+    .need_preds: Bool = true
+    .need_loop_depth: Bool = false
+}
+
+;;; Computes requested CFG analyses (RPO, flat CSR predecessors, dominators, and optional loop depth).
+public analyzeWithOpts = fun
     R: Region
     f: ptr $Rf (m/Function $Rm)
+    opts: AnalyzeOpts
 -> CfgInfo R with [/mem/Read Rf, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     info = local (CfgInfo R).empty
     unwind defer info.deinit ()
 
     nb = f.blockCount ()
-    info.rpo_num.ensureCapacity nb
-    info.idom.ensureCapacity nb
-    info.preds_start.ensureCapacity nb
-    info.preds_len.ensureCapacity nb
-    info.loop_depth.ensureCapacity nb
-    i0 = local USize 0
-    while i0 < nb.
-        info.rpo_num.append invalid_rpo
-        info.idom.append ids/BlockId.invalid
-        info.preds_start.append 0
-        info.preds_len.append 0
-        info.loop_depth.append 0
-        i0 <- i0 + 1
+    need_dom = opts.need_dom or opts.need_loop_depth
+    need_preds = opts.need_preds or need_dom
+
+    info.rpo_num.resizeFill nb invalid_rpo
+    when need_dom.
+        info.idom.resizeFill nb ids/BlockId.invalid
+    when need_preds.
+        info.preds_start.resizeFill nb 0
+        info.preds_len.resizeFill nb 0
+    when opts.need_loop_depth.
+        info.loop_depth.resizeFill nb 0
 
     when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb. return info
-    when f.blocks[f.entry.toUSize ()].dead. return info
+    when (f.blocks.slice ())[f.entry.toUSize ()].dead. return info
 
     ;; Iterative DFS postorder from entry
     visited = local (/mem/ArrayList R Bool).empty
     defer visited.deinit ()
-    visited.ensureCapacity nb
-    vi = local USize 0
-    while vi < nb.
-        visited.append false
-        vi <- vi + 1
+    visited.resizeFill nb false
 
     post = local (/mem/ArrayList R ids/BlockId).empty
     defer post.deinit ()
@@ -202,24 +209,13 @@ public analyze = fun
         (info.rpo_num.slice ())[bid.toUSize ()] <- rpos
         info.rpo_order.append bid
 
-    ;; Build flat predecessor lists (reachable predecessors only)
-    pred_lists = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
-    defer do
-        pls = pred_lists.slice ()
-        pi = local USize 0
-        while pi < pls.len.
-            pls[pi].deinit ()
-            pi <- pi + 1
-        pred_lists.deinit ()
-    pred_lists.ensureCapacity nb
-    pi0 = local USize 0
-    while pi0 < nb.
-        pred_lists.append (/mem/ArrayList R ids/BlockId).empty
-        pi0 <- pi0 + 1
+    unless need_preds. return info
 
+    ;; Build flat CSR predecessor lists in 2 passes with zero per-block heap allocations.
     tmp_succs = local (/mem/ArrayList R ids/BlockId).empty
     defer tmp_succs.deinit ()
     rpo_sl = info.rpo_order.slice ()
+    pl_sl = info.preds_len.slice ()
     k = local USize 0
     while k < rpo_sl.len.
         b = rpo_sl[k]
@@ -230,17 +226,44 @@ public analyze = fun
         while ti < ts.len.
             dst = ts[ti]
             when dst.toUSize () < nb and info.isReachable dst.
-                (pred_lists.getPtr (dst.toUSize ()) catch unreachable).append b
+                pl_sl[dst.toUSize ()] <- pl_sl[dst.toUSize ()] + 1
             ti <- ti + 1
         k <- k + 1
 
+    ps_sl = info.preds_start.slice ()
+    cursor = local (/mem/ArrayList R U32).empty
+    defer cursor.deinit ()
+    cursor.ensureCapacity nb
+    total_preds = local U32 0
     bi = local USize 0
     while bi < nb.
-        pl = pred_lists[bi].slice ()
-        (info.preds_start.slice ())[bi] <- /instr/castWrap U32 (info.preds_pool.len ())
-        (info.preds_len.slice ())[bi] <- /instr/castWrap U32 pl.len
-        info.preds_pool.appendSlice pl
+        ps_sl[bi] <- total_preds
+        cursor.append total_preds
+        total_preds <- total_preds + pl_sl[bi]
         bi <- bi + 1
+
+    info.preds_pool.resizeFill (USize total_preds) ids/BlockId.invalid
+    pp_sl = info.preds_pool.slice ()
+    cur_sl = cursor.slice ()
+
+    k1 = local USize 0
+    while k1 < rpo_sl.len.
+        b = rpo_sl[k1]
+        tmp_succs.clear ()
+        collectSuccs f b @tmp_succs
+        ts = tmp_succs.slice ()
+        ti = local USize 0
+        while ti < ts.len.
+            dst = ts[ti]
+            when dst.toUSize () < nb and info.isReachable dst.
+                di = dst.toUSize ()
+                pos = USize cur_sl[di]
+                pp_sl[pos] <- b
+                cur_sl[di] <- cur_sl[di] + 1
+            ti <- ti + 1
+        k1 <- k1 + 1
+
+    unless need_dom. return info
 
     ;; Cooper-Harvey-Kennedy iterative dominators
     (info.idom.slice ())[f.entry.toUSize ()] <- f.entry
@@ -265,6 +288,8 @@ public analyze = fun
                 (info.idom.slice ())[b.toUSize ()] <- new_idom
                 changed <- true
             idx <- idx + 1
+
+    unless opts.need_loop_depth. return info
 
     ;; Natural loop depth via back-edges (`b -> h` where `h` dominates `b`)
     in_loop = local (/mem/ArrayList R U32).empty
@@ -313,22 +338,126 @@ public analyze = fun
 
     info
 
+;;; Computes RPO, predecessors, Cooper-Harvey-Kennedy dominator tree, and loop nesting depth.
+public analyze = fun
+    R: Region
+    f: ptr $Rf (m/Function $Rm)
+-> CfgInfo R with [/mem/Read Rf, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    analyzeWithOpts R f AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = true }
+
+;;; Marks all blocks unreachable from `f.entry` as `.dead = true` using precomputed `info`.
+public pruneUnreachableWithCfg = fun
+    f: ptr $Rf (m/Function $Rm)
+    info: ptr $Rc (CfgInfo $Rcfg)
+-> USize with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/Read Rc, /mem/Read Rcfg].
+    killed = local USize 0
+    nb = f.blockCount ()
+    i = local USize 0
+    while i < nb.
+        bp = f.getBlockPtr (ids/BlockId.fromUSize i)
+        when not bp.dead and not info.isReachable (ids/BlockId.fromUSize i).
+            bp.dead <- true
+            killed <- killed + 1
+        i <- i + 1
+    killed
+
 ;;; Marks all blocks unreachable from `f.entry` as `.dead = true`.
 ;;; Returns the number of newly killed blocks.
 public pruneUnreachable = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
     with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        info = local analyze R f
+        info = local analyzeWithOpts R f AnalyzeOpts{ .need_dom = false, .need_preds = false, .need_loop_depth = false }
         defer info.deinit ()
-        killed = local USize 0
-        nb = f.blockCount ()
-        i = local USize 0
-        while i < nb.
-            bp = f.getBlockPtr (ids/BlockId.fromUSize i)
-            when not bp.dead and not info.isReachable (ids/BlockId.fromUSize i).
-                bp.dead <- true
-                killed <- killed + 1
-            i <- i + 1
-        killed
+        pruneUnreachableWithCfg f @info
+
+;;; Splits every critical edge using precomputed `info` (requires RPO and predecessors).
+public splitCriticalEdgesWithCfg = fun
+    R: Region
+    f: ptr $Rf (m/Function $Rm)
+    info: ptr $Rc (CfgInfo $Rcfg)
+-> USize with [
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/Read Rc
+    /mem/Read Rcfg
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    splits = local USize 0
+    rpo = info.rpo_order.slice ()
+    ri = local USize 0
+    while ri < rpo.len.
+        src = rpo[ri]
+        bp = f.getBlockPtr src
+        when bp.last.isValid ().
+            tid = bp.last
+            term = f.getInst tid
+            when term.op == .br_if.
+                t0 = term.target0
+                t1 = term.target1
+                split0 = t0.isValid () and (info.predsOf t0).len > 1
+                split1 = t1.isValid () and (info.predsOf t1).len > 1
+                when split0 or split1.
+                    all_args = local (/mem/ArrayList R ids/ValueId).empty
+                    defer all_args.deinit ()
+                    all_args.appendSlice (f.instArgs term)
+                    split_idx = USize term.aux_u32
+                    a_sl = all_args.slice ()
+                    then_args = a_sl[0 ..< split_idx]
+                    else_args = a_sl[split_idx ..< a_sl.len]
+
+                    new_t0 = local t0
+                    new_t1 = local t1
+                    new_then_args = local (/mem/ArrayList R ids/ValueId).empty
+                    defer new_then_args.deinit ()
+                    new_else_args = local (/mem/ArrayList R ids/ValueId).empty
+                    defer new_else_args.deinit ()
+
+                    if split0.
+                        edge_b = f.createBlock ()
+                        p_start = f.pushArgs then_args
+                        ji = f.allocInst m/Inst{
+                            .op = .jmp
+                            .ty = .void_ty
+                            .target0 = t0
+                            .args_start = p_start
+                            .args_len = /instr/castWrap U32 then_args.len
+                            .loc = term.loc
+                        }
+                        f.appendInst edge_b ji
+                        new_t0 <- edge_b
+                        splits <- splits + 1
+                    else
+                        new_then_args.appendSlice then_args
+
+                    if split1.
+                        edge_b = f.createBlock ()
+                        p_start = f.pushArgs else_args
+                        ji = f.allocInst m/Inst{
+                            .op = .jmp
+                            .ty = .void_ty
+                            .target0 = t1
+                            .args_start = p_start
+                            .args_len = /instr/castWrap U32 else_args.len
+                            .loc = term.loc
+                        }
+                        f.appendInst edge_b ji
+                        new_t1 <- edge_b
+                        splits <- splits + 1
+                    else
+                        new_else_args.appendSlice else_args
+
+                    tp = f.getInstPtr tid
+                    ns = f.pushArgs (new_then_args.slice ())
+                    _ = f.pushArgs (new_else_args.slice ())
+                    tp.target0 <- new_t0
+                    tp.target1 <- new_t1
+                    tp.args_start <- ns
+                    tp.args_len <- /instr/castWrap U32 (new_then_args.len () + new_else_args.len ())
+                    tp.aux_u32 <- /instr/castWrap U32 (new_then_args.len ())
+        ri <- ri + 1
+    splits
 
 ;;; Splits every critical edge (`src` with >= 2 successors -> `dst` with >= 2 predecessors)
 ;;; by inserting an empty forwarding block so parallel-copy lowering has dedicated edge blocks.
@@ -342,79 +471,6 @@ public splitCriticalEdges = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
         /mem/Alloc R
         /ctrl/Err
     ].
-        info = local analyze R f
+        info = local analyzeWithOpts R f AnalyzeOpts{ .need_dom = false, .need_preds = true, .need_loop_depth = false }
         defer info.deinit ()
-        splits = local USize 0
-        rpo = info.rpo_order.slice ()
-        ri = local USize 0
-        while ri < rpo.len.
-            src = rpo[ri]
-            bp = f.getBlockPtr src
-            when bp.last.isValid ().
-                tid = bp.last
-                term = f.getInst tid
-                when term.op == .br_if.
-                    t0 = term.target0
-                    t1 = term.target1
-                    split0 = t0.isValid () and (info.predsOf t0).len > 1
-                    split1 = t1.isValid () and (info.predsOf t1).len > 1
-                    when split0 or split1.
-                        all_args = local (/mem/ArrayList R ids/ValueId).empty
-                        defer all_args.deinit ()
-                        all_args.appendSlice (f.instArgs term)
-                        split_idx = USize term.aux_u32
-                        a_sl = all_args.slice ()
-                        then_args = a_sl[0 ..< split_idx]
-                        else_args = a_sl[split_idx ..< a_sl.len]
-
-                        new_t0 = local t0
-                        new_t1 = local t1
-                        new_then_args = local (/mem/ArrayList R ids/ValueId).empty
-                        defer new_then_args.deinit ()
-                        new_else_args = local (/mem/ArrayList R ids/ValueId).empty
-                        defer new_else_args.deinit ()
-
-                        if split0.
-                            edge_b = f.createBlock ()
-                            p_start = f.pushArgs then_args
-                            ji = f.allocInst m/Inst{
-                                .op = .jmp
-                                .ty = .void_ty
-                                .target0 = t0
-                                .args_start = p_start
-                                .args_len = /instr/castWrap U32 then_args.len
-                                .loc = term.loc
-                            }
-                            f.appendInst edge_b ji
-                            new_t0 <- edge_b
-                            splits <- splits + 1
-                        else
-                            new_then_args.appendSlice then_args
-
-                        if split1.
-                            edge_b = f.createBlock ()
-                            p_start = f.pushArgs else_args
-                            ji = f.allocInst m/Inst{
-                                .op = .jmp
-                                .ty = .void_ty
-                                .target0 = t1
-                                .args_start = p_start
-                                .args_len = /instr/castWrap U32 else_args.len
-                                .loc = term.loc
-                            }
-                            f.appendInst edge_b ji
-                            new_t1 <- edge_b
-                            splits <- splits + 1
-                        else
-                            new_else_args.appendSlice else_args
-
-                        tp = f.getInstPtr tid
-                        ns = f.pushArgs (new_then_args.slice ())
-                        _ = f.pushArgs (new_else_args.slice ())
-                        tp.target0 <- new_t0
-                        tp.target1 <- new_t1
-                        tp.args_start <- ns
-                        tp.args_len <- /instr/castWrap U32 (new_then_args.len () + new_else_args.len ())
-                        tp.aux_u32 <- /instr/castWrap U32 (new_then_args.len ())
-            ri <- ri + 1
-        splits
+        splitCriticalEdgesWithCfg R f @info
