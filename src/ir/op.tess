@@ -1,0 +1,462 @@
+;;; Target-independent SSA opcodes, predicates, symbol linkages, relocations, and debug/frame metadata kinds.
+
+;;; Symbol linkage visibility in emitted object files.
+public Linkage = enum [/attr/backing U8] {
+    .internal = 0
+    .export = 1
+    .import = 2
+    .weak = 3
+}
+
+;;; Symbol target category.
+public SymKind = enum [/attr/backing U8] {
+    .func = 0
+    .data = 1
+}
+
+;;; Static data section classification.
+public DataKind = enum [/attr/backing U8] {
+    .rodata = 0
+    .data = 1
+    .bss = 2
+    .tdata = 3
+    .tbss = 4
+    .custom = 5
+}
+
+;;; Static data relocation kind.
+public DataRelocKind = enum [/attr/backing U8] {
+    .abs64 = 0
+    .rel32 = 1
+}
+
+;;; Integer comparison predicate for `icmp`.
+public IcmpCond = enum [/attr/backing U8] {
+    .eq = 0
+    .ne = 1
+    .slt = 2
+    .sle = 3
+    .sgt = 4
+    .sge = 5
+    .ult = 6
+    .ule = 7
+    .ugt = 8
+    .uge = 9
+}
+
+;;; IEEE-754 floating-point comparison predicate for `fcmp`.
+public FcmpCond = enum [/attr/backing U8] {
+    .oeq = 0
+    .one = 1
+    .olt = 2
+    .ole = 3
+    .ogt = 4
+    .oge = 5
+    .ueq = 6
+    .une = 7
+    .ult = 8
+    .ule = 9
+    .ugt = 10
+    .uge = 11
+    .ord = 12
+    .uno = 13
+}
+
+;;; Atomic read-modify-write operation kind for `atomic_rmw`.
+public AtomicRmwOp = enum [/attr/backing U8] {
+    .xchg = 0
+    .add = 1
+    .sub = 2
+    .and_op = 3
+    .or_op = 4
+    .xor_op = 5
+}
+
+;;; Memory ordering for atomic operations and fences.
+public MemOrder = enum [/attr/backing U8] {
+    .relaxed = 0
+    .acquire = 1
+    .release = 2
+    .acq_rel = 3
+    .seq_cst = 4
+}
+
+;;; Source location attached to SSA instructions for 1.3 DWARF/CodeView line tables.
+public SourceLoc = struct {
+    .file_id: U32 = 0xFFFFFFFF
+    .line: U32 = 0
+    .col: U16 = 0
+    .inlined_at: U16 = 0
+}
+
+;;; Returns `true` when `loc` carries a valid source file and line.
+public hasSourceLoc = fun loc: SourceLoc -> Bool.
+    loc.file_id != 0xFFFFFFFF and loc.line != 0
+
+;;; Continuation, effect handler, and stack-map frame annotation kind (1.3 debugger hook).
+public FrameNoteKind = enum [/attr/backing U8] {
+    .safepoint = 0
+    .cont_entry = 1
+    .cont_suspend = 2
+    .effect_handler = 3
+    .ev_slot_bind = 4
+}
+
+;;; Target-independent SSA instruction opcode.
+public Opcode = enum [/attr/backing U8] {
+    ;; Constants & copies
+    .iconst = 0
+    .fconst = 1
+    .copy = 2
+
+    ;; Integer arithmetic
+    .add = 3
+    .sub = 4
+    .mul = 5
+    .sdiv = 6
+    .udiv = 7
+    .srem = 8
+    .urem = 9
+    .neg = 10
+
+    ;; Hardware overflow-flag integer arithmetic (result0 = wrapped val, result1 = i8 overflow flag)
+    .sadd_ovf = 11
+    .uadd_ovf = 12
+    .ssub_ovf = 13
+    .usub_ovf = 14
+    .smul_ovf = 15
+    .umul_ovf = 16
+
+    ;; Bitwise, shifts, rotates & bit counting
+    .and_op = 17
+    .or_op = 18
+    .xor_op = 19
+    .not_op = 20
+    .shl = 21
+    .lshr = 22
+    .ashr = 23
+    .rotl = 24
+    .rotr = 25
+    .clz = 26
+    .ctz = 27
+    .popcnt = 28
+
+    ;; IEEE-754 floating-point arithmetic
+    .fadd = 29
+    .fsub = 30
+    .fmul = 31
+    .fdiv = 32
+    .fneg = 33
+    .fabs = 34
+    .fsqrt = 35
+    .fma = 36
+    .fmin = 37
+    .fmax = 38
+    .ffloor = 39
+    .fceil = 40
+    .ftrunc = 41
+    .fround = 42
+
+    ;; Comparisons & conditional select
+    .icmp = 43
+    .fcmp = 44
+    .select = 45
+
+    ;; Conversions & bitcasts
+    .sext = 46
+    .zext = 47
+    .trunc = 48
+    .sitofp = 49
+    .uitofp = 50
+    .fptosi = 51
+    .fptoui = 52
+    .fpext = 53
+    .fptrunc = 54
+    .bitcast = 55
+
+    ;; Stack slots, addresses, loads, stores, bulk memory & atomics
+    .slot_addr = 56
+    .sym_addr = 57
+    .tls_addr = 58
+    .load = 59
+    .store = 60
+    .memcpy = 61
+    .memfill = 62
+    .atomic_load = 63
+    .atomic_store = 64
+    .atomic_rmw = 65
+    .atomic_cas = 66
+    .fence = 67
+
+    ;; Calls & control-flow terminators
+    .call = 68
+    .call_indirect = 69
+    .jmp = 70
+    .br_if = 71
+    .br_table = 72
+    .ret = 73
+    .trap = 74
+    .unreachable = 75
+
+    ;; First-class 1.3 debug & continuation/effect frame metadata pseudo-ops
+    .dbg_value = 76
+    .dbg_declare = 77
+    .frame_note = 78
+}
+
+;;; Returns `true` if `op` terminates a basic block.
+public isTerminator = fun op: Opcode -> Bool.
+    match op.
+        .jmp | .br_if | .br_table | .ret | .trap | .unreachable => true
+        _ => false
+
+;;; Returns `true` if `op` has observable side effects or cannot be eliminated when unused.
+public hasSideEffects = fun op: Opcode -> Bool.
+    match op.
+        .sdiv | .udiv | .srem | .urem => true
+        .load | .store | .memcpy | .memfill => true
+        .atomic_load | .atomic_store | .atomic_rmw | .atomic_cas | .fence => true
+        .call | .call_indirect => true
+        .jmp | .br_if | .br_table | .ret | .trap | .unreachable => true
+        .dbg_value | .dbg_declare | .frame_note => true
+        _ => false
+
+;;; Returns `true` if `op` produces a secondary `.i8` overflow-flag result (`res1`).
+public isOverflowOp = fun op: Opcode -> Bool.
+    match op.
+        .sadd_ovf | .uadd_ovf | .ssub_ovf | .usub_ovf | .smul_ovf | .umul_ovf => true
+        _ => false
+
+;;; Returns the canonical mnemonic name of `op` for `.tssa` printing and parsing.
+public opcodeName = fun op: Opcode -> ptr 'Constant slice U8.
+    match op.
+        .iconst => "iconst"
+        .fconst => "fconst"
+        .copy => "copy"
+        .add => "add"
+        .sub => "sub"
+        .mul => "mul"
+        .sdiv => "sdiv"
+        .udiv => "udiv"
+        .srem => "srem"
+        .urem => "urem"
+        .neg => "neg"
+        .sadd_ovf => "sadd_ovf"
+        .uadd_ovf => "uadd_ovf"
+        .ssub_ovf => "ssub_ovf"
+        .usub_ovf => "usub_ovf"
+        .smul_ovf => "smul_ovf"
+        .umul_ovf => "umul_ovf"
+        .and_op => "and"
+        .or_op => "or"
+        .xor_op => "xor"
+        .not_op => "not"
+        .shl => "shl"
+        .lshr => "lshr"
+        .ashr => "ashr"
+        .rotl => "rotl"
+        .rotr => "rotr"
+        .clz => "clz"
+        .ctz => "ctz"
+        .popcnt => "popcnt"
+        .fadd => "fadd"
+        .fsub => "fsub"
+        .fmul => "fmul"
+        .fdiv => "fdiv"
+        .fneg => "fneg"
+        .fabs => "fabs"
+        .fsqrt => "fsqrt"
+        .fma => "fma"
+        .fmin => "fmin"
+        .fmax => "fmax"
+        .ffloor => "ffloor"
+        .fceil => "fceil"
+        .ftrunc => "ftrunc"
+        .fround => "fround"
+        .icmp => "icmp"
+        .fcmp => "fcmp"
+        .select => "select"
+        .sext => "sext"
+        .zext => "zext"
+        .trunc => "trunc"
+        .sitofp => "sitofp"
+        .uitofp => "uitofp"
+        .fptosi => "fptosi"
+        .fptoui => "fptoui"
+        .fpext => "fpext"
+        .fptrunc => "fptrunc"
+        .bitcast => "bitcast"
+        .slot_addr => "slot_addr"
+        .sym_addr => "sym_addr"
+        .tls_addr => "tls_addr"
+        .load => "load"
+        .store => "store"
+        .memcpy => "memcpy"
+        .memfill => "memfill"
+        .atomic_load => "atomic_load"
+        .atomic_store => "atomic_store"
+        .atomic_rmw => "atomic_rmw"
+        .atomic_cas => "atomic_cas"
+        .fence => "fence"
+        .call => "call"
+        .call_indirect => "call_indirect"
+        .jmp => "jmp"
+        .br_if => "br_if"
+        .br_table => "br_table"
+        .ret => "ret"
+        .trap => "trap"
+        .unreachable => "unreachable"
+        .dbg_value => "dbg_value"
+        .dbg_declare => "dbg_declare"
+        .frame_note => "frame_note"
+
+;;; Parses an `Opcode` from its canonical `.tssa` mnemonic.
+public parseOpcode = fun s: ptr $Rs slice U8 -> opt Opcode with [/mem/Read Rs].
+    i = local U8 0
+    while i <= 78.
+        op : Opcode = /unsafe/eraseAction (/refl/bitCast Opcode i)
+        when /str/eql s (opcodeName op). return op
+        i <- i + 1
+    null
+
+;;; Returns the canonical text name of an `IcmpCond`.
+public icmpName = fun c: IcmpCond -> ptr 'Constant slice U8.
+    match c.
+        .eq => "eq"
+        .ne => "ne"
+        .slt => "slt"
+        .sle => "sle"
+        .sgt => "sgt"
+        .sge => "sge"
+        .ult => "ult"
+        .ule => "ule"
+        .ugt => "ugt"
+        .uge => "uge"
+
+;;; Parses an `IcmpCond` from its canonical text name.
+public parseIcmp = fun s: ptr $Rs slice U8 -> opt IcmpCond with [/mem/Read Rs].
+    i = local U8 0
+    while i <= 9.
+        c : IcmpCond = /unsafe/eraseAction (/refl/bitCast IcmpCond i)
+        when /str/eql s (icmpName c). return c
+        i <- i + 1
+    null
+
+;;; Returns the canonical text name of an `FcmpCond`.
+public fcmpName = fun c: FcmpCond -> ptr 'Constant slice U8.
+    match c.
+        .oeq => "oeq"
+        .one => "one"
+        .olt => "olt"
+        .ole => "ole"
+        .ogt => "ogt"
+        .oge => "oge"
+        .ueq => "ueq"
+        .une => "une"
+        .ult => "ult"
+        .ule => "ule"
+        .ugt => "ugt"
+        .uge => "uge"
+        .ord => "ord"
+        .uno => "uno"
+
+;;; Parses an `FcmpCond` from its canonical text name.
+public parseFcmp = fun s: ptr $Rs slice U8 -> opt FcmpCond with [/mem/Read Rs].
+    i = local U8 0
+    while i <= 13.
+        c : FcmpCond = /unsafe/eraseAction (/refl/bitCast FcmpCond i)
+        when /str/eql s (fcmpName c). return c
+        i <- i + 1
+    null
+
+;;; Returns the canonical text name of a `Linkage`.
+public linkageName = fun l: Linkage -> ptr 'Constant slice U8.
+    match l.
+        .internal => "internal"
+        .export => "export"
+        .import => "import"
+        .weak => "weak"
+
+;;; Parses a `Linkage` from its canonical text name.
+public parseLinkage = fun s: ptr $Rs slice U8 -> opt Linkage with [/mem/Read Rs].
+    when /str/eql s "internal". return .internal
+    when /str/eql s "export". return .export
+    when /str/eql s "import". return .import
+    when /str/eql s "weak". return .weak
+    null
+
+;;; Returns the canonical text name of a `DataKind`.
+public dataKindName = fun k: DataKind -> ptr 'Constant slice U8.
+    match k.
+        .rodata => "rodata"
+        .data => "data"
+        .bss => "bss"
+        .tdata => "tdata"
+        .tbss => "tbss"
+        .custom => "custom"
+
+;;; Parses a `DataKind` from its canonical text name.
+public parseDataKind = fun s: ptr $Rs slice U8 -> opt DataKind with [/mem/Read Rs].
+    when /str/eql s "rodata". return .rodata
+    when /str/eql s "data". return .data
+    when /str/eql s "bss". return .bss
+    when /str/eql s "tdata". return .tdata
+    when /str/eql s "tbss". return .tbss
+    when /str/eql s "custom". return .custom
+    null
+
+;;; Returns the canonical text name of an `AtomicRmwOp`.
+public atomicRmwName = fun op: AtomicRmwOp -> ptr 'Constant slice U8.
+    match op.
+        .xchg => "xchg"
+        .add => "add"
+        .sub => "sub"
+        .and_op => "and"
+        .or_op => "or"
+        .xor_op => "xor"
+
+;;; Parses an `AtomicRmwOp` from its canonical text name.
+public parseAtomicRmw = fun s: ptr $Rs slice U8 -> opt AtomicRmwOp with [/mem/Read Rs].
+    when /str/eql s "xchg". return .xchg
+    when /str/eql s "add". return .add
+    when /str/eql s "sub". return .sub
+    when /str/eql s "and". return .and_op
+    when /str/eql s "or". return .or_op
+    when /str/eql s "xor". return .xor_op
+    null
+
+;;; Returns the canonical text name of a `MemOrder`.
+public memOrderName = fun mo: MemOrder -> ptr 'Constant slice U8.
+    match mo.
+        .relaxed => "relaxed"
+        .acquire => "acquire"
+        .release => "release"
+        .acq_rel => "acq_rel"
+        .seq_cst => "seq_cst"
+
+;;; Parses a `MemOrder` from its canonical text name.
+public parseMemOrder = fun s: ptr $Rs slice U8 -> opt MemOrder with [/mem/Read Rs].
+    when /str/eql s "relaxed". return .relaxed
+    when /str/eql s "acquire". return .acquire
+    when /str/eql s "release". return .release
+    when /str/eql s "acq_rel". return .acq_rel
+    when /str/eql s "seq_cst". return .seq_cst
+    null
+
+;;; Returns the canonical text name of a `FrameNoteKind`.
+public frameNoteKindName = fun k: FrameNoteKind -> ptr 'Constant slice U8.
+    match k.
+        .safepoint => "safepoint"
+        .cont_entry => "cont_entry"
+        .cont_suspend => "cont_suspend"
+        .effect_handler => "effect_handler"
+        .ev_slot_bind => "ev_slot_bind"
+
+;;; Parses a `FrameNoteKind` from its canonical text name.
+public parseFrameNoteKind = fun s: ptr $Rs slice U8 -> opt FrameNoteKind with [/mem/Read Rs].
+    when /str/eql s "safepoint". return .safepoint
+    when /str/eql s "cont_entry". return .cont_entry
+    when /str/eql s "cont_suspend". return .cont_suspend
+    when /str/eql s "effect_handler". return .effect_handler
+    when /str/eql s "ev_slot_bind". return .ev_slot_bind
+    null

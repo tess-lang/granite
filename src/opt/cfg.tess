@@ -1,0 +1,420 @@
+;;; Control-flow graph analysis (RPO, predecessors, Cooper-Harvey-Kennedy dominators,
+;;; loop nesting depth) and structural CFG transforms (dead-block pruning, critical-edge splitting).
+
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+
+public invalid_rpo : U32 = 0xFFFFFFFF
+
+;;; Computed CFG, RPO numbering, dominator tree, and loop depth for a `Function`.
+public CfgInfo = fun R: Region -> Type.
+    newtype struct {
+        .rpo_order: /mem/ArrayList R ids/BlockId = (/mem/ArrayList R ids/BlockId).empty
+        .rpo_num: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .idom: /mem/ArrayList R ids/BlockId = (/mem/ArrayList R ids/BlockId).empty
+        .preds_start: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .preds_len: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .preds_pool: /mem/ArrayList R ids/BlockId = (/mem/ArrayList R ids/BlockId).empty
+        .loop_depth: /mem/ArrayList R U16 = (/mem/ArrayList R U16).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.rpo_order.deinit ()
+            self.rpo_num.deinit ()
+            self.idom.deinit ()
+            self.preds_start.deinit ()
+            self.preds_len.deinit ()
+            self.preds_pool.deinit ()
+            self.loop_depth.deinit ()
+
+        isReachable = fun self: ptr $R2 Self, bid: ids/BlockId -> Bool with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            i = bid.toUSize ()
+            i < self.rpo_num.len () and self.rpo_num[i] != invalid_rpo
+
+        predsOf = fun self: ptr $R2 Self, bid: ids/BlockId -> ptr R slice ids/BlockId with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            i = bid.toUSize ()
+            s = USize self.preds_start[i]
+            e = s + USize self.preds_len[i]
+            (self.preds_pool.slice ())[s ..< e]
+
+        ;;; Returns `true` when block `a` dominates block `b` (reflexive: `a == b` is `true`).
+        dominates = fun self: ptr $R2 Self, a: ids/BlockId, b: ids/BlockId -> Bool with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            when a == b. return true
+            unless self.isReachable a and self.isReachable b. return false
+            ra = self.rpo_num[a.toUSize ()]
+            cur = local b
+            while cur.isValid ().
+                when cur == a. return true
+                rc = self.rpo_num[cur.toUSize ()]
+                when rc <= ra. return false
+                parent = self.idom[cur.toUSize ()]
+                when parent == cur. return false
+                cur <- parent
+            false
+
+;;; Appends all successor blocks of `bid` (based on its terminating instruction) to `out`.
+public collectSuccs = fun
+    f: ptr $Rf (m/Function $Rm)
+    bid: ids/BlockId
+    out: ptr $Ro (/mem/ArrayList $Ra ids/BlockId)
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    b = f.blocks[bid.toUSize ()]
+    when b.dead or not b.last.isValid (). return
+    term = f.getInst b.last
+    match term.op.
+        .jmp => when term.target0.isValid (). out.append term.target0
+        .br_if => do
+            when term.target0.isValid (). out.append term.target0
+            when term.target1.isValid (). out.append term.target1
+        .br_table => do
+            jtid = ids/JtId.fromRaw term.aux_u32
+            when jtid.toUSize () < f.jump_tables.len ().
+                jt = f.jump_tables[jtid.toUSize ()]
+                when jt.default_block.isValid (). out.append jt.default_block
+                ts = f.jtTargets jtid
+                i = local USize 0
+                while i < ts.len.
+                    when ts[i].isValid (). out.append ts[i]
+                    i <- i + 1
+        _ => ()
+
+private intersectDom = fun
+    rpo_num: ptr $Rr slice U32
+    idom: ptr $Rd slice ids/BlockId
+    a_in: ids/BlockId
+    b_in: ids/BlockId
+-> ids/BlockId with [/mem/Read Rr, /mem/Read Rd].
+    f1 = local a_in
+    f2 = local b_in
+    while f1 != f2.
+        while rpo_num[f1.toUSize ()] > rpo_num[f2.toUSize ()].
+            f1 <- idom[f1.toUSize ()]
+        while rpo_num[f2.toUSize ()] > rpo_num[f1.toUSize ()].
+            f2 <- idom[f2.toUSize ()]
+    f1
+
+private DfsFrame = struct {
+    .bid: ids/BlockId = ids/BlockId.invalid
+    .next_succ: U32 = 0
+    .succ_start: U32 = 0
+    .succ_len: U32 = 0
+}
+
+;;; Computes RPO, predecessors, Cooper-Harvey-Kennedy dominator tree, and loop nesting depth.
+public analyze = fun
+    R: Region
+    f: ptr $Rf (m/Function $Rm)
+-> CfgInfo R with [/mem/Read Rf, /mem/Read Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    info = local (CfgInfo R).empty
+    unwind defer info.deinit ()
+
+    nb = f.blockCount ()
+    info.rpo_num.ensureCapacity nb
+    info.idom.ensureCapacity nb
+    info.preds_start.ensureCapacity nb
+    info.preds_len.ensureCapacity nb
+    info.loop_depth.ensureCapacity nb
+    i0 = local USize 0
+    while i0 < nb.
+        info.rpo_num.append invalid_rpo
+        info.idom.append ids/BlockId.invalid
+        info.preds_start.append 0
+        info.preds_len.append 0
+        info.loop_depth.append 0
+        i0 <- i0 + 1
+
+    when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb. return info
+    when f.blocks[f.entry.toUSize ()].dead. return info
+
+    ;; Iterative DFS postorder from entry
+    visited = local (/mem/ArrayList R Bool).empty
+    defer visited.deinit ()
+    visited.ensureCapacity nb
+    vi = local USize 0
+    while vi < nb.
+        visited.append false
+        vi <- vi + 1
+
+    post = local (/mem/ArrayList R ids/BlockId).empty
+    defer post.deinit ()
+    succ_scratch = local (/mem/ArrayList R ids/BlockId).empty
+    defer succ_scratch.deinit ()
+    stack = local (/mem/ArrayList R DfsFrame).empty
+    defer stack.deinit ()
+
+    (visited.slice ())[f.entry.toUSize ()] <- true
+    s0 = /instr/castWrap U32 (succ_scratch.len ())
+    collectSuccs f f.entry @succ_scratch
+    l0 = /instr/castWrap U32 (succ_scratch.len ()) - s0
+    stack.append DfsFrame{ .bid = f.entry, .next_succ = 0, .succ_start = s0, .succ_len = l0 }
+
+    while stack.len () > 0.
+        top_idx = stack.len () - 1
+        top = stack.getPtr top_idx catch unreachable
+        if top.next_succ < top.succ_len.
+            sb = succ_scratch[USize (top.succ_start + top.next_succ)]
+            top.next_succ <- top.next_succ + 1
+            when
+                sb.toUSize () < nb
+                not visited[sb.toUSize ()]
+                not f.blocks[sb.toUSize ()].dead
+            .
+                (visited.slice ())[sb.toUSize ()] <- true
+                ss = /instr/castWrap U32 (succ_scratch.len ())
+                collectSuccs f sb @succ_scratch
+                sl = /instr/castWrap U32 (succ_scratch.len ()) - ss
+                stack.append DfsFrame{ .bid = sb, .next_succ = 0, .succ_start = ss, .succ_len = sl }
+        else
+            done_b = top.bid
+            _ = stack.pop ()
+            post.append done_b
+
+    ;; Reverse postorder
+    nr = post.len ()
+    info.rpo_order.ensureCapacity nr
+    ri = local nr
+    while ri > 0.
+        ri <- ri - 1
+        bid = post[ri]
+        rpos = /instr/castWrap U32 (info.rpo_order.len ())
+        (info.rpo_num.slice ())[bid.toUSize ()] <- rpos
+        info.rpo_order.append bid
+
+    ;; Build flat predecessor lists (reachable predecessors only)
+    pred_lists = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
+    defer do
+        pls = pred_lists.slice ()
+        pi = local USize 0
+        while pi < pls.len.
+            pls[pi].deinit ()
+            pi <- pi + 1
+        pred_lists.deinit ()
+    pred_lists.ensureCapacity nb
+    pi0 = local USize 0
+    while pi0 < nb.
+        pred_lists.append (/mem/ArrayList R ids/BlockId).empty
+        pi0 <- pi0 + 1
+
+    tmp_succs = local (/mem/ArrayList R ids/BlockId).empty
+    defer tmp_succs.deinit ()
+    rpo_sl = info.rpo_order.slice ()
+    k = local USize 0
+    while k < rpo_sl.len.
+        b = rpo_sl[k]
+        tmp_succs.clear ()
+        collectSuccs f b @tmp_succs
+        ts = tmp_succs.slice ()
+        ti = local USize 0
+        while ti < ts.len.
+            dst = ts[ti]
+            when dst.toUSize () < nb and info.isReachable dst.
+                (pred_lists.getPtr (dst.toUSize ()) catch unreachable).append b
+            ti <- ti + 1
+        k <- k + 1
+
+    bi = local USize 0
+    while bi < nb.
+        pl = pred_lists[bi].slice ()
+        (info.preds_start.slice ())[bi] <- /instr/castWrap U32 (info.preds_pool.len ())
+        (info.preds_len.slice ())[bi] <- /instr/castWrap U32 pl.len
+        info.preds_pool.appendSlice pl
+        bi <- bi + 1
+
+    ;; Cooper-Harvey-Kennedy iterative dominators
+    (info.idom.slice ())[f.entry.toUSize ()] <- f.entry
+    changed = local true
+    while changed.
+        changed <- false
+        idx = local USize 1
+        while idx < rpo_sl.len.
+            b = rpo_sl[idx]
+            ps = info.predsOf b
+            new_idom = local ids/BlockId.invalid
+            pi = local USize 0
+            while pi < ps.len.
+                pr = ps[pi]
+                when info.idom[pr.toUSize ()].isValid ().
+                    if not new_idom.isValid ().
+                        new_idom <- pr
+                    else
+                        new_idom <- intersectDom (info.rpo_num.slice ()) (info.idom.slice ()) pr new_idom
+                pi <- pi + 1
+            when new_idom.isValid () and info.idom[b.toUSize ()] != new_idom.
+                (info.idom.slice ())[b.toUSize ()] <- new_idom
+                changed <- true
+            idx <- idx + 1
+
+    ;; Natural loop depth via back-edges (`b -> h` where `h` dominates `b`)
+    in_loop = local (/mem/ArrayList R U32).empty
+    defer in_loop.deinit ()
+    in_loop.ensureCapacity nb
+    li0 = local USize 0
+    while li0 < nb.
+        in_loop.append 0
+        li0 <- li0 + 1
+    work = local (/mem/ArrayList R ids/BlockId).empty
+    defer work.deinit ()
+    loop_gen = local U32 0
+
+    k2 = local USize 0
+    while k2 < rpo_sl.len.
+        b = rpo_sl[k2]
+        tmp_succs.clear ()
+        collectSuccs f b @tmp_succs
+        ts = tmp_succs.slice ()
+        ti = local USize 0
+        while ti < ts.len.
+            h = ts[ti]
+            when info.dominates h b.
+                loop_gen <- loop_gen + 1
+                gen = loop_gen
+                (in_loop.slice ())[h.toUSize ()] <- gen
+                (info.loop_depth.slice ())[h.toUSize ()] <- info.loop_depth[h.toUSize ()] + 1
+                work.clear ()
+                unless b == h.
+                    (in_loop.slice ())[b.toUSize ()] <- gen
+                    (info.loop_depth.slice ())[b.toUSize ()] <- info.loop_depth[b.toUSize ()] + 1
+                    work.append b
+                while work.len () > 0.
+                    cur = work.pop () orelse break
+                    cps = info.predsOf cur
+                    cpi = local USize 0
+                    while cpi < cps.len.
+                        pr = cps[cpi]
+                        when in_loop[pr.toUSize ()] != gen.
+                            (in_loop.slice ())[pr.toUSize ()] <- gen
+                            (info.loop_depth.slice ())[pr.toUSize ()] <- info.loop_depth[pr.toUSize ()] + 1
+                            work.append pr
+                        cpi <- cpi + 1
+            ti <- ti + 1
+        k2 <- k2 + 1
+
+    info
+
+;;; Marks all blocks unreachable from `f.entry` as `.dead = true`.
+;;; Returns the number of newly killed blocks.
+public pruneUnreachable = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
+    with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        info = local analyze R f
+        defer info.deinit ()
+        killed = local USize 0
+        nb = f.blockCount ()
+        i = local USize 0
+        while i < nb.
+            bp = f.getBlockPtr (ids/BlockId.fromUSize i)
+            when not bp.dead and not info.isReachable (ids/BlockId.fromUSize i).
+                bp.dead <- true
+                killed <- killed + 1
+            i <- i + 1
+        killed
+
+;;; Splits every critical edge (`src` with >= 2 successors -> `dst` with >= 2 predecessors)
+;;; by inserting an empty forwarding block so parallel-copy lowering has dedicated edge blocks.
+;;; Returns the number of split edges.
+public splitCriticalEdges = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
+    with [
+        /mem/ReadWrite Rf
+        /mem/ReadWrite Rm
+        /mem/Alloc Rm
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        info = local analyze R f
+        defer info.deinit ()
+        splits = local USize 0
+        rpo = info.rpo_order.slice ()
+        ri = local USize 0
+        while ri < rpo.len.
+            src = rpo[ri]
+            bp = f.getBlockPtr src
+            when bp.last.isValid ().
+                tid = bp.last
+                term = f.getInst tid
+                when term.op == .br_if.
+                    t0 = term.target0
+                    t1 = term.target1
+                    split0 = t0.isValid () and (info.predsOf t0).len > 1
+                    split1 = t1.isValid () and (info.predsOf t1).len > 1
+                    when split0 or split1.
+                        all_args = local (/mem/ArrayList R ids/ValueId).empty
+                        defer all_args.deinit ()
+                        all_args.appendSlice (f.instArgs term)
+                        split_idx = USize term.aux_u32
+                        a_sl = all_args.slice ()
+                        then_args = a_sl[0 ..< split_idx]
+                        else_args = a_sl[split_idx ..< a_sl.len]
+
+                        new_t0 = local t0
+                        new_t1 = local t1
+                        new_then_args = local (/mem/ArrayList R ids/ValueId).empty
+                        defer new_then_args.deinit ()
+                        new_else_args = local (/mem/ArrayList R ids/ValueId).empty
+                        defer new_else_args.deinit ()
+
+                        if split0.
+                            edge_b = f.createBlock ()
+                            p_start = f.pushArgs then_args
+                            ji = f.allocInst m/Inst{
+                                .op = .jmp
+                                .ty = .void_ty
+                                .target0 = t0
+                                .args_start = p_start
+                                .args_len = /instr/castWrap U32 then_args.len
+                                .loc = term.loc
+                            }
+                            f.appendInst edge_b ji
+                            new_t0 <- edge_b
+                            splits <- splits + 1
+                        else
+                            new_then_args.appendSlice then_args
+
+                        if split1.
+                            edge_b = f.createBlock ()
+                            p_start = f.pushArgs else_args
+                            ji = f.allocInst m/Inst{
+                                .op = .jmp
+                                .ty = .void_ty
+                                .target0 = t1
+                                .args_start = p_start
+                                .args_len = /instr/castWrap U32 else_args.len
+                                .loc = term.loc
+                            }
+                            f.appendInst edge_b ji
+                            new_t1 <- edge_b
+                            splits <- splits + 1
+                        else
+                            new_else_args.appendSlice else_args
+
+                        tp = f.getInstPtr tid
+                        ns = f.pushArgs (new_then_args.slice ())
+                        _ = f.pushArgs (new_else_args.slice ())
+                        tp.target0 <- new_t0
+                        tp.target1 <- new_t1
+                        tp.args_start <- ns
+                        tp.args_len <- /instr/castWrap U32 (new_then_args.len () + new_else_args.len ())
+                        tp.aux_u32 <- /instr/castWrap U32 (new_then_args.len ())
+            ri <- ri + 1
+        splits

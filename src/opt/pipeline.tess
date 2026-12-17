@@ -1,0 +1,58 @@
+;;; Mid-end SSA optimization pipeline driver.
+
+ids = ~/ir/ids
+m = ~/ir/module
+cfg = ~/opt/cfg
+fold = ~/opt/fold
+gvn = ~/opt/gvn
+m2r = ~/opt/mem2reg
+
+;;; Optimization level controlling the mid-end SSA pass pipeline.
+public OptLevel = enum [/attr/backing U8] {
+    .none = 0
+    .basic = 1
+    .full = 2
+}
+
+;;; Runs the selected SSA optimization pipeline on a single function `f`.
+public optimizeFunc = fun R: Region, f: ptr $Rf (m/Function $Rm), level: OptLevel -> ()
+    with [
+        /mem/ReadWrite Rf
+        /mem/ReadWrite Rm
+        /mem/Alloc Rm
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        when level == .none. return
+        _ = cfg/pruneUnreachable R f
+        _ = m2r/runMem2Reg R f
+        _ = fold/foldFunc R f
+        _ = cfg/pruneUnreachable R f
+        _ = gvn/runDce R f
+        when level == .full.
+            round = local USize 0
+            while round < 3.
+                c0 = fold/foldFunc R f
+                c1 = cfg/pruneUnreachable R f
+                c2 = gvn/runGvn R f
+                c3 = gvn/runDce R f
+                when c0 + c1 + c2 + c3 == 0. break
+                round <- round + 1
+
+;;; Runs the selected SSA optimization pipeline across all defined functions in `mod`.
+public optimizeModule = fun R: Region, mod: ptr $Rmod (m/Module $Rm), level: OptLevel -> ()
+    with [
+        /mem/ReadWrite Rmod
+        /mem/ReadWrite Rm
+        /mem/Alloc Rm
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        when level == .none. return
+        nf = mod.funcs.len ()
+        i = local USize 0
+        while i < nf.
+            optimizeFunc R (mod.getFuncPtr (ids/FuncId.fromUSize i)) level
+            i <- i + 1

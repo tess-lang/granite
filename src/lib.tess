@@ -1,0 +1,11 @@
+;;; Standalone target-independent SSA IR, mid-end optimizer, Braun-Hack register allocator,
+;;; native machine backends (`x86_64` and `aarch64`), and object file emitters.
+
+public target = ~/target
+public ir = ~/ir/mod
+public opt = ~/opt/mod
+public regalloc = ~/regalloc/mod
+public obj = ~/obj/mod
+public x86_64 = ~/arch/x86_64/mod
+public aarch64 = ~/arch/aarch64/mod
+public compile = ~/compile

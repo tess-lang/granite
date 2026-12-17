@@ -1,0 +1,576 @@
+;;; Deterministic `.tssa` text printer for `ssa/ir/Module` and `Function`.
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+
+private writeU64 = fun out: ptr $Ro (/mem/ArrayList $Ra U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        buf = local [U8 0] ** 24
+        sl = /str/formatUInt (@buf)[0 ..< 24] v catch unreachable
+        out.appendSlice sl
+
+private writeI64 = fun out: ptr $Ro (/mem/ArrayList $Ra U8), v: I64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        buf = local [U8 0] ** 24
+        sl = /str/formatInt (@buf)[0 ..< 24] v catch unreachable
+        out.appendSlice sl
+
+private writeHexU64 = fun out: ptr $Ro (/mem/ArrayList $Ra U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        hex = "0123456789abcdef"
+        out.appendSlice "0x"
+        when v == 0.
+            out.append (U8 '0')
+            return
+        buf = local [U8 0] ** 16
+        n = local USize 0
+        cur = local v
+        while cur > 0.
+            buf[n] <- hex[USize (/instr/castWrap U8 (cur band 0xF))]
+            cur <- cur bshr 4
+            n <- n + 1
+        while n > 0.
+            n <- n - 1
+            out.append buf[n]
+
+private writeQuoted = fun out: ptr $Ro (/mem/ArrayList $Ra U8), s: ptr $Rs slice U8 -> ()
+    with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        out.append (U8 '"')
+        i = local USize 0
+        while i < s.len.
+            b = s[i]
+            if b == U8 '"'. out.appendSlice "\\\""
+            else if b == U8 '\\'. out.appendSlice "\\\\"
+            else if b == U8 '\n'. out.appendSlice "\\n"
+            else if b == U8 '\r'. out.appendSlice "\\r"
+            else if b == U8 '\t'. out.appendSlice "\\t"
+            else out.append b
+            i <- i + 1
+        out.append (U8 '"')
+
+private writeVal = fun out: ptr $Ro (/mem/ArrayList $Ra U8), v_disp: ptr $Rv slice U32, v: ids/ValueId -> ()
+    with [/mem/Read Rv, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
+        out.append (U8 'v')
+        idx = v.toUSize ()
+        num = if idx < v_disp.len and v_disp[idx] != 0xFFFFFFFF. v_disp[idx] else v.raw ()
+        writeU64 out (U64 num)
+
+private writeBlockRef = fun
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+    b_disp: ptr $Rb slice U32
+    v_disp: ptr $Rv slice U32
+    bid: ids/BlockId
+    args: ptr $Ra2 slice ids/ValueId
+-> () with [
+    /mem/Read Rb
+    /mem/Read Rv
+    /mem/Read Ra2
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    out.appendSlice "bb"
+    bidx = bid.toUSize ()
+    bnum = if bidx < b_disp.len and b_disp[bidx] != 0xFFFFFFFF. b_disp[bidx] else bid.raw ()
+    writeU64 out (U64 bnum)
+    when args.len > 0.
+        out.append (U8 '(')
+        i = local USize 0
+        while i < args.len.
+            when i > 0. out.appendSlice ", "
+            writeVal out v_disp args[i]
+            i <- i + 1
+        out.append (U8 ')')
+
+;;; Prints a single `Function` into `out` in canonical `.tssa` syntax.
+public formatFunc = fun
+    mod: ptr $Rmod (m/Module $Rm)
+    fid: ids/FuncId
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    f = mod.getFuncPtr fid
+    sym = mod.symbols[f.sym.toUSize ()]
+
+    ;; Assign canonical dense block and value display IDs in exact block/instruction print order
+    ;; so formatting is invariant across builder call order and optimization passes.
+    bs = f.blocks.slice ()
+    b_disp_list = local (/mem/ArrayList Ra U32).empty
+    defer b_disp_list.deinit ()
+    b_disp_list.ensureCapacity bs.len
+    b0 = local USize 0
+    while b0 < bs.len.
+        b_disp_list.append 0xFFFFFFFF
+        b0 <- b0 + 1
+
+    nv = f.valueCount ()
+    v_disp_list = local (/mem/ArrayList Ra U32).empty
+    defer v_disp_list.deinit ()
+    v_disp_list.ensureCapacity nv
+    v0 = local USize 0
+    while v0 < nv.
+        v_disp_list.append 0xFFFFFFFF
+        v0 <- v0 + 1
+
+    next_b = local U32 0
+    next_v = local U32 0
+    bi0 = local USize 0
+    while bi0 < bs.len.
+        unless bs[bi0].dead.
+            (b_disp_list.slice ())[bi0] <- next_b
+            next_b <- next_b + 1
+            ps0 = f.blockParams (ids/BlockId.fromUSize bi0)
+            pi0 = local USize 0
+            while pi0 < ps0.len.
+                (v_disp_list.slice ())[ps0[pi0].toUSize ()] <- next_v
+                next_v <- next_v + 1
+                pi0 <- pi0 + 1
+            cur0 = local bs[bi0].first
+            while cur0.isValid ().
+                ix0 = f.getInst cur0
+                when ix0.res0.isValid ().
+                    (v_disp_list.slice ())[ix0.res0.toUSize ()] <- next_v
+                    next_v <- next_v + 1
+                when ix0.res1.isValid ().
+                    (v_disp_list.slice ())[ix0.res1.toUSize ()] <- next_v
+                    next_v <- next_v + 1
+                cur0 <- ix0.next
+        bi0 <- bi0 + 1
+
+    b_disp = b_disp_list.slice ()
+    v_disp = v_disp_list.slice ()
+
+    out.appendSlice "fn "
+    out.appendSlice (op/linkageName sym.linkage)
+    out.appendSlice " @"
+    out.appendSlice (mod.getStr sym.name)
+    out.append (U8 '(')
+    when f.entry.isValid ().
+        ep = f.blockParams f.entry
+        pi = local USize 0
+        while pi < ep.len.
+            when pi > 0. out.appendSlice ", "
+            writeVal out v_disp ep[pi]
+            out.appendSlice ": "
+            out.appendSlice (tgt/typeName (f.valueType ep[pi]))
+            pi <- pi + 1
+    out.appendSlice ") -> "
+    out.appendSlice (tgt/typeName f.abi_ret.ty)
+    out.appendSlice " cc "
+    out.appendSlice (tgt/callConvName f.call_conv)
+    out.appendSlice " {\n"
+
+    ;; Stack slots
+    slots = f.slots.slice ()
+    si = local USize 0
+    while si < slots.len.
+        out.appendSlice "  ss"
+        writeU64 out (U64 si)
+        out.appendSlice " = slot "
+        writeU64 out (U64 slots[si].size)
+        out.appendSlice " align "
+        writeU64 out (U64 slots[si].align)
+        when slots[si].name.isValid ().
+            out.append (U8 ' ')
+            writeQuoted out (mod.getStr slots[si].name)
+        out.append (U8 '\n')
+        si <- si + 1
+
+    ;; Debug variables
+    dvs = f.debug_vars.slice ()
+    di = local USize 0
+    while di < dvs.len.
+        out.appendSlice "  dv"
+        writeU64 out (U64 di)
+        out.appendSlice " = var "
+        if dvs[di].name.isValid (). writeQuoted out (mod.getStr dvs[di].name) else out.appendSlice "\"\""
+        out.append (U8 ' ')
+        out.appendSlice (tgt/typeName dvs[di].ty)
+        when dvs[di].is_param.
+            out.appendSlice " param "
+            writeU64 out (U64 dvs[di].param_index)
+        out.append (U8 '\n')
+        di <- di + 1
+
+    ;; Jump tables
+    jts = f.jump_tables.slice ()
+    ji = local USize 0
+    while ji < jts.len.
+        out.appendSlice "  jt"
+        writeU64 out (U64 ji)
+        out.appendSlice " = jt default bb"
+        db_idx = jts[ji].default_block.toUSize ()
+        writeU64 out (U64 (if
+            db_idx < b_disp.len
+            b_disp[db_idx] != 0xFFFFFFFF
+        .
+            b_disp[db_idx] else jts[ji].default_block.raw ()))
+        out.appendSlice " ["
+        ts = f.jtTargets (ids/JtId.fromUSize ji)
+        ti = local USize 0
+        while ti < ts.len.
+            when ti > 0. out.appendSlice ", "
+            out.appendSlice "bb"
+            tb_idx = ts[ti].toUSize ()
+            writeU64 out (U64 (if
+                tb_idx < b_disp.len
+                b_disp[tb_idx] != 0xFFFFFFFF
+            .
+                b_disp[tb_idx] else ts[ti].raw ()))
+            ti <- ti + 1
+        out.appendSlice "]\n"
+        ji <- ji + 1
+
+    ;; Basic blocks
+    bi = local USize 0
+    while bi < bs.len.
+        unless bs[bi].dead.
+            bid = ids/BlockId.fromUSize bi
+            out.appendSlice "bb"
+            writeU64 out (U64 b_disp[bi])
+            ps = f.blockParams bid
+            when ps.len > 0.
+                out.append (U8 '(')
+                pi = local USize 0
+                while pi < ps.len.
+                    when pi > 0. out.appendSlice ", "
+                    writeVal out v_disp ps[pi]
+                    out.appendSlice ": "
+                    out.appendSlice (tgt/typeName (f.valueType ps[pi]))
+                    pi <- pi + 1
+                out.append (U8 ')')
+            out.appendSlice ":\n"
+
+            cur = local bs[bi].first
+            while cur.isValid ().
+                ix = f.getInst cur
+                out.appendSlice "  "
+                when ix.res0.isValid ().
+                    writeVal out v_disp ix.res0
+                    out.appendSlice ": "
+                    out.appendSlice (tgt/typeName ix.ty)
+                    when ix.res1.isValid ().
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.res1
+                        out.appendSlice ": i8"
+                    out.appendSlice " = "
+                out.appendSlice (op/opcodeName ix.op)
+
+                match ix.op.
+                    .iconst => do
+                        out.append (U8 ' ')
+                        writeI64 out (/refl/bitCast I64 ix.aux_u64)
+                    .fconst => do
+                        out.append (U8 ' ')
+                        writeHexU64 out ix.aux_u64
+                    .copy | .neg | .not_op | .clz | .ctz | .popcnt | .fneg | .fabs | .fsqrt | .ffloor | .fceil | .ftrunc | .fround | .sext | .zext | .trunc | .sitofp | .uitofp | .fptosi | .fptoui | .fpext | .fptrunc | .bitcast => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                    .add | .sub | .mul | .sdiv | .udiv | .srem | .urem | .sadd_ovf | .uadd_ovf | .ssub_ovf | .usub_ovf | .smul_ovf | .umul_ovf | .and_op | .or_op | .xor_op | .shl | .lshr | .ashr | .rotl | .rotr | .fadd | .fsub | .fmul | .fdiv | .fmin | .fmax => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .fma | .select => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.c
+                    .icmp => do
+                        c : op/IcmpCond = /unsafe/eraseAction (/refl/bitCast op/IcmpCond (/instr/castWrap U8 ix.aux_u32))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/icmpName c)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .fcmp => do
+                        c : op/FcmpCond = /unsafe/eraseAction (/refl/bitCast op/FcmpCond (/instr/castWrap U8 ix.aux_u32))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/fcmpName c)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .slot_addr => do
+                        out.appendSlice " ss"
+                        writeU64 out (U64 ix.aux_u32)
+                        when ix.aux_u64 != 0.
+                            out.appendSlice " +"
+                            writeU64 out ix.aux_u64
+                    .sym_addr | .tls_addr => do
+                        out.appendSlice " @"
+                        out.appendSlice (mod.symName (ids/SymId.fromRaw ix.aux_u32))
+                    .load => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        off = /refl/bitCast I64 ix.aux_u64
+                        when off != 0.
+                            out.appendSlice " off "
+                            writeI64 out off
+                        out.appendSlice " align "
+                        writeU64 out (U64 ix.aux_u32)
+                    .store => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                        off = /refl/bitCast I64 ix.aux_u64
+                        when off != 0.
+                            out.appendSlice " off "
+                            writeI64 out off
+                        out.appendSlice " align "
+                        writeU64 out (U64 ix.aux_u32)
+                    .memcpy | .memfill => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.c
+                        out.appendSlice " align "
+                        writeU64 out (U64 ix.aux_u32)
+                    .atomic_load => do
+                        mo : op/MemOrder = /unsafe/eraseAction (/refl/bitCast op/MemOrder (/instr/castWrap U8 ix.aux_u32))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/memOrderName mo)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                    .atomic_store => do
+                        mo : op/MemOrder = /unsafe/eraseAction (/refl/bitCast op/MemOrder (/instr/castWrap U8 ix.aux_u32))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/memOrderName mo)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .atomic_rmw => do
+                        rmw : op/AtomicRmwOp = /unsafe/eraseAction (/refl/bitCast op/AtomicRmwOp (/instr/castWrap U8 (ix.aux_u32 band 0xFF)))
+                        mo : op/MemOrder = /unsafe/eraseAction (/refl/bitCast op/MemOrder (/instr/castWrap U8 ((ix.aux_u32 bshr 8) band 0xFF)))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/atomicRmwName rmw)
+                        out.append (U8 ' ')
+                        out.appendSlice (op/memOrderName mo)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .atomic_cas => do
+                        mo : op/MemOrder = /unsafe/eraseAction (/refl/bitCast op/MemOrder (/instr/castWrap U8 ix.aux_u32))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/memOrderName mo)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.c
+                    .fence => do
+                        mo : op/MemOrder = /unsafe/eraseAction (/refl/bitCast op/MemOrder (/instr/castWrap U8 ix.aux_u32))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/memOrderName mo)
+                    .call => do
+                        out.appendSlice " @"
+                        out.appendSlice (mod.symName (ids/SymId.fromRaw ix.aux_u32))
+                        out.append (U8 '(')
+                        args = f.instArgs ix
+                        ai = local USize 0
+                        while ai < args.len.
+                            when ai > 0. out.appendSlice ", "
+                            writeVal out v_disp args[ai]
+                            ai <- ai + 1
+                        out.append (U8 ')')
+                    .call_indirect => do
+                        cc : tgt/CallConv = /unsafe/eraseAction (/refl/bitCast tgt/CallConv (/instr/castWrap U8 ix.aux_u32))
+                        out.append (U8 ' ')
+                        out.appendSlice (tgt/callConvName cc)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.append (U8 '(')
+                        args = f.instArgs ix
+                        ai = local USize 0
+                        while ai < args.len.
+                            when ai > 0. out.appendSlice ", "
+                            writeVal out v_disp args[ai]
+                            ai <- ai + 1
+                        out.append (U8 ')')
+                    .jmp => do
+                        out.append (U8 ' ')
+                        writeBlockRef out b_disp v_disp ix.target0 (f.instArgs ix)
+                    .br_if => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        all_a = f.instArgs ix
+                        sp = USize ix.aux_u32
+                        writeBlockRef out b_disp v_disp ix.target0 all_a[0 ..< sp]
+                        out.appendSlice ", "
+                        writeBlockRef out b_disp v_disp ix.target1 all_a[sp ..< all_a.len]
+                    .br_table => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", jt"
+                        writeU64 out (U64 ix.aux_u32)
+                    .ret => do
+                        when ix.a.isValid ().
+                            out.append (U8 ' ')
+                            writeVal out v_disp ix.a
+                    .trap => do
+                        out.append (U8 ' ')
+                        writeU64 out (U64 ix.aux_u32)
+                    .unreachable => ()
+                    .dbg_value => do
+                        out.appendSlice " dv"
+                        writeU64 out (U64 ix.aux_u32)
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.a
+                    .dbg_declare => do
+                        out.appendSlice " dv"
+                        writeU64 out (U64 ix.aux_u32)
+                        out.appendSlice ", ss"
+                        writeU64 out (ix.aux_u64 band 0xFFFFFFFF)
+                        off = ix.aux_u64 bshr 32
+                        when off != 0.
+                            out.appendSlice " +"
+                            writeU64 out off
+                    .frame_note => do
+                        fk : op/FrameNoteKind = /unsafe/eraseAction (/refl/bitCast op/FrameNoteKind (/instr/castWrap U8 ix.aux_u32))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/frameNoteKindName fk)
+                        out.append (U8 ' ')
+                        writeHexU64 out ix.aux_u64
+                        args = f.instArgs ix
+                        when args.len > 0.
+                            out.appendSlice " ["
+                            ai = local USize 0
+                            while ai < args.len.
+                                when ai > 0. out.appendSlice ", "
+                                writeVal out v_disp args[ai]
+                                ai <- ai + 1
+                            out.append (U8 ']')
+
+                when op/hasSourceLoc ix.loc.
+                    out.appendSlice " !loc "
+                    writeU64 out (U64 ix.loc.file_id)
+                    out.append (U8 ':')
+                    writeU64 out (U64 ix.loc.line)
+                    out.append (U8 ':')
+                    writeU64 out (U64 ix.loc.col)
+                out.append (U8 '\n')
+                cur <- ix.next
+        bi <- bi + 1
+    out.appendSlice "}\n"
+
+;;; Prints an entire `Module` into `out` in canonical `.tssa` syntax.
+public formatModule = fun
+    mod: ptr $Rmod (m/Module $Rm)
+    out: ptr $Ro (/mem/ArrayList $Ra U8)
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Ra
+    /mem/Alloc Ra
+    /ctrl/Err
+].
+    out.appendSlice "target "
+    out.appendSlice (if mod.target.arch == .x86_64. "x86_64" else "aarch64")
+    out.append (U8 ' ')
+    out.appendSlice (match mod.target.os. .linux => "linux"; .macos => "macos"; .windows => "windows")
+    out.append (U8 ' ')
+    out.appendSlice (if mod.target.code_model == .pic. "pic" else "small")
+    out.append (U8 '\n')
+
+    sfs = mod.source_files.slice ()
+    sfi = local USize 0
+    while sfi < sfs.len.
+        out.appendSlice "file f"
+        writeU64 out (U64 sfi)
+        out.append (U8 ' ')
+        writeQuoted out (mod.getStr sfs[sfi])
+        out.append (U8 '\n')
+        sfi <- sfi + 1
+
+    ;; External import declarations
+    syms = mod.symbols.slice ()
+    syi = local USize 0
+    while syi < syms.len.
+        s = syms[syi]
+        when s.linkage == .import.
+            out.appendSlice "import "
+            out.appendSlice (if s.kind == .func. "fn" else "data")
+            when s.is_tls. out.appendSlice " tls"
+            out.appendSlice " @"
+            out.appendSlice (mod.getStr s.name)
+            out.append (U8 '\n')
+        syi <- syi + 1
+
+    ;; Data objects
+    hex = "0123456789abcdef"
+    ds = mod.data.slice ()
+    di = local USize 0
+    while di < ds.len.
+        d = ds[di]
+        sym = mod.symbols[d.sym.toUSize ()]
+        out.appendSlice "\ndata "
+        out.appendSlice (op/linkageName sym.linkage)
+        out.appendSlice " @"
+        out.appendSlice (mod.getStr sym.name)
+        out.append (U8 ' ')
+        out.appendSlice (op/dataKindName d.kind)
+        when d.kind == .custom and d.section_name.isValid ().
+            out.append (U8 ' ')
+            writeQuoted out (mod.getStr d.section_name)
+        out.appendSlice " align "
+        writeU64 out (U64 d.align)
+        out.appendSlice " {\n"
+        if d.kind == .bss or d.kind == .tbss.
+            out.appendSlice "  zero "
+            writeU64 out d.zero_len
+            out.append (U8 '\n')
+        else
+            bs = mod.dataBytes (ids/DataId.fromUSize di)
+            out.appendSlice "  bytes \""
+            bi = local USize 0
+            while bi < bs.len.
+                b = bs[bi]
+                out.append hex[USize (b bshr 4)]
+                out.append hex[USize (b band 0xF)]
+                bi <- bi + 1
+            out.appendSlice "\"\n"
+            rels = mod.dataRelocs (ids/DataId.fromUSize di)
+            ri = local USize 0
+            while ri < rels.len.
+                r = rels[ri]
+                out.appendSlice "  reloc "
+                writeU64 out (U64 r.offset)
+                out.append (U8 ' ')
+                out.appendSlice (if r.kind == .abs64. "abs64" else "rel32")
+                out.appendSlice " @"
+                out.appendSlice (mod.symName r.target)
+                out.append (U8 ' ')
+                when r.addend >= 0. out.append (U8 '+')
+                writeI64 out r.addend
+                out.append (U8 '\n')
+                ri <- ri + 1
+        out.appendSlice "}\n"
+        di <- di + 1
+
+    ;; Functions
+    nf = mod.funcs.len ()
+    fi = local USize 0
+    while fi < nf.
+        out.append (U8 '\n')
+        formatFunc mod (ids/FuncId.fromUSize fi) out
+        fi <- fi + 1

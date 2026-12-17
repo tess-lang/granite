@@ -1,0 +1,168 @@
+;;; System V AMD64 ABI (`x86_64` Linux/Unix) register bank configuration,
+;;; scalar/aggregate classification, and DWARF register numbering.
+
+x86 = /isa/x86_64/mod
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+vr = ~/regalloc/vreg
+
+;;; Returns the `i`-th SysV AMD64 argument GPR index (`rdi, rsi, rdx, rcx, r8, r9`).
+public sysvArgGpr = fun i: USize -> U8.
+    match i.
+        0 => 7
+        1 => 6
+        2 => 2
+        3 => 1
+        4 => 8
+        _ => 9
+
+;;; Returns the `i`-th SysV AMD64 argument XMM index (`xmm0..xmm7`).
+public sysvArgFpr = fun i: USize -> U8.
+    /instr/castWrap U8 i
+
+;;; Returns the `i`-th SysV AMD64 callee-saved GPR index (`rbx, r12, r13, r14, r15`).
+public sysvCalleeGpr = fun i: USize -> U8.
+    match i.
+        0 => 3
+        1 => 12
+        2 => 13
+        3 => 14
+        _ => 15
+
+;;; Reserved scratch GPRs (`r10`, `r11`) and XMMs (`xmm14`, `xmm15`).
+public scratch_gpr0 : U8 = 10
+public scratch_gpr1 : U8 = 11
+public scratch_fpr0 : U8 = 14
+public scratch_fpr1 : U8 = 15
+
+;;; Returns the Braun-Hack `RegBankConfig` for System V AMD64 (`x86_64`).
+public sysvRegBankConfig = fun () -> vr/RegBankConfig.
+    vr/RegBankConfig{
+        ;; Caller-saved allocatable GPRs: rax(0), rcx(1), rdx(2), rsi(6), rdi(7), r8(8), r9(9)
+        .gpr_caller_mask = (U64 1 bshl 0) bor (U64 1 bshl 1) bor (U64 1 bshl 2) bor (U64 1 bshl 6) bor (U64 1 bshl 7) bor (U64 1 bshl 8) bor (U64 1 bshl 9)
+        ;; Callee-saved allocatable GPRs: rbx(3), r12(12), r13(13), r14(14), r15(15)
+        .gpr_callee_mask = (U64 1 bshl 3) bor (U64 1 bshl 12) bor (U64 1 bshl 13) bor (U64 1 bshl 14) bor (U64 1 bshl 15)
+        ;; Caller-saved allocatable FPRs: xmm0..xmm13 (xmm14, xmm15 reserved as scratch)
+        .fpr_caller_mask = 0x3FFF
+        .fpr_callee_mask = 0
+        .gpr_scratch0 = scratch_gpr0
+        .gpr_scratch1 = scratch_gpr1
+        .fpr_scratch0 = scratch_fpr0
+        .fpr_scratch1 = scratch_fpr1
+        .gpr_ret_reg = 0
+        .fpr_ret_reg = 0
+        .arg_gpr_count = 6
+        .arg_fpr_count = 8
+        .arg_gpr_regs = [7, 6, 2, 1, 8, 9, 0xFF, 0xFF]
+        .arg_fpr_regs = [0, 1, 2, 3, 4, 5, 6, 7]
+        .two_address_alu = true
+    }
+
+;;; Maps a physical GPR index (`0..15`) and SSA `Type` width to its `/isa/x86_64` `Register`.
+public gprForType = fun idx: U8, ty: tgt/Type -> x86/Register.
+    raw = match ty.
+        .i8 => U8 48 + idx
+        .i16 => U8 32 + idx
+        .i32 => U8 16 + idx
+        _ => idx
+    (x86/reg/regFromRaw raw) orelse .rax
+
+;;; Maps a physical GPR index (`0..15`) to its 64-bit `/isa/x86_64` `Register`.
+public gpr64 = fun idx: U8 -> x86/Register.
+    (x86/reg/regFromRaw idx) orelse .rax
+
+;;; Maps a physical GPR index (`0..15`) to its 32-bit `/isa/x86_64` `Register`.
+public gpr32 = fun idx: U8 -> x86/Register.
+    (x86/reg/regFromRaw (U8 16 + idx)) orelse .eax
+
+;;; Maps a physical GPR index (`0..15`) to its 16-bit `/isa/x86_64` `Register`.
+public gpr16 = fun idx: U8 -> x86/Register.
+    (x86/reg/regFromRaw (U8 32 + idx)) orelse .ax
+
+;;; Maps a physical GPR index (`0..15`) to its 8-bit low `/isa/x86_64` `Register`.
+public gpr8 = fun idx: U8 -> x86/Register.
+    (x86/reg/regFromRaw (U8 48 + idx)) orelse .al
+
+;;; Maps a physical XMM index (`0..15`) to its `/isa/x86_64` `Register`.
+public xmmReg = fun idx: U8 -> x86/Register.
+    (x86/reg/regFromRaw (U8 68 + idx)) orelse .xmm0
+
+;;; Returns the `/isa/x86_64` `MemSize` corresponding to SSA `Type`.
+public memSizeForType = fun ty: tgt/Type -> x86/MemSize.
+    match ty.
+        .i8 => .byte
+        .i16 => .word
+        .i32 | .f32 => .dword
+        .v128 => .xmmword
+        _ => .qword
+
+;;; Maps an x86_64 hardware GPR index (`0..15`) to its System V DWARF register number.
+public dwarfRegNum = fun idx: U8 -> U8.
+    match idx.
+        0 => 0
+        1 => 2
+        2 => 1
+        3 => 3
+        4 => 7
+        5 => 6
+        6 => 4
+        7 => 5
+        _ => idx
+
+;;; SysV AMD64 eightbyte classification for aggregate parameter/return passing.
+public EightbyteClass = enum [/attr/backing U8] {
+    .no_class = 0
+    .integer = 1
+    .sse = 2
+    .memory = 3
+}
+
+private mergeClass = fun a: EightbyteClass, b: EightbyteClass -> EightbyteClass.
+    when a == b. return a
+    when a == .no_class. return b
+    when b == .no_class. return a
+    when a == .memory or b == .memory. return .memory
+    when a == .integer or b == .integer. return .integer
+    .sse
+
+;;; Classification result for an aggregate `AggLayout` under System V AMD64 ABI.
+public SysvAggClass = struct {
+    .in_memory: Bool = false
+    .num_eightbytes: U8 = 0
+    .eb0: EightbyteClass = .no_class
+    .eb1: EightbyteClass = .no_class
+}
+
+;;; Classifies an `AggLayout` (`aid`) according to the System V AMD64 psABI rules.
+public classifyAgg = fun mod: ptr $Rm (m/Module $R), aid: ids/AggId -> SysvAggClass
+    with [/mem/Read Rm, /mem/Read R].
+        al = mod.aggs[aid.toUSize ()]
+        when al.size == 0.
+            return SysvAggClass{ .in_memory = false, .num_eightbytes = 0 }
+        when al.size > 16.
+            return SysvAggClass{ .in_memory = true, .num_eightbytes = 0 }
+
+        eb0 = local EightbyteClass .no_class
+        eb1 = local EightbyteClass .no_class
+        fs = mod.aggFields aid
+        i = local USize 0
+        while i < fs.len.
+            f = fs[i]
+            f_sz = tgt/typeByteSize f.ty
+            ;; Unaligned field forces MEMORY classification.
+            when f_sz > 1 and f.byte_off % f_sz != 0.
+                return SysvAggClass{ .in_memory = true }
+            cls : EightbyteClass = if f.ty == .f32 or f.ty == .f64 or f.ty == .v128. .sse else .integer
+            if f.byte_off < 8.
+                eb0 <- mergeClass eb0 cls
+            else
+                eb1 <- mergeClass eb1 cls
+            when f.byte_off < 8 and f.byte_off + f_sz > 8.
+                eb1 <- mergeClass eb1 cls
+            i <- i + 1
+
+        when eb0 == .memory or eb1 == .memory.
+            return SysvAggClass{ .in_memory = true }
+        n_eb : U8 = if al.size > 8. 2 else 1
+        SysvAggClass{ .in_memory = false, .num_eightbytes = n_eb, .eb0 = eb0, .eb1 = eb1 }

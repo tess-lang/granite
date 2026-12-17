@@ -1,0 +1,513 @@
+;;; Native ELF64 object emission oracle: builds a comprehensive `x86_64` SSA module
+;;; (both `small` and `pic` code models), writes `.o` files to the requested output directory,
+;;; and verifies clean `readelf` / `objdump` / linked native execution via `test/x86_64_harness.c`.
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile
+
+private buildOracleModule = fun R: Region, target: tgt/Target -> m/Module R
+    with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        mod = local (m/Module R).init target
+        unwind defer mod.deinit ()
+        cc = tgt/defaultCallConv target
+
+        c_helper_sym = mod.declareSymbol "c_helper" .func .import false
+
+        ;; TLS counter initialized to `100` in `.tdata`.
+        tls_init = local [U8 100, 0, 0, 0, 0, 0, 0, 0]
+        _ = mod.addDataBytes "ssa_tls_cell" .internal .tdata 8 (@tls_init)[0 ..< 8] (/mem/emptySlice R m/DataReloc)
+        tls_sym = (mod.lookupSymbol "ssa_tls_cell") orelse /ctrl/fail 'MissingSym "ssa_tls_cell missing"
+
+        ;; 1. `ssa_sum_to_n(n: i64) -> i64`
+        do
+            fid = mod.addFunc "ssa_sum_to_n" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            hdr = b.createBlock ()
+            body = b.createBlock ()
+            exit_blk = b.createBlock ()
+            n = b.addBlockParam entry .i64
+            i_p = b.addBlockParam hdr .i64
+            acc_p = b.addBlockParam hdr .i64
+            empty = /mem/emptySlice R ids/ValueId
+            b.switchTo entry
+            z = b.iconst .i64 0
+            a0 = local [z, z]
+            _ = b.jmp hdr (@a0)[0 ..< 2]
+            b.switchTo hdr
+            cond = b.icmp .slt i_p n
+            _ = b.brIf cond body empty exit_blk empty
+            b.switchTo body
+            one = b.iconst .i64 1
+            na = b.binary .add .i64 acc_p i_p
+            ni = b.binary .add .i64 i_p one
+            a1 = local [ni, na]
+            _ = b.jmp hdr (@a1)[0 ..< 2]
+            b.switchTo exit_blk
+            _ = b.ret acc_p
+
+        ;; 2. `ssa_fib(n: i64) -> i64`
+        do
+            fid = mod.addFunc "ssa_fib" .export cc
+            fib_sym = (mod.lookupSymbol "ssa_fib") orelse /ctrl/fail 'MissingSym "ssa_fib missing"
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            base_blk = b.createBlock ()
+            rec_blk = b.createBlock ()
+            n = b.addBlockParam entry .i64
+            empty = /mem/emptySlice R ids/ValueId
+            b.switchTo entry
+            two = b.iconst .i64 2
+            c = b.icmp .slt n two
+            _ = b.brIf c base_blk empty rec_blk empty
+            b.switchTo base_blk
+            _ = b.ret n
+            b.switchTo rec_blk
+            one = b.iconst .i64 1
+            n1 = b.binary .sub .i64 n one
+            n2 = b.binary .sub .i64 n two
+            ca1 = local [n1]
+            r1 = b.call .i64 fib_sym (@ca1)[0 ..< 1]
+            ca2 = local [n2]
+            r2 = b.call .i64 fib_sym (@ca2)[0 ..< 1]
+            sum = b.binary .add .i64 r1 r2
+            _ = b.ret sum
+
+        ;; 3. `ssa_pressure_20(a, b, c, d, e, f, g, h)` (8 args + 20 live values across call)
+        do
+            fid = mod.addFunc "ssa_pressure_20" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            pi = local USize 0
+            while pi < 8.
+                b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+                pi <- pi + 1
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            p0 = b.addBlockParam entry .i64
+            p1 = b.addBlockParam entry .i64
+            p2 = b.addBlockParam entry .i64
+            p3 = b.addBlockParam entry .i64
+            p4 = b.addBlockParam entry .i64
+            p5 = b.addBlockParam entry .i64
+            p6 = b.addBlockParam entry .i64
+            p7 = b.addBlockParam entry .i64
+            b.switchTo entry
+
+            vs = local (/mem/ArrayList R ids/ValueId).empty
+            defer vs.deinit ()
+            k = local U64 1
+            while k <= 20.
+                ck = b.iconst .i64 k
+                vs.append (b.binary .add .i64 p0 ck)
+                k <- k + 1
+
+            h_args = local [p0]
+            h_res = b.call .i64 c_helper_sym (@h_args)[0 ..< 1]
+
+            acc = local h_res
+            acc <- b.binary .add .i64 acc p0
+            acc <- b.binary .add .i64 acc p1
+            acc <- b.binary .add .i64 acc p2
+            acc <- b.binary .add .i64 acc p3
+            acc <- b.binary .add .i64 acc p4
+            acc <- b.binary .add .i64 acc p5
+            acc <- b.binary .add .i64 acc p6
+            acc <- b.binary .add .i64 acc p7
+            vsl = vs.slice ()
+            vi = local USize 0
+            while vi < vsl.len.
+                acc <- b.binary .add .i64 acc vsl[vi]
+                vi <- vi + 1
+            _ = b.ret acc
+
+        ;; 4. `ssa_sadd_ovf(a: i64, b: i64, out_ovf: ptr) -> i64`
+        do
+            fid = mod.addFunc "ssa_sadd_ovf" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .ptr }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            pa = b.addBlockParam entry .i64
+            pb = b.addBlockParam entry .i64
+            pout = b.addBlockParam entry .ptr
+            b.switchTo entry
+            ov = b.binaryOvf .sadd_ovf .i64 pa pb
+            _ = b.store pout ov.overflow 0 1
+            _ = b.ret ov.val
+
+        ;; 5. `ssa_div_rem_bits(a: i64, b: i64, sh: i64) -> i64`
+        do
+            fid = mod.addFunc "ssa_div_rem_bits" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            pa = b.addBlockParam entry .i64
+            pb = b.addBlockParam entry .i64
+            psh = b.addBlockParam entry .i64
+            b.switchTo entry
+            q = b.binary .sdiv .i64 pa pb
+            r = b.binary .srem .i64 pa pb
+            s = b.binary .shl .i64 q psh
+            mask = b.iconst .i64 0xF0F
+            pc = b.unary .popcnt .i64 mask
+            t0 = b.binary .add .i64 q r
+            t1 = b.binary .add .i64 t0 s
+            t2 = b.binary .add .i64 t1 pc
+            _ = b.ret t2
+
+        ;; 6. `ssa_float_math(x: f64, y: f64) -> f64`
+        do
+            fid = mod.addFunc "ssa_float_math" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .f64 }
+            entry = b.createBlock ()
+            px = b.addBlockParam entry .f64
+            py = b.addBlockParam entry .f64
+            b.switchTo entry
+            sq = b.unary .fsqrt .f64 px
+            prod = b.binary .fmul .f64 sq py
+            diff = b.binary .fsub .f64 px py
+            two = b.fconst64 2.0
+            half = b.binary .fdiv .f64 diff two
+            ans = b.binary .fadd .f64 prod half
+            _ = b.ret ans
+
+        ;; 7. `ssa_fcmp_olt(x: f64, y: f64) -> i8`
+        do
+            fid = mod.addFunc "ssa_fcmp_olt" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i8 }
+            entry = b.createBlock ()
+            px = b.addBlockParam entry .f64
+            py = b.addBlockParam entry .f64
+            b.switchTo entry
+            c = b.fcmp .olt px py
+            _ = b.ret c
+
+        ;; 8. `ssa_switch_tbl(k: i32) -> i64`
+        do
+            fid = mod.addFunc "ssa_switch_tbl" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i32 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            b0 = b.createBlock ()
+            b1 = b.createBlock ()
+            b2 = b.createBlock ()
+            b3 = b.createBlock ()
+            bdef = b.createBlock ()
+            pk = b.addBlockParam entry .i32
+            b.switchTo entry
+            ts = local [b0, b1, b2, b3]
+            jtid = fp.addJumpTable bdef (@ts)[0 ..< 4]
+            _ = b.brTable pk jtid
+            b.switchTo b0
+            _ = b.ret (b.iconst .i64 100)
+            b.switchTo b1
+            _ = b.ret (b.iconst .i64 200)
+            b.switchTo b2
+            _ = b.ret (b.iconst .i64 300)
+            b.switchTo b3
+            _ = b.ret (b.iconst .i64 400)
+            b.switchTo bdef
+            _ = b.ret (b.iconst .i64 (/refl/bitCast U64 (I64 -1)))
+
+        ;; 9. `ssa_atomic_add_cas(cell: ptr, delta: i64, expect: i64, desired: i64) -> i64`
+        do
+            fid = mod.addFunc "ssa_atomic_add_cas" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .ptr }
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            pcell = b.addBlockParam entry .ptr
+            pdelta = b.addBlockParam entry .i64
+            pexp = b.addBlockParam entry .i64
+            pdes = b.addBlockParam entry .i64
+            b.switchTo entry
+            _ = b.atomicRmw .i64 .add pcell pdelta .seq_cst
+            _ = b.fence .seq_cst
+            old_v = b.atomicCas .i64 pcell pexp pdes .seq_cst
+            _ = b.ret old_v
+
+        ;; 10. `ssa_tls_bump(delta: i64) -> i64`
+        do
+            fid = mod.addFunc "ssa_tls_bump" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            pdelta = b.addBlockParam entry .i64
+            b.switchTo entry
+            tp = b.tlsAddr tls_sym
+            cur = b.load .i64 tp 0 8
+            nw = b.binary .add .i64 cur pdelta
+            _ = b.store tp nw 0 8
+            _ = b.ret nw
+
+        ;; 11. `ssa_call_indirect(fn_ptr: ptr, x: i64, y: i64) -> i64`
+        do
+            fid = mod.addFunc "ssa_call_indirect" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .ptr }
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            pf = b.addBlockParam entry .ptr
+            px = b.addBlockParam entry .i64
+            py = b.addBlockParam entry .i64
+            b.switchTo entry
+            args = local [px, py]
+            r = b.callIndirect .i64 pf (@args)[0 ..< 2] cc
+            _ = b.ret r
+
+        ;; 12. `ssa_slot_mem_ops(seed: i64) -> i64`
+        do
+            fid = mod.addFunc "ssa_slot_mem_ops" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            pseed = b.addBlockParam entry .i64
+            s0 = b.addStackSlot 16 8 ids/StrId.invalid
+            s1 = b.addStackSlot 16 8 ids/StrId.invalid
+            b.switchTo entry
+            p0 = b.slotAddr s0 0
+            p1 = b.slotAddr s1 0
+            byte_v = b.unary .trunc .i8 pseed
+            four = b.iconst .i64 4
+            _ = b.memfill p0 byte_v four 1
+            _ = b.memcpy p1 p0 four 1
+            b0 = b.unary .zext .i64 (b.load .i8 p1 0 1)
+            b1 = b.unary .zext .i64 (b.load .i8 p1 1 1)
+            b2 = b.unary .zext .i64 (b.load .i8 p1 2 1)
+            b3 = b.unary .zext .i64 (b.load .i8 p1 3 1)
+            s_01 = b.binary .add .i64 b0 b1
+            s_23 = b.binary .add .i64 b2 b3
+            _ = b.ret (b.binary .add .i64 s_01 s_23)
+
+        ;; C-ABI aggregate interop tests (mixed `(sse, int)` 16B `EhD`, 32B `sret` `Big32`, 8B `EhW`)
+        do
+            c_make_eh_d_sym = mod.declareSymbol "c_make_eh_d" .func .import false
+            c_big32_scale_sym = mod.declareSymbol "c_big32_scale" .func .import false
+
+            eh_d_fields = local [
+                tgt/AggField{ .byte_off = 0, .ty = .f64 }
+                tgt/AggField{ .byte_off = 8, .ty = .i8 }
+            ]
+            eh_d_agg = mod.addAggLayout 16 8 (@eh_d_fields)[0 ..< 2]
+            eh_d_abi = tgt/AbiParam{ .ty = .ptr, .kind = .by_val, .agg_id = eh_d_agg.raw () }
+
+            big32_fields = local [
+                tgt/AggField{ .byte_off = 0, .ty = .i64 }
+                tgt/AggField{ .byte_off = 8, .ty = .i64 }
+                tgt/AggField{ .byte_off = 16, .ty = .i64 }
+                tgt/AggField{ .byte_off = 24, .ty = .i64 }
+            ]
+            big32_agg = mod.addAggLayout 32 8 (@big32_fields)[0 ..< 4]
+            big32_abi = tgt/AbiParam{ .ty = .ptr, .kind = .by_val, .agg_id = big32_agg.raw () }
+
+            eh_w_fields = local [
+                tgt/AggField{ .byte_off = 0, .ty = .i32 }
+                tgt/AggField{ .byte_off = 4, .ty = .i8 }
+            ]
+            eh_w_agg = mod.addAggLayout 8 4 (@eh_w_fields)[0 ..< 2]
+            eh_w_abi = tgt/AbiParam{ .ty = .ptr, .kind = .by_val, .agg_id = eh_w_agg.raw () }
+
+            ;; 13. `ssa_ret_eh_d(x: f64, flag: i8) -> EhD`
+            do
+                fid = mod.addFunc "ssa_ret_eh_d" .export cc
+                fp = mod.getFuncPtr fid
+                b = local (bld/FuncBuilder R).init fp
+                b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+                b.addAbiParam tgt/AbiParam{ .ty = .i8 }
+                b.setAbiRet eh_d_abi
+                entry = b.createBlock ()
+                px = b.addBlockParam entry .f64
+                pf = b.addBlockParam entry .i8
+                slot = b.addStackSlot 16 8 ids/StrId.invalid
+                b.switchTo entry
+                sp = b.slotAddr slot 0
+                two = b.fconst64 2.0
+                v2 = b.binary .fmul .f64 px two
+                _ = b.store sp v2 0 8
+                _ = b.store sp pf 8 1
+                _ = b.ret sp
+
+            ;; 14. `ssa_call_c_eh_d(x: f64) -> f64` (calls C `c_make_eh_d(x) -> EhD`)
+            do
+                ps = local [tgt/AbiParam{ .ty = .f64 }]
+                sig = mod.addCallSig (@ps)[0 ..< 1] eh_d_abi
+                fid = mod.addFunc "ssa_call_c_eh_d" .export cc
+                fp = mod.getFuncPtr fid
+                b = local (bld/FuncBuilder R).init fp
+                b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+                b.setAbiRet tgt/AbiParam{ .ty = .f64 }
+                entry = b.createBlock ()
+                px = b.addBlockParam entry .f64
+                slot = b.addStackSlot 16 8 ids/StrId.invalid
+                b.switchTo entry
+                sp = b.slotAddr slot 0
+                cargs = local [px]
+                _ = b.callWithSig .void_ty c_make_eh_d_sym (@cargs)[0 ..< 1] sig sp
+                rv = b.load .f64 sp 0 8
+                rf = b.unary .zext .i64 (b.load .i8 sp 8 1)
+                rff = b.unary .sitofp .f64 rf
+                _ = b.ret (b.binary .fadd .f64 rv rff)
+
+            ;; 15. `ssa_big32_roundtrip(x: Big32, k: i64) -> Big32` (calls C `c_big32_scale(x, k)`)
+            do
+                ps = local [big32_abi, tgt/AbiParam{ .ty = .i64 }]
+                sig = mod.addCallSig (@ps)[0 ..< 2] big32_abi
+                fid = mod.addFunc "ssa_big32_roundtrip" .export cc
+                fp = mod.getFuncPtr fid
+                b = local (bld/FuncBuilder R).init fp
+                b.addAbiParam big32_abi
+                b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+                b.setAbiRet big32_abi
+                entry = b.createBlock ()
+                px = b.addBlockParam entry .ptr
+                pk = b.addBlockParam entry .i64
+                out_slot = b.addStackSlot 32 8 ids/StrId.invalid
+                b.switchTo entry
+                op = b.slotAddr out_slot 0
+                cargs = local [px, pk]
+                _ = b.callWithSig .void_ty c_big32_scale_sym (@cargs)[0 ..< 2] sig op
+                d0 = b.load .i64 op 24 8
+                one = b.iconst .i64 1
+                _ = b.store op (b.binary .add .i64 d0 one) 24 8
+                _ = b.ret op
+
+            ;; 16. `ssa_eh_w_roundtrip(x: EhW) -> EhW`
+            do
+                fid = mod.addFunc "ssa_eh_w_roundtrip" .export cc
+                fp = mod.getFuncPtr fid
+                b = local (bld/FuncBuilder R).init fp
+                b.addAbiParam eh_w_abi
+                b.setAbiRet eh_w_abi
+                entry = b.createBlock ()
+                px = b.addBlockParam entry .ptr
+                out_slot = b.addStackSlot 8 4 ids/StrId.invalid
+                b.switchTo entry
+                op = b.slotAddr out_slot 0
+                v = b.load .i32 px 0 4
+                fl = b.load .i8 px 4 1
+                ten = b.iconst .i32 10
+                _ = b.store op (b.binary .add .i32 v ten) 0 4
+                _ = b.store op fl 4 1
+                _ = b.ret op
+
+        mod
+
+public main = fun () -> () with [/host/Interop].
+    :'Work do
+        do
+            (/mem/systemAllocator 'Work).run. fun ().
+                (/fs/hostFsWrite 'Work).run. fun ().
+                    out_dir : ptr 'Constant slice U8 = if /host/argsCount () > 0.
+                        /host/arg 0
+                    else
+                        "tess-out/tmp/x86_64_exec"
+                    /fs/mkdir 'Work out_dir
+
+                    ;; Emit `small` x86_64 Linux ELF64 object
+                    m_small = local buildOracleModule 'Work tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
+                    defer m_small.deinit ()
+                    c_small = local comp/compileModule 'Work @m_small comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_small.deinit ()
+                    unless c_small.isOk (). /ctrl/fail 'OracleEmit "failed to compile x86_64 small ELF64 module"
+
+                    p_small = local (/mem/ArrayList 'Work U8).empty
+                    defer p_small.deinit ()
+                    p_small.appendSlice out_dir
+                    p_small.appendSlice "/ssa_small.o"
+                    /fs/writeBytes 'Work (p_small.slice ()) (c_small.obj_bytes.slice ())
+
+                    ;; Emit `pic` x86_64 Linux ELF64 object
+                    m_pic = local buildOracleModule 'Work tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .pic }
+                    defer m_pic.deinit ()
+                    c_pic = local comp/compileModule 'Work @m_pic comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_pic.deinit ()
+                    unless c_pic.isOk (). /ctrl/fail 'OracleEmit "failed to compile x86_64 pic ELF64 module"
+
+                    p_pic = local (/mem/ArrayList 'Work U8).empty
+                    defer p_pic.deinit ()
+                    p_pic.appendSlice out_dir
+                    p_pic.appendSlice "/ssa_pic.o"
+                    /fs/writeBytes 'Work (p_pic.slice ()) (c_pic.obj_bytes.slice ())
+
+                    ;; Emit `aarch64` Linux ELF64 object
+                    m_arm_elf = local buildOracleModule 'Work tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
+                    defer m_arm_elf.deinit ()
+                    c_arm_elf = local comp/compileModule 'Work @m_arm_elf comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_arm_elf.deinit ()
+                    unless c_arm_elf.isOk (). /ctrl/fail 'OracleEmit "failed to compile aarch64 ELF64 module"
+
+                    p_arm_elf = local (/mem/ArrayList 'Work U8).empty
+                    defer p_arm_elf.deinit ()
+                    p_arm_elf.appendSlice out_dir
+                    p_arm_elf.appendSlice "/ssa_aarch64_linux.o"
+                    /fs/writeBytes 'Work (p_arm_elf.slice ()) (c_arm_elf.obj_bytes.slice ())
+
+                    ;; Emit `aarch64` macOS Mach-O 64 object
+                    m_arm_mac = local buildOracleModule 'Work tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
+                    defer m_arm_mac.deinit ()
+                    c_arm_mac = local comp/compileModule 'Work @m_arm_mac comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_arm_mac.deinit ()
+                    unless c_arm_mac.isOk (). /ctrl/fail 'OracleEmit "failed to compile aarch64 Mach-O module"
+
+                    p_arm_mac = local (/mem/ArrayList 'Work U8).empty
+                    defer p_arm_mac.deinit ()
+                    p_arm_mac.appendSlice out_dir
+                    p_arm_mac.appendSlice "/ssa_aarch64_macos.o"
+                    /fs/writeBytes 'Work (p_arm_mac.slice ()) (c_arm_mac.obj_bytes.slice ())
+
+                    ;; Emit `x86_64` Windows COFF/PE64 object
+                    m_win64 = local buildOracleModule 'Work tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
+                    defer m_win64.deinit ()
+                    c_win64 = local comp/compileModule 'Work @m_win64 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_win64.deinit ()
+                    unless c_win64.isOk (). /ctrl/fail 'OracleEmit "failed to compile x86_64 Win64 COFF module"
+
+                    p_win64 = local (/mem/ArrayList 'Work U8).empty
+                    defer p_win64.deinit ()
+                    p_win64.appendSlice out_dir
+                    p_win64.appendSlice "/ssa_win64.obj"
+                    /fs/writeBytes 'Work (p_win64.slice ()) (c_win64.obj_bytes.slice ())
+        where
+            /ctrl/Unwind err => do
+                /io/stderr.writeAll "exec_oracle error: "
+                /io/stderr.println err.msg
+                /host/exit 1

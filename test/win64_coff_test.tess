@@ -1,0 +1,125 @@
+;;; Freestanding unit tests for Microsoft Win64 (`x86_64` Windows) ABI code generation,
+;;; SEH `.pdata` / `.xdata` unwind emission, and COFF/PE64 `.obj` serialization (`native` & `wasm32`).
+
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile
+
+private test_heap = shared (array 1048576 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        t/expect. fl.initSlice test_heap[0 ..< 1048576]
+        fl.run body
+
+private readU16Le = fun bs: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    U16 bs[off] bor (U16 bs[off + 1] bshl 8)
+
+private buildWin64Sample = fun R: Region -> m/Module R
+    with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        target = tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
+        mod = local (m/Module R).init target
+        unwind defer mod.deinit ()
+
+        ext_fn = mod.declareSymbol "win_helper" .func .import false
+
+        ;; Function with 6 mixed args (4 positional reg slots + 2 stack args) + large stack slot (`>= 4096`).
+        fid = mod.addFunc "win64_mixed_probe" .export .win64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder R).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+        b.setAbiRet tgt/AbiParam{ .ty = .f64 }
+
+        entry = b.createBlock ()
+        p0 = b.addBlockParam entry .i64
+        p1 = b.addBlockParam entry .f64
+        p2 = b.addBlockParam entry .i64
+        p3 = b.addBlockParam entry .f64
+        p4 = b.addBlockParam entry .i64
+        p5 = b.addBlockParam entry .f64
+        big_slot = b.addStackSlot 4096 16 ids/StrId.invalid
+
+        b.switchTo entry
+        sp = b.slotAddr big_slot 0
+        s02 = b.binary .add .i64 p0 p2
+        s04 = b.binary .add .i64 s02 p4
+        _ = b.store sp s04 0 8
+        cargs = local [s04]
+        h = b.call .i64 ext_fn (@cargs)[0 ..< 1]
+        hf = b.unary .sitofp .f64 h
+        f13 = b.binary .fadd .f64 p1 p3
+        f15 = b.binary .fadd .f64 f13 p5
+        res = b.binary .fadd .f64 f15 hf
+        _ = b.ret res
+        mod
+
+test win64_coff_header_seh_and_determinism = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        m1 = local buildWin64Sample 'Shared
+        defer m1.deinit ()
+        c1 = local comp/compileModule 'Shared @m1 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
+        defer c1.deinit ()
+        t/expect. c1.isOk ()
+
+        bs = c1.obj_bytes.slice ()
+        ;; COFF `IMAGE_FILE_MACHINE_AMD64` (`0x8664`) + `.pdata`/`.xdata` SEH sections.
+        t/expect. bs.len >= 64
+        t/expectEqual (U16 0x8664) (readU16Le bs 0)
+        t/expect. readU16Le bs 2 >= 4
+        t/expect. /str/contains bs ".text"
+        t/expect. /str/contains bs ".rdata"
+        t/expect. /str/contains bs ".pdata"
+        t/expect. /str/contains bs ".xdata"
+        t/expect. /str/contains bs "win64_mixed_probe"
+        t/expect. /str/contains (c1.disasm.slice ()) "win64_mixed_probe:"
+        t/expect. /str/contains (c1.disasm.slice ()) "ret"
+
+        m2 = local buildWin64Sample 'Shared
+        defer m2.deinit ()
+        c2 = local comp/compileModule 'Shared @m2 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+        defer c2.deinit ()
+        t/expect. c2.isOk ()
+        t/expect. /mem/eql (c1.obj_bytes.slice ()) (c2.obj_bytes.slice ())
+
+test aarch64_windows_coff_machine_header = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .aarch64, .os = .windows, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+        fid = mod.addFunc "arm_win_add" .export .aapcs64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+        e = b.createBlock ()
+        x = b.addBlockParam e .i64
+        y = b.addBlockParam e .i64
+        b.switchTo e
+        _ = b.ret (b.binary .add .i64 x y)
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        bs = co.obj_bytes.slice ()
+        t/expectEqual (U16 0xAA64) (readU16Le bs 0)
+        t/expect. /str/contains bs "arm_win_add"

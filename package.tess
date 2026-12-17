@@ -1,0 +1,18 @@
+{
+    .name = "ssa"
+    .version = "0.1.0"
+    .src = "src"
+    .entry = "src/lib.tess"
+    .build = "build.tess"
+    .target = "native"
+    .deps = {
+        .isa = "../isa"
+    }
+    .targets = {
+        .libssa = {
+            .entry = "src/c_api.tess"
+            .target = "native"
+            .kind = "staticlib"
+        }
+    }
+}

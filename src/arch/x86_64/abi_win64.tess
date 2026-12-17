@@ -1,0 +1,153 @@
+;;; Microsoft x64 (Win64 / COFF PE64) ABI configuration, register bank, aggregate classifier,
+;;; and SEH `.pdata` / `.xdata` unwind info emission helpers.
+
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+vr = ~/regalloc/vreg
+sec = ~/obj/section
+
+;;; Returns the `i`-th Win64 argument GPR index (`rcx=1, rdx=2, r8=8, r9=9`).
+public win64ArgGpr = fun i: USize -> U8.
+    match i.
+        0 => 1
+        1 => 2
+        2 => 8
+        _ => 9
+
+;;; Returns the `i`-th Win64 argument XMM index (`xmm0..xmm3`).
+public win64ArgFpr = fun i: USize -> U8.
+    /instr/castWrap U8 i
+
+;;; Returns the `i`-th Win64 callee-saved GPR index (`rbx=3, rsi=6, rdi=7, r12=12, r13=13, r14=14, r15=15`).
+public win64CalleeGpr = fun i: USize -> U8.
+    match i.
+        0 => 3
+        1 => 6
+        2 => 7
+        3 => 12
+        4 => 13
+        5 => 14
+        _ => 15
+
+;;; Returns the `i`-th Win64 callee-saved XMM index (`xmm6..xmm15`, 10 regs).
+public win64CalleeFpr = fun i: USize -> U8.
+    /instr/castWrap U8 (6 + i)
+
+;;; Win64 uses caller-saved `xmm4` and `xmm5` as scratch FPRs so `xmm6..xmm15` remain untouched unless allocated.
+public win64_scratch_fpr0 : U8 = 4
+public win64_scratch_fpr1 : U8 = 5
+
+;;; Returns the Braun-Hack `RegBankConfig` for Microsoft Win64 (`windows-x86_64`).
+public win64RegBankConfig = fun () -> vr/RegBankConfig.
+    vr/RegBankConfig{
+        ;; Caller-saved allocatable GPRs: rax(0), rcx(1), rdx(2), r8(8), r9(9) (`r10`, `r11` scratch)
+        .gpr_caller_mask = (U64 1 bshl 0) bor (U64 1 bshl 1) bor (U64 1 bshl 2) bor (U64 1 bshl 8) bor (U64 1 bshl 9)
+        ;; Callee-saved allocatable GPRs: rbx(3), rsi(6), rdi(7), r12..r15(12..15)
+        .gpr_callee_mask = (U64 1 bshl 3) bor (U64 1 bshl 6) bor (U64 1 bshl 7) bor (U64 1 bshl 12) bor (U64 1 bshl 13) bor (U64 1 bshl 14) bor (U64 1 bshl 15)
+        ;; Caller-saved allocatable FPRs: xmm0..xmm3 (`xmm4`, `xmm5` reserved as scratch!)
+        .fpr_caller_mask = 0x000F
+        ;; Callee-saved allocatable FPRs: xmm6..xmm15 (bits 6..15)
+        .fpr_callee_mask = (U64 0x03FF) bshl 6
+        .gpr_scratch0 = 10
+        .gpr_scratch1 = 11
+        .fpr_scratch0 = win64_scratch_fpr0
+        .fpr_scratch1 = win64_scratch_fpr1
+        .gpr_ret_reg = 0
+        .fpr_ret_reg = 0
+        .arg_gpr_count = 4
+        .arg_fpr_count = 4
+        .arg_gpr_regs = [1, 2, 8, 9, 0xFF, 0xFF, 0xFF, 0xFF]
+        .arg_fpr_regs = [0, 1, 2, 3, 0xFF, 0xFF, 0xFF, 0xFF]
+        .two_address_alu = true
+    }
+
+;;; Returns `true` when an aggregate of `size` bytes is passed/returned directly in a single Win64 GPR.
+public win64AggFitsInReg = fun size: U32 -> Bool.
+    size == 1 or size == 2 or size == 4 or size == 8
+
+;;; Per-function Win64 SEH metadata emitted to `.pdata` + `.xdata`.
+public Win64SehFunc = struct {
+    .func_sym_idx: U32 = 0
+    .func_size: U32 = 0
+    .prolog_size: U8 = 4
+    .push_rbp_off: U8 = 1
+    .set_fp_off: U8 = 4
+    .alloc_end_off: U8 = 4
+    .frame_size: U32 = 0
+}
+
+;;; Emits Win64 SEH `.xdata` (`UNWIND_INFO`) and `.pdata` (`RUNTIME_FUNCTION`) tables into `obj`.
+public emitWin64Seh = fun
+    obj: ptr $Ro (sec/ObjFile $R)
+    funcs: ptr $Rf slice Win64SehFunc
+-> () with [/mem/Read Rf, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when funcs.len == 0. return
+    xdata_idx = obj.getOrCreateSection ".xdata" .xdata 4
+    pdata_idx = obj.getOrCreateSection ".pdata" .pdata 4
+    xdata_sym = obj.getOrAddSym ".xdata" .data .internal false
+    obj.defineSym xdata_sym xdata_idx 0 0
+
+    i = local USize 0
+    while i < funcs.len.
+        sf = funcs[i]
+        xd = obj.getSectionPtr xdata_idx
+        xd_off = xd.alignTo 4 0
+
+        ;; Build `UNWIND_CODE` array in reverse chronological order (Win64 SEH requirement).
+        codes = local (/mem/ArrayList R U16).empty
+        defer codes.deinit ()
+
+        ;; 1. Stack allocation (`sub rsp, frame_size`) if any.
+        when sf.frame_size > 0.
+            if sf.frame_size <= 128 and sf.frame_size % 8 == 0.
+                ;; UWOP_ALLOC_SMALL (2): op_info = (size / 8) - 1
+                info = /instr/castWrap U16 ((sf.frame_size / 8) - 1)
+                codes.append (U16 sf.alloc_end_off bor (U16 2 bshl 8) bor (info bshl 12))
+            else if sf.frame_size <= 524280 and sf.frame_size % 8 == 0.
+                ;; UWOP_ALLOC_LARGE (1), op_info = 0 -> 1 extra U16 slot (`size / 8`)
+                codes.append (U16 sf.alloc_end_off bor (U16 1 bshl 8))
+                codes.append (/instr/castWrap U16 (sf.frame_size / 8))
+            else
+                ;; UWOP_ALLOC_LARGE (1), op_info = 1 -> 2 extra U16 slots (raw 32-bit size)
+                codes.append (U16 sf.alloc_end_off bor (U16 1 bshl 8) bor (U16 1 bshl 12))
+                codes.append (/instr/castWrap U16 (sf.frame_size band 0xFFFF))
+                codes.append (/instr/castWrap U16 (sf.frame_size bshr 16))
+
+        ;; 2. `mov rbp, rsp` -> UWOP_SET_FPREG (3), op_info = 0.
+        codes.append (U16 sf.set_fp_off bor (U16 3 bshl 8))
+
+        ;; 3. `push rbp` -> UWOP_PUSH_NONVOL (0), op_info = 5 (RBP).
+        codes.append (U16 sf.push_rbp_off bor (U16 5 bshl 12))
+
+        ;; UNWIND_INFO header (4 bytes):
+        ;;   byte 0: Version (1) | Flags (0)
+        ;;   byte 1: SizeOfProlog
+        ;;   byte 2: CountOfCodes
+        ;;   byte 3: FrameRegister (5 = RBP) | FrameOffset (0)
+        xd.bytes.append 1
+        xd.bytes.append sf.prolog_size
+        xd.bytes.append (/instr/castWrap U8 (codes.len ()))
+        xd.bytes.append 5
+        cs = codes.slice ()
+        ci = local USize 0
+        while ci < cs.len.
+            sec/pushU16 @xd.bytes cs[ci]
+            ci <- ci + 1
+        ;; Pad to even number of `UNWIND_CODE` slots (4-byte alignment).
+        when cs.len % 2 != 0.
+            sec/pushU16 @xd.bytes 0
+
+        ;; Emit 12-byte `RUNTIME_FUNCTION` entry in `.pdata`.
+        pd = obj.getSectionPtr pdata_idx
+        pd_off = U64 (pd.bytes.len ())
+        sec/pushU32 @pd.bytes 0
+        sec/pushU32 @pd.bytes 0
+        sec/pushU32 @pd.bytes 0
+        ;; BeginAddress = func_sym + 0
+        pd.relocs.append sec/ObjReloc{ .offset = pd_off, .sym_idx = sf.func_sym_idx, .addend = 0, .kind = .coff_addr32nb }
+        ;; EndAddress = func_sym + func_size
+        pd.relocs.append sec/ObjReloc{ .offset = pd_off + 4, .sym_idx = sf.func_sym_idx, .addend = I64 sf.func_size, .kind = .coff_addr32nb }
+        ;; UnwindInfoAddress = .xdata + xd_off
+        pd.relocs.append sec/ObjReloc{ .offset = pd_off + 8, .sym_idx = xdata_sym, .addend = /instr/castWrap I64 xd_off, .kind = .coff_addr32nb }
+        i <- i + 1

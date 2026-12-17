@@ -1,0 +1,294 @@
+;;; Pure-Tess freestanding COFF/PE64 relocatable object file (`.obj`) emitter
+;;; supporting `IMAGE_FILE_MACHINE_AMD64` (`0x8664`) and `IMAGE_FILE_MACHINE_ARM64` (`0xAA64`).
+
+tgt = ~/target
+op = ~/ir/op
+sec = ~/obj/section
+
+private IMAGE_FILE_MACHINE_AMD64 : U16 = 0x8664
+private IMAGE_FILE_MACHINE_ARM64 : U16 = 0xAA64
+
+private IMAGE_SCN_CNT_CODE : U32 = 0x00000020
+private IMAGE_SCN_CNT_INITIALIZED_DATA : U32 = 0x00000040
+private IMAGE_SCN_CNT_UNINITIALIZED_DATA : U32 = 0x00000080
+private IMAGE_SCN_ALIGN_1BYTES : U32 = 0x00100000
+private IMAGE_SCN_ALIGN_2BYTES : U32 = 0x00200000
+private IMAGE_SCN_ALIGN_4BYTES : U32 = 0x00300000
+private IMAGE_SCN_ALIGN_8BYTES : U32 = 0x00400000
+private IMAGE_SCN_ALIGN_16BYTES : U32 = 0x00500000
+private IMAGE_SCN_MEM_EXECUTE : U32 = 0x20000000
+private IMAGE_SCN_MEM_READ : U32 = 0x40000000
+private IMAGE_SCN_MEM_WRITE : U32 = 0x80000000
+
+private IMAGE_SYM_CLASS_EXTERNAL : U8 = 2
+private IMAGE_SYM_CLASS_STATIC : U8 = 3
+
+private IMAGE_REL_AMD64_ADDR64 : U16 = 0x0001
+private IMAGE_REL_AMD64_ADDR32NB : U16 = 0x0003
+private IMAGE_REL_AMD64_REL32 : U16 = 0x0004
+private IMAGE_REL_AMD64_SECREL : U16 = 0x000B
+
+private IMAGE_REL_ARM64_ADDR32NB : U16 = 0x0002
+private IMAGE_REL_ARM64_BRANCH26 : U16 = 0x0003
+private IMAGE_REL_ARM64_PAGEBASE_REL21 : U16 = 0x0004
+private IMAGE_REL_ARM64_PAGEOFFSET_12A : U16 = 0x0006
+private IMAGE_REL_ARM64_PAGEOFFSET_12L : U16 = 0x0007
+private IMAGE_REL_ARM64_ADDR64 : U16 = 0x000E
+
+private coffAlignFlag = fun al: U32 -> U32.
+    if al >= 16. IMAGE_SCN_ALIGN_16BYTES
+    else if al >= 8. IMAGE_SCN_ALIGN_8BYTES
+    else if al >= 4. IMAGE_SCN_ALIGN_4BYTES
+    else if al >= 2. IMAGE_SCN_ALIGN_2BYTES
+    else IMAGE_SCN_ALIGN_1BYTES
+
+private coffStdSecName = fun kind: sec/SectionKind -> opt ptr 'Constant slice U8.
+    match kind.
+        .text => ".text"
+        .rodata => ".rdata"
+        .data => ".data"
+        .bss => ".bss"
+        .tdata => ".tls$"
+        .tbss => ".tls$"
+        .pdata => ".pdata"
+        .xdata => ".xdata"
+        _ => null
+
+private coffSecChars = fun kind: sec/SectionKind, align: U32 -> U32.
+    af = coffAlignFlag align
+    match kind.
+        .text => IMAGE_SCN_CNT_CODE bor IMAGE_SCN_MEM_EXECUTE bor IMAGE_SCN_MEM_READ bor af
+        .rodata | .pdata | .xdata | .custom_ro => IMAGE_SCN_CNT_INITIALIZED_DATA bor IMAGE_SCN_MEM_READ bor af
+        .data | .tdata | .custom_rw => IMAGE_SCN_CNT_INITIALIZED_DATA bor IMAGE_SCN_MEM_READ bor IMAGE_SCN_MEM_WRITE bor af
+        .bss | .tbss => IMAGE_SCN_CNT_UNINITIALIZED_DATA bor IMAGE_SCN_MEM_READ bor IMAGE_SCN_MEM_WRITE bor af
+        _ => IMAGE_SCN_CNT_INITIALIZED_DATA bor IMAGE_SCN_MEM_READ bor af
+
+private coffRelocType = fun arch: tgt/Arch, kind: sec/ObjRelocKind -> U16.
+    if arch == .x86_64.
+        match kind.
+            .abs64 => IMAGE_REL_AMD64_ADDR64
+            .coff_addr32nb => IMAGE_REL_AMD64_ADDR32NB
+            .coff_secrel | .tpoff32 => IMAGE_REL_AMD64_SECREL
+            _ => IMAGE_REL_AMD64_REL32
+    else
+        match kind.
+            .abs64 => IMAGE_REL_ARM64_ADDR64
+            .coff_addr32nb => IMAGE_REL_ARM64_ADDR32NB
+            .arm64_call26 | .arm64_jump26 => IMAGE_REL_ARM64_BRANCH26
+            .arm64_adr_prel_pg_hi21 | .arm64_adr_got_page => IMAGE_REL_ARM64_PAGEBASE_REL21
+            .arm64_ld64_got_lo12_nc => IMAGE_REL_ARM64_PAGEOFFSET_12L
+            _ => IMAGE_REL_ARM64_PAGEOFFSET_12A
+
+private addCoffStr = fun strtab: ptr $Rs (/mem/ArrayList $R U8), s: ptr $Rn slice U8 -> U32
+    with [/mem/Read Rn, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        off = /instr/castWrap U32 (strtab.len ())
+        strtab.appendSlice s
+        strtab.append 0
+        off
+
+private padAlign = fun out: ptr $Ro (/mem/ArrayList $R U8), align: USize -> USize
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        al = if align == 0. USize 1 else align
+        rem = out.len () % al
+        when rem != 0.
+            pad = al - rem
+            i = local USize 0
+            while i < pad.
+                out.append 0
+                i <- i + 1
+        out.len ()
+
+private CoffSecMeta = struct {
+    .name8: array 8 U8 = [U8 0] ** 8
+    .raw_size: U32 = 0
+    .raw_ptr: U32 = 0
+    .reloc_ptr: U32 = 0
+    .reloc_cnt: U16 = 0
+    .chars: U32 = 0
+}
+
+private encodeSecName8 = fun strtab: ptr $Rs (/mem/ArrayList $R U8), name: ptr $Rn slice U8 -> array 8 U8
+    with [/mem/Read Rn, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local [U8 0] ** 8
+        if name.len <= 8.
+            i = local USize 0
+            while i < name.len.
+                out[i] <- name[i]
+                i <- i + 1
+        else
+            off = addCoffStr strtab name
+            out[0] <- U8 '/'
+            buf = local [U8 0] ** 16
+            sl = /str/formatUInt (@buf)[0 ..< 16] (U64 off) catch unreachable
+            n = if sl.len < 7. sl.len else USize 7
+            i = local USize 0
+            while i < n.
+                out[1 + i] <- sl[i]
+                i <- i + 1
+        out
+
+;;; Serializes `obj` into a complete COFF/PE64 relocatable object file (`.obj`) inside `out`.
+public emitCoff64 = fun
+    R: Region
+    obj: ptr $Robj (sec/ObjFile $Rm)
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> () with [
+    /mem/Read Robj
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out.clear ()
+
+    ;; COFF string table begins with a 4-byte total-size field (minimum 4).
+    strtab = local (/mem/ArrayList R U8).empty
+    defer strtab.deinit ()
+    sec/pushU32 @strtab 4
+
+    n_secs = obj.sections.len ()
+    s_metas = local (/mem/ArrayList R CoffSecMeta).empty
+    defer s_metas.deinit ()
+    s_metas.ensureCapacity n_secs
+
+    ;; Reserve 20-byte COFF header + `n_secs * 40`-byte section header table.
+    hdr_end = 20 + n_secs * 40
+    z0 = local USize 0
+    while z0 < hdr_end.
+        out.append 0
+        z0 <- z0 + 1
+
+    ;; Emit section raw payloads (applying COFF implicit addends into copied bytes where non-zero) and relocations.
+    si = local USize 0
+    while si < n_secs.
+        s = obj.getSectionPtr (/instr/castWrap U32 si)
+        name8 = if coffStdSecName s.kind is val sn.
+            encodeSecName8 @strtab sn
+        else
+            encodeSecName8 @strtab (obj.sectionName (/instr/castWrap U32 si))
+        is_bss = s.kind == .bss or s.kind == .tbss
+        raw_sz = /instr/castWrap U32 (s.size ())
+        raw_ptr = local U32 0
+        unless is_bss.
+            when raw_sz > 0.
+                p = padAlign out 4
+                raw_ptr <- /instr/castWrap U32 p
+                out.appendSlice (s.bytes.slice ())
+                ;; Apply implicit COFF relocation addends directly into emitted section bytes.
+                rels = s.relocs.slice ()
+                ri_a = local USize 0
+                while ri_a < rels.len.
+                    rel = rels[ri_a]
+                    foff = p + /instr/castWrap USize rel.offset
+                    if rel.kind == .abs64 and rel.addend != 0.
+                        v64 = /refl/bitCast U64 rel.addend
+                        sec/patchU32 (out.slice ()) foff (/instr/castWrap U32 (v64 band 0xFFFFFFFF))
+                        sec/patchU32 (out.slice ()) (foff + 4) (/instr/castWrap U32 (v64 bshr 32))
+                    else if rel.kind == .coff_addr32nb and rel.addend != 0.
+                        sec/patchU32 (out.slice ()) foff (/instr/castWrap U32 (/refl/bitCast U64 rel.addend))
+                    else when (rel.kind == .pc32 or rel.kind == .plt32) and rel.addend != -4.
+                        ;; COFF REL32 implicitly subtracts 4; adjust for explicit addends like jump-table targets.
+                        adj = rel.addend + 4
+                        sec/patchU32 (out.slice ()) foff (/instr/castWrap U32 (/refl/bitCast U64 adj))
+                    ri_a <- ri_a + 1
+
+        ;; Emit 10-byte COFF relocation records for this section.
+        rels = s.relocs.slice ()
+        rel_ptr = local U32 0
+        rel_cnt = local U16 0
+        when rels.len > 0.
+            rel_ptr <- /instr/castWrap U32 (padAlign out 4)
+            rel_cnt <- /instr/castWrap U16 rels.len
+            ri = local USize 0
+            while ri < rels.len.
+                rel = rels[ri]
+                sec/pushU32 out (/instr/castWrap U32 rel.offset)
+                sec/pushU32 out rel.sym_idx
+                sec/pushU16 out (coffRelocType obj.target.arch rel.kind)
+                ri <- ri + 1
+
+        s_metas.append CoffSecMeta{
+            .name8 = name8
+            .raw_size = raw_sz
+            .raw_ptr = raw_ptr
+            .reloc_ptr = rel_ptr
+            .reloc_cnt = rel_cnt
+            .chars = coffSecChars s.kind s.align
+        }
+        si <- si + 1
+
+    ;; Emit COFF symbol table (18 bytes per symbol, indexed directly by `ObjSym` index).
+    sym_table_ptr = /instr/castWrap U32 (padAlign out 4)
+    n_syms = obj.syms.len ()
+    syi = local USize 0
+    while syi < n_syms.
+        sym = obj.syms[syi]
+        nm = obj.symName (/instr/castWrap U32 syi)
+        if nm.len <= 8.
+            k = local USize 0
+            while k < 8.
+                out.append (if k < nm.len. nm[k] else U8 0)
+                k <- k + 1
+        else
+            soff = addCoffStr @strtab nm
+            sec/pushU32 out 0
+            sec/pushU32 out soff
+        ;; Value (offset within section, or 0 if undefined)
+        sec/pushU32 out (if sym.sec_idx != 0xFFFFFFFF. /instr/castWrap U32 sym.offset else U32 0)
+        ;; SectionNumber (1-based, or 0 for IMAGE_SYM_UNDEFINED)
+        sec_num : U16 = if sym.sec_idx != 0xFFFFFFFF. /instr/castWrap U16 (sym.sec_idx + 1) else 0
+        sec/pushU16 out sec_num
+        ;; Type (`0x20` = DT_FUNCTION for defined/imported functions, `0` for data)
+        sym_ty : U16 = if sym.kind == .func. 0x0020 else 0x0000
+        sec/pushU16 out sym_ty
+        ;; StorageClass
+        scls : U8 = if
+            sym.linkage == .internal
+            sym.sec_idx != 0xFFFFFFFF
+        .
+            IMAGE_SYM_CLASS_STATIC else IMAGE_SYM_CLASS_EXTERNAL
+        out.append scls
+        ;; NumberOfAuxSymbols = 0
+        out.append 0
+        syi <- syi + 1
+
+    ;; Patch string table size header and append string table immediately after symbol table.
+    sec/patchU32 (strtab.slice ()) 0 (/instr/castWrap U32 (strtab.len ()))
+    out.appendSlice (strtab.slice ())
+
+    ;; Patch 20-byte COFF file header + 40-byte section headers at bytes `0 ..< hdr_end`.
+    hdr = local (/mem/ArrayList R U8).empty
+    defer hdr.deinit ()
+    hdr.ensureCapacity hdr_end
+    machine = if obj.target.arch == .aarch64. IMAGE_FILE_MACHINE_ARM64 else IMAGE_FILE_MACHINE_AMD64
+    sec/pushU16 @hdr machine
+    sec/pushU16 @hdr (/instr/castWrap U16 n_secs)
+    ;; TimeDateStamp = 0 for deterministic builds
+    sec/pushU32 @hdr 0
+    sec/pushU32 @hdr sym_table_ptr
+    sec/pushU32 @hdr (/instr/castWrap U32 n_syms)
+    ;; SizeOfOptionalHeader = 0, Characteristics = 0
+    sec/pushU16 @hdr 0
+    sec/pushU16 @hdr 0
+
+    si2 = local USize 0
+    while si2 < n_secs.
+        sm = s_metas.getPtr si2 catch unreachable
+        hdr.appendSlice (@sm.name8)[0 ..< 8]
+        ;; VirtualSize = 0 for object files
+        sec/pushU32 @hdr 0
+        ;; VirtualAddress = 0
+        sec/pushU32 @hdr 0
+        sec/pushU32 @hdr sm.raw_size
+        sec/pushU32 @hdr sm.raw_ptr
+        sec/pushU32 @hdr sm.reloc_ptr
+        ;; PointerToLinenumbers = 0
+        sec/pushU32 @hdr 0
+        sec/pushU16 @hdr sm.reloc_cnt
+        ;; NumberOfLinenumbers = 0
+        sec/pushU16 @hdr 0
+        sec/pushU32 @hdr sm.chars
+        si2 <- si2 + 1
+
+    /mem/copy (out.slice ())[0 ..< hdr_end] (hdr.slice ())[0 ..< hdr_end]

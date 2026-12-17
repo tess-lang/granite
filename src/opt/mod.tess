@@ -1,0 +1,7 @@
+;;; SSA mid-end optimization module namespace.
+
+public cfg = ~/opt/cfg
+public fold = ~/opt/fold
+public gvn = ~/opt/gvn
+public mem2reg = ~/opt/mem2reg
+public pipeline = ~/opt/pipeline

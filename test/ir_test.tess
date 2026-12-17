@@ -1,0 +1,240 @@
+;;; Unit and round-trip tests for `ssa` IR construction, strict SSA verification, and `.tssa` text format.
+
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+ver = ~/ir/verify
+fmt = ~/ir/format
+prs = ~/ir/parse
+
+private test_heap = shared (array 524288 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        t/expect. fl.initSlice test_heap[0 ..< 524288]
+        fl.run body
+
+test builder_and_verify_loop_sum = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        mod = local (m/Module 'Shared).init tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
+        defer mod.deinit ()
+
+        fid = mod.addFunc "sum_to_n" .export .sysv_x64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64, .kind = .scalar }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64, .kind = .scalar }
+
+        entry = b.createBlock ()
+        loop_hdr = b.createBlock ()
+        loop_body = b.createBlock ()
+        exit_blk = b.createBlock ()
+
+        n = b.addBlockParam entry .i64
+        i_phi = b.addBlockParam loop_hdr .i64
+        acc_phi = b.addBlockParam loop_hdr .i64
+
+        b.switchTo entry
+        zero = b.iconst .i64 0
+        init_args = local [zero, zero]
+        _ = b.jmp loop_hdr (@init_args)[0 ..< 2]
+
+        b.switchTo loop_hdr
+        cond = b.icmp .slt i_phi n
+        empty = /mem/emptySlice 'Shared ids/ValueId
+        _ = b.brIf cond loop_body empty exit_blk empty
+
+        b.switchTo loop_body
+        one = b.iconst .i64 1
+        next_acc = b.binary .add .i64 acc_phi i_phi
+        next_i = b.binary .add .i64 i_phi one
+        back_args = local [next_i, next_acc]
+        _ = b.jmp loop_hdr (@back_args)[0 ..< 2]
+
+        b.switchTo exit_blk
+        _ = b.ret acc_phi
+
+        res = ver/verifyModule 'Shared @mod
+        t/expect. ver/isOk res
+
+test verify_rejects_dominance_violation = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        mod = local (m/Module 'Shared).init tgt/Target{}
+        defer mod.deinit ()
+
+        fid = mod.addFunc "bad_dom" .internal .sysv_x64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+
+        entry = b.createBlock ()
+        left = b.createBlock ()
+        right = b.createBlock ()
+        merge = b.createBlock ()
+
+        c = b.addBlockParam entry .i8
+        empty = /mem/emptySlice 'Shared ids/ValueId
+
+        b.switchTo entry
+        _ = b.brIf c left empty right empty
+
+        b.switchTo left
+        left_v = b.iconst .i64 42
+        _ = b.jmp merge empty
+
+        b.switchTo right
+        _ = b.jmp merge empty
+
+        ;; `left_v` does not dominate `merge` because control can arrive via `right`.
+        b.switchTo merge
+        _ = b.ret left_v
+
+        res = ver/verifyModule 'Shared @mod
+        t/expect. res.err == .dominance_violation
+
+test verify_rejects_branch_arg_and_type_mismatches = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Wrong branch argument count.
+        mod1 = local (m/Module 'Shared).init tgt/Target{}
+        defer mod1.deinit ()
+        fid1 = mod1.addFunc "bad_args" .internal .sysv_x64
+        b1 = local (bld/FuncBuilder 'Shared).init (mod1.getFuncPtr fid1)
+        e1 = b1.createBlock ()
+        d1 = b1.createBlock ()
+        _ = b1.addBlockParam d1 .i64
+        b1.switchTo e1
+        _ = b1.jmp d1 (/mem/emptySlice 'Shared ids/ValueId)
+        b1.switchTo d1
+        _ = b1.ret null
+        t/expect. (ver/verifyModule 'Shared @mod1).err == .branch_arg_mismatch
+
+        ;; Mismatched operand types for binary `add`.
+        mod2 = local (m/Module 'Shared).init tgt/Target{}
+        defer mod2.deinit ()
+        fid2 = mod2.addFunc "bad_ty" .internal .sysv_x64
+        b2 = local (bld/FuncBuilder 'Shared).init (mod2.getFuncPtr fid2)
+        e2 = b2.createBlock ()
+        b2.switchTo e2
+        v32 = b2.iconst .i32 1
+        v64 = b2.iconst .i64 2
+        bad_sum = b2.binary .add .i64 v32 v64
+        _ = b2.ret bad_sum
+        t/expect. (ver/verifyModule 'Shared @mod2).err == .type_mismatch
+
+        ;; Missing terminator.
+        mod3 = local (m/Module 'Shared).init tgt/Target{}
+        defer mod3.deinit ()
+        fid3 = mod3.addFunc "no_term" .internal .sysv_x64
+        b3 = local (bld/FuncBuilder 'Shared).init (mod3.getFuncPtr fid3)
+        e3 = b3.createBlock ()
+        b3.switchTo e3
+        _ = b3.iconst .i32 7
+        t/expect. (ver/verifyModule 'Shared @mod3).err == .missing_terminator
+
+test format_parse_roundtrip_identity = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        mod = local (m/Module 'Shared).init tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
+        defer mod.deinit ()
+
+        f0 = mod.addSourceFile "src/demo.tess"
+        ext_fn = mod.declareSymbol "puts" .func .import false
+        tls_sym = mod.declareSymbol "errno_slot" .data .import true
+
+        msg_bytes = "hello\n"
+        _ = mod.addDataBytes "str_hello" .internal .rodata 1 msg_bytes (/mem/emptySlice 'Shared m/DataReloc)
+        msg_sym = (mod.lookupSymbol "str_hello") orelse /ctrl/fail 'MissingSym "str_hello not found"
+        rel = local [m/DataReloc{ .offset = 0, .target = msg_sym, .addend = 2, .kind = .abs64 }]
+        ptr_bytes = local [U8 0, 0, 0, 0, 0, 0, 0, 0]
+        _ = mod.addDataBytes "ptr_table" .export .data 8 (@ptr_bytes)[0 ..< 8] (@rel)[0 ..< 1]
+        _ = mod.addDataZero "scratch_bss" .internal false 16 256
+        _ = mod.addCustomSection "frame_meta" ".tess.frames" .internal 8 (@ptr_bytes)[0 ..< 8] (/mem/emptySlice 'Shared m/DataReloc)
+
+        fid = mod.addFunc "complex_fn" .export .darwin_aapcs64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64, .kind = .scalar }
+        b.addAbiParam tgt/AbiParam{ .ty = .f64, .kind = .scalar }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64, .kind = .scalar }
+
+        entry = b.createBlock ()
+        case0 = b.createBlock ()
+        case1 = b.createBlock ()
+        def_blk = b.createBlock ()
+
+        x = b.addBlockParam entry .i64
+        y = b.addBlockParam entry .f64
+
+        slot_nm = mod.intern "tmp_slot"
+        slot = b.addStackSlot 8 8 slot_nm
+        dv_nm = mod.intern "x"
+        dvar = b.addDebugVar m/DebugVar{
+            .name = dv_nm
+            .ty = .i64
+            .decl_loc = op/SourceLoc{ .file_id = f0.raw (), .line = 10, .col = 5 }
+            .is_param = true
+            .param_index = 0
+        }
+
+        b.switchTo entry
+        b.setLoc op/SourceLoc{ .file_id = f0.raw (), .line = 12, .col = 4 }
+        _ = b.dbgValue dvar x
+        _ = b.dbgDeclare dvar slot 0
+        _ = b.frameNote .safepoint 7 (/mem/emptySlice 'Shared ids/ValueId)
+        sptr = b.slotAddr slot 0
+        _ = b.store sptr x 0 8
+        loaded = b.load .i64 sptr 0 8
+        _ = b.atomicRmw .i64 .add sptr loaded .seq_cst
+
+        ovf = b.binaryOvf .sadd_ovf .i64 loaded x
+        fc = b.fconst64 3.5
+        fsum = b.binary .fadd .f64 y fc
+        fcmp_v = b.fcmp .olt fsum fc
+        zero64 = b.iconst .i64 0
+        sel_v = b.select .i64 fcmp_v ovf.val zero64
+        _ = b.tlsAddr tls_sym
+        sym_p = b.symAddr msg_sym
+        call_args = local [sym_p]
+        _ = b.call .i32 ext_fn (@call_args)[0 ..< 1]
+
+        idx32 = b.unary .trunc .i32 sel_v
+        jts = local [case0, case1]
+        jtid = fp.addJumpTable def_blk (@jts)[0 ..< 2]
+        _ = b.brTable idx32 jtid
+
+        b.switchTo case0
+        _ = b.ret ovf.val
+
+        b.switchTo case1
+        ovf_ext = b.unary .zext .i64 ovf.overflow
+        _ = b.ret ovf_ext
+
+        b.switchTo def_blk
+        _ = b.trapInst 1
+
+        r1 = ver/verifyModule 'Shared @mod
+        t/expect. ver/isOk r1
+
+        text1 = local (/mem/ArrayList 'Shared U8).empty
+        defer text1.deinit ()
+        fmt/formatModule @mod @text1
+
+        mod2 = local prs/parseModule 'Shared (text1.slice ())
+        defer mod2.deinit ()
+        r2 = ver/verifyModule 'Shared @mod2
+        t/expect. ver/isOk r2
+
+        text2 = local (/mem/ArrayList 'Shared U8).empty
+        defer text2.deinit ()
+        fmt/formatModule @mod2 @text2
+
+        t/expect. /str/eql (text1.slice ()) (text2.slice ())

@@ -1,0 +1,455 @@
+;;; Dominator-scoped Global Value Numbering (GVN/CSE) and Dead Code Elimination (DCE).
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+cfg = ~/opt/cfg
+
+private isCommutative = fun opc: op/Opcode -> Bool.
+    match opc.
+        .add | .mul | .and_op | .or_op | .xor_op | .fadd | .fmul | .fmin | .fmax => true
+        _ => false
+
+private isPureGvnEligible = fun opc: op/Opcode -> Bool.
+    when op/hasSideEffects opc or op/isOverflowOp opc. return false
+    match opc.
+        .copy => false
+        _ => true
+
+private GvnEntry = struct {
+    .op: op/Opcode = .iconst
+    .ty: tgt/Type = .void_ty
+    .a: ids/ValueId = ids/ValueId.invalid
+    .b: ids/ValueId = ids/ValueId.invalid
+    .c: ids/ValueId = ids/ValueId.invalid
+    .aux_u32: U32 = 0
+    .aux_u64: U64 = 0
+    .val_id: ids/ValueId = ids/ValueId.invalid
+    .hash: U64 = 0
+    .prev_in_bucket: U32 = 0xFFFFFFFF
+}
+
+private GvnFrame = struct {
+    .bid: ids/BlockId = ids/BlockId.invalid
+    .next_child: U32 = 0
+    .saved_len: U32 = 0
+    .entered: Bool = false
+}
+
+private hashGvn = fun e: GvnEntry -> U64.
+    h0 = /hash/fnvMixByte /hash/fnv_offset (U8 e.op)
+    h1 = /hash/fnvMixByte h0 (U8 e.ty)
+    h2 = /hash/fnvMixU32 h1 (e.a.raw ())
+    h3 = /hash/fnvMixU32 h2 (e.b.raw ())
+    h4 = /hash/fnvMixU32 h3 (e.c.raw ())
+    h5 = /hash/fnvMixU32 h4 e.aux_u32
+    /hash/fnvMixU64 h5 e.aux_u64
+
+private gvnEql = fun x: GvnEntry, y: GvnEntry -> Bool.
+    x.op == y.op and x.ty == y.ty and x.a == y.a and x.b == y.b and x.c == y.c and x.aux_u32 == y.aux_u32 and x.aux_u64 == y.aux_u64
+
+private resolveRemap = fun remap: ptr $Rr slice ids/ValueId, v: ids/ValueId -> ids/ValueId
+    with [/mem/ReadWrite Rr].
+        unless v.isValid (). return v
+        cur = local v
+        while cur.toUSize () < remap.len.
+            nxt = remap[cur.toUSize ()]
+            unless nxt.isValid () and nxt != cur. break
+            cur <- nxt
+        cur
+
+private makeGvnEntry = fun ix: m/Inst, ra: ids/ValueId, rb: ids/ValueId, rc: ids/ValueId -> GvnEntry.
+    swap = isCommutative ix.op and ra.isValid () and rb.isValid () and rb.raw () < ra.raw ()
+    e = local GvnEntry{
+        .op = ix.op
+        .ty = ix.ty
+        .a = if swap. rb else ra
+        .b = if swap. ra else rb
+        .c = rc
+        .aux_u32 = ix.aux_u32
+        .aux_u64 = ix.aux_u64
+        .val_id = ix.res0
+    }
+    e.hash <- hashGvn e
+    e
+
+;;; Performs iterative dominator-scoped Global Value Numbering (CSE) on `f` in O(n_insts) time.
+;;; Returns the number of redundant instructions eliminated.
+public runGvn = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
+    with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        info = local cfg/analyze R f
+        defer info.deinit ()
+        nb = f.blockCount ()
+        when nb == 0 or not f.entry.isValid () or not info.isReachable f.entry. return 0
+
+        dom_children = local (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
+        defer do
+            ds = dom_children.slice ()
+            di = local USize 0
+            while di < ds.len.
+                ds[di].deinit ()
+                di <- di + 1
+            dom_children.deinit ()
+        dom_children.ensureCapacity nb
+        i0 = local USize 0
+        while i0 < nb.
+            dom_children.append (/mem/ArrayList R ids/BlockId).empty
+            i0 <- i0 + 1
+
+        rpo = info.rpo_order.slice ()
+        ri = local USize 1
+        while ri < rpo.len.
+            b = rpo[ri]
+            p = info.idom[b.toUSize ()]
+            when p.isValid () and p != b.
+                (dom_children.getPtr (p.toUSize ()) catch unreachable).append b
+            ri <- ri + 1
+
+        nv = f.valueCount ()
+        remap = local (/mem/ArrayList R ids/ValueId).empty
+        defer remap.deinit ()
+        remap.ensureCapacity nv
+        v0 = local USize 0
+        while v0 < nv.
+            remap.append ids/ValueId.invalid
+            v0 <- v0 + 1
+        rm_sl = remap.slice ()
+
+        scope = local (/mem/ArrayList R GvnEntry).empty
+        defer scope.deinit ()
+        buckets = local (/mem/HashMap R U64 U32).empty
+        defer buckets.deinit ()
+
+        work = local (/mem/ArrayList R GvnFrame).empty
+        defer work.deinit ()
+        work.append GvnFrame{ .bid = f.entry, .next_child = 0, .saved_len = 0, .entered = false }
+
+        eliminated = local USize 0
+        while work.len () > 0.
+            top_idx = work.len () - 1
+            fr = work.getPtr top_idx catch unreachable
+            bid = fr.bid
+            bidx = bid.toUSize ()
+            unless fr.entered.
+                fr.entered <- true
+                fr.saved_len <- /instr/castWrap U32 (scope.len ())
+
+                cur = local f.blocks[bidx].first
+                while cur.isValid ().
+                    ix = f.getInst cur
+                    nxt = ix.next
+                    when isPureGvnEligible ix.op and ix.res0.isValid ().
+                        ra = resolveRemap rm_sl ix.a
+                        rb = resolveRemap rm_sl ix.b
+                        rc = resolveRemap rm_sl ix.c
+                        cand = local makeGvnEntry ix ra rb rc
+                        found = local ids/ValueId.invalid
+                        head = buckets.get cand.hash orelse U32 0xFFFFFFFF
+                        bi_s = local head
+                        while bi_s != 0xFFFFFFFF.
+                            ent = scope[USize bi_s]
+                            when gvnEql ent cand.
+                                found <- ent.val_id
+                                break
+                            bi_s <- ent.prev_in_bucket
+                        if found.isValid ().
+                            rm_sl[ix.res0.toUSize ()] <- found
+                            f.removeInst cur
+                            eliminated <- eliminated + 1
+                        else
+                            cand.prev_in_bucket <- head
+                            new_idx = /instr/castWrap U32 (scope.len ())
+                            scope.append cand
+                            buckets.put cand.hash new_idx
+                    cur <- nxt
+
+            kids = dom_children[bidx].slice ()
+            if USize fr.next_child < kids.len.
+                child_b = kids[USize fr.next_child]
+                fr.next_child <- fr.next_child + 1
+                work.append GvnFrame{ .bid = child_b, .next_child = 0, .saved_len = 0, .entered = false }
+            else
+                sl_mark = USize fr.saved_len
+                while scope.len () > sl_mark.
+                    e = scope.pop () orelse break
+                    buckets.put e.hash e.prev_in_bucket
+                _ = work.pop ()
+
+        when eliminated > 0.
+            f.applyValueRemap rm_sl
+        eliminated
+
+private PredEdge = struct {
+    .term: ids/InstId = ids/InstId.invalid
+    .is_else: Bool = false
+}
+
+private markValueLive = fun
+    f: ptr $Rf (m/Function $Rm)
+    v: ids/ValueId
+    val_live: ptr $Rvl slice Bool
+    inst_live: ptr $Ril slice Bool
+    inst_work: ptr $Riw (/mem/ArrayList $R ids/InstId)
+    param_work: ptr $Rpw (/mem/ArrayList R ids/ValueId)
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/ReadWrite Rvl
+    /mem/ReadWrite Ril
+    /mem/ReadWrite Riw
+    /mem/ReadWrite Rpw
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when not v.isValid () or v.toUSize () >= val_live.len. return
+    vidx = v.toUSize ()
+    when val_live[vidx]. return
+    val_live[vidx] <- true
+    vd = f.values[vidx]
+    if vd.kind == .inst_result.
+        iid = ids/InstId.fromRaw vd.owner
+        iidx = iid.toUSize ()
+        when iidx < inst_live.len and not inst_live[iidx].
+            inst_live[iidx] <- true
+            inst_work.append iid
+    else
+        bid = ids/BlockId.fromRaw vd.owner
+        when bid != f.entry.
+            param_work.append v
+
+;;; Eliminates side-effect-free instructions and unreachable/unused non-entry block
+;;; parameters whose results never flow into any side-effecting instruction.
+;;; Returns the total number of dead instructions and dead block parameters removed.
+public runDce = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
+    with [
+        /mem/ReadWrite Rf
+        /mem/ReadWrite Rm
+        /mem/Alloc Rm
+        /mem/ReadWrite R
+        /mem/Alloc R
+        /ctrl/Err
+    ].
+        ni = f.instCount ()
+        nv = f.valueCount ()
+        nb = f.blockCount ()
+        when ni == 0. return 0
+
+        val_live = local (/mem/ArrayList R Bool).empty
+        defer val_live.deinit ()
+        val_live.ensureCapacity nv
+        v0 = local USize 0
+        while v0 < nv.
+            val_live.append false
+            v0 <- v0 + 1
+        vl_sl = val_live.slice ()
+
+        inst_live = local (/mem/ArrayList R Bool).empty
+        defer inst_live.deinit ()
+        inst_live.ensureCapacity ni
+        i0 = local USize 0
+        while i0 < ni.
+            inst_live.append false
+            i0 <- i0 + 1
+        il_sl = inst_live.slice ()
+
+        ;; Collect incoming `jmp`/`br_if` edges per block for backward block-param liveness.
+        pred_edges = local (/mem/ArrayList R (/mem/ArrayList R PredEdge)).empty
+        defer do
+            pes = pred_edges.slice ()
+            pi = local USize 0
+            while pi < pes.len.
+                pes[pi].deinit ()
+                pi <- pi + 1
+            pred_edges.deinit ()
+        pred_edges.ensureCapacity nb
+        pe0 = local USize 0
+        while pe0 < nb.
+            pred_edges.append (/mem/ArrayList R PredEdge).empty
+            pe0 <- pe0 + 1
+
+        inst_work = local (/mem/ArrayList R ids/InstId).empty
+        defer inst_work.deinit ()
+        param_work = local (/mem/ArrayList R ids/ValueId).empty
+        defer param_work.deinit ()
+
+        ;; Entry block parameters are ABI parameters and always stay live.
+        when f.entry.isValid () and f.entry.toUSize () < nb.
+            eps = f.blockParams f.entry
+            epi = local USize 0
+            while epi < eps.len.
+                when eps[epi].toUSize () < nv.
+                    vl_sl[eps[epi].toUSize ()] <- true
+                epi <- epi + 1
+
+        ;; Seed roots: all side-effecting / terminator / debug instructions in live blocks.
+        bi = local USize 0
+        while bi < nb.
+            unless f.blocks[bi].dead.
+                cur = local f.blocks[bi].first
+                while cur.isValid ().
+                    ix = f.getInst cur
+                    when op/hasSideEffects ix.op.
+                        il_sl[cur.toUSize ()] <- true
+                        inst_work.append cur
+                        if ix.op == .jmp and ix.target0.isValid () and ix.target0.toUSize () < nb.
+                            (pred_edges.getPtr (ix.target0.toUSize ()) catch unreachable).append PredEdge{ .term = cur, .is_else = false }
+                        else when ix.op == .br_if.
+                            when ix.target0.isValid () and ix.target0.toUSize () < nb.
+                                (pred_edges.getPtr (ix.target0.toUSize ()) catch unreachable).append PredEdge{ .term = cur, .is_else = false }
+                            when ix.target1.isValid () and ix.target1.toUSize () < nb.
+                                (pred_edges.getPtr (ix.target1.toUSize ()) catch unreachable).append PredEdge{ .term = cur, .is_else = true }
+                    cur <- ix.next
+            bi <- bi + 1
+
+        ;; Joint backward liveness across instructions and non-entry block parameters.
+        while inst_work.len () > 0 or param_work.len () > 0.
+            while inst_work.len () > 0.
+                iid = inst_work.pop () orelse break
+                ix = f.getInst iid
+                markValueLive f ix.a vl_sl il_sl @inst_work @param_work
+                markValueLive f ix.b vl_sl il_sl @inst_work @param_work
+                markValueLive f ix.c vl_sl il_sl @inst_work @param_work
+                when ix.args_len > 0 and ix.op != .jmp and ix.op != .br_if.
+                    args = f.instArgs ix
+                    ai = local USize 0
+                    while ai < args.len.
+                        markValueLive f args[ai] vl_sl il_sl @inst_work @param_work
+                        ai <- ai + 1
+            while param_work.len () > 0.
+                pv = param_work.pop () orelse break
+                vd = f.values[pv.toUSize ()]
+                tidx = USize vd.owner
+                pidx = USize vd.index
+                when tidx < nb.
+                    edges = pred_edges[tidx].slice ()
+                    ei = local USize 0
+                    while ei < edges.len.
+                        ed = edges[ei]
+                        t = f.getInst ed.term
+                        targs = f.instArgs t
+                        if t.op == .jmp.
+                            when pidx < targs.len.
+                                markValueLive f targs[pidx] vl_sl il_sl @inst_work @param_work
+                        else when t.op == .br_if.
+                            base = if ed.is_else. USize t.aux_u32 else USize 0
+                            lim = if ed.is_else. targs.len else USize t.aux_u32
+                            when base + pidx < lim.
+                                markValueLive f targs[base + pidx] vl_sl il_sl @inst_work @param_work
+                        ei <- ei + 1
+
+        removed = local USize 0
+
+        ;; Check whether any live non-entry block has dead block parameters to prune.
+        any_dead_param = local false
+        bcheck = local USize 0
+        while bcheck < nb.
+            bid_c = ids/BlockId.fromUSize bcheck
+            when not f.blocks[bcheck].dead and bid_c != f.entry.
+                ps = f.blockParams bid_c
+                pi = local USize 0
+                while pi < ps.len.
+                    unless vl_sl[ps[pi].toUSize ()].
+                        any_dead_param <- true
+                        break
+                    pi <- pi + 1
+                when any_dead_param. break
+            bcheck <- bcheck + 1
+
+        when any_dead_param.
+            ;; Rewrite `jmp`/`br_if` argument lists using old parameter layouts before compacting `block.params`.
+            new_args = local (/mem/ArrayList R ids/ValueId).empty
+            defer new_args.deinit ()
+            bt = local USize 0
+            while bt < nb.
+                unless f.blocks[bt].dead.
+                    last_id = f.blocks[bt].last
+                    when last_id.isValid ().
+                        term = f.getInst last_id
+                        if term.op == .jmp and term.target0.isValid () and term.args_len > 0.
+                            t_ps = f.blockParams term.target0
+                            t_as = f.instArgs term
+                            new_args.clear ()
+                            k = local USize 0
+                            while k < t_ps.len and k < t_as.len.
+                                when vl_sl[t_ps[k].toUSize ()].
+                                    new_args.append t_as[k]
+                                k <- k + 1
+                            when new_args.len () != t_as.len.
+                                ns_a = f.pushArgs (new_args.slice ())
+                                tp = f.getInstPtr last_id
+                                tp.args_start <- ns_a
+                                tp.args_len <- /instr/castWrap U32 (new_args.len ())
+                        else when term.op == .br_if and term.args_len > 0.
+                            t_as = f.instArgs term
+                            sp = USize term.aux_u32
+                            new_args.clear ()
+                            when term.target0.isValid ().
+                                ps0 = f.blockParams term.target0
+                                k0 = local USize 0
+                                while k0 < ps0.len and k0 < sp.
+                                    when vl_sl[ps0[k0].toUSize ()].
+                                        new_args.append t_as[k0]
+                                    k0 <- k0 + 1
+                            new_sp = /instr/castWrap U32 (new_args.len ())
+                            when term.target1.isValid ().
+                                ps1 = f.blockParams term.target1
+                                k1 = local USize 0
+                                while k1 < ps1.len and sp + k1 < t_as.len.
+                                    when vl_sl[ps1[k1].toUSize ()].
+                                        new_args.append t_as[sp + k1]
+                                    k1 <- k1 + 1
+                            when new_args.len () != t_as.len or new_sp != term.aux_u32.
+                                ns_a = f.pushArgs (new_args.slice ())
+                                tp = f.getInstPtr last_id
+                                tp.args_start <- ns_a
+                                tp.args_len <- /instr/castWrap U32 (new_args.len ())
+                                tp.aux_u32 <- new_sp
+                bt <- bt + 1
+
+            ;; Compact dead non-entry block parameters and update `ValueDef.index`.
+            kept_ps = local (/mem/ArrayList R ids/ValueId).empty
+            defer kept_ps.deinit ()
+            bc = local USize 0
+            while bc < nb.
+                bid_c = ids/BlockId.fromUSize bc
+                when not f.blocks[bc].dead and bid_c != f.entry.
+                    old_len = f.blocks[bc].params.len ()
+                    when old_len > 0.
+                        kept_ps.clear ()
+                        ps = f.blockParams bid_c
+                        k = local USize 0
+                        while k < ps.len.
+                            pv = ps[k]
+                            if vl_sl[pv.toUSize ()].
+                                kept_ps.append pv
+                            else
+                                removed <- removed + 1
+                            k <- k + 1
+                        when kept_ps.len () != old_len.
+                            bp = f.getBlockPtr bid_c
+                            bp.params.clear ()
+                            ks = kept_ps.slice ()
+                            ki = local USize 0
+                            while ki < ks.len.
+                                pv = ks[ki]
+                                bp.params.append pv
+                                vdp = f.values.getPtr (pv.toUSize ()) catch unreachable
+                                vdp.index <- /instr/castWrap U16 ki
+                                ki <- ki + 1
+                bc <- bc + 1
+
+        ;; Sweep unreferenced pure instructions.
+        bi2 = local USize 0
+        while bi2 < nb.
+            unless f.blocks[bi2].dead.
+                cur = local f.blocks[bi2].first
+                while cur.isValid ().
+                    nxt = (f.getInst cur).next
+                    unless il_sl[cur.toUSize ()].
+                        f.removeInst cur
+                        removed <- removed + 1
+                    cur <- nxt
+            bi2 <- bi2 + 1
+        removed

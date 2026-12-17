@@ -1,0 +1,9 @@
+;;; SSA IR module namespace.
+
+public ids = ~/ir/ids
+public op = ~/ir/op
+public module = ~/ir/module
+public builder = ~/ir/builder
+public verify = ~/ir/verify
+public format = ~/ir/format
+public parse = ~/ir/parse

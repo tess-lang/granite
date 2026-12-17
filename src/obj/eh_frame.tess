@@ -1,0 +1,163 @@
+;;; DWARF Call Frame Information (`.eh_frame`) CIE and FDE builder for `x86_64` and `aarch64`.
+
+tgt = ~/target
+sec = ~/obj/section
+
+;;; Per-function unwind metadata needed to construct a DWARF `.eh_frame` FDE.
+public FuncCfi = struct {
+    .func_sym_idx: U32 = 0
+    .func_size: U32 = 0
+    .push_fp_end: U32 = 1
+    .set_fp_end: U32 = 4
+    ;;; Bitmask of x86_64/aarch64 saved callee registers and their signed negative offset from FP/CFA.
+    .saved_regs_count: U8 = 0
+    .saved_dwarf_reg: array 16 U8 = [U8 0] ** 16
+    ;;; Byte distance below CFA where each saved register lives (multiple of 8).
+    .saved_cfa_off: array 16 U32 = [U32 0] ** 16
+    .save_end_off: U32 = 4
+}
+
+private appendUleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        while true.
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            if v != 0.
+                out.append (b bor 0x80)
+            else
+                out.append b
+                break
+
+private appendAdvanceLoc = fun out: ptr $Ro (/mem/ArrayList $R U8), delta: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when delta == 0. return
+        if delta < 64.
+            out.append (/instr/castWrap U8 (0x40 bor delta))
+        else if delta <= 0xFF.
+            out.append 0x02
+            out.append (/instr/castWrap U8 delta)
+        else if delta <= 0xFFFF.
+            out.append 0x03
+            sec/pushU16 out (/instr/castWrap U16 delta)
+        else
+            out.append 0x04
+            sec/pushU32 out delta
+
+private appendCfaOffsetReg = fun out: ptr $Ro (/mem/ArrayList $R U8), dwarf_reg: U8, factored_off: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        if dwarf_reg < 64.
+            out.append (0x80 bor dwarf_reg)
+        else
+            out.append 0x05
+            appendUleb128 out (U64 dwarf_reg)
+        appendUleb128 out factored_off
+
+;;; Builds the `.eh_frame` section (one CIE + one FDE per function) inside `obj`.
+public emitEhFrame = fun
+    obj: ptr $Ro (sec/ObjFile $R)
+    arch: tgt/Arch
+    funcs: ptr $Rf slice FuncCfi
+-> () with [/mem/Read Rf, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    when funcs.len == 0. return
+    eh_idx = obj.getOrCreateSection ".eh_frame" .eh_frame 8
+    eh = obj.getSectionPtr eh_idx
+
+    ;; Emit CIE (augmentation "zR", pcrel|sdata4 FDE encoding `0x1B`).
+    cie_start = eh.bytes.len ()
+    sec/pushU32 @eh.bytes 0
+    ;; CIE_id = 0
+    sec/pushU32 @eh.bytes 0
+    ;; version = 1
+    eh.bytes.append 1
+    ;; augmentation = "zR\0"
+    eh.bytes.append (U8 'z')
+    eh.bytes.append (U8 'R')
+    eh.bytes.append 0
+    ;; code_alignment_factor = 1 (x86_64) or 4 (aarch64)
+    eh.bytes.append (if arch == .aarch64. U8 4 else U8 1)
+    ;; data_alignment_factor = -8 (SLEB128 0x78)
+    eh.bytes.append 0x78
+    ;; return_address_register: RIP (16) on x86_64, X30/LR (30) on aarch64
+    eh.bytes.append (if arch == .aarch64. U8 30 else U8 16)
+    ;; augmentation data length = 1, FDE pointer encoding = DW_EH_PE_pcrel | DW_EH_PE_sdata4 (0x1B)
+    eh.bytes.append 1
+    eh.bytes.append 0x1B
+
+    if arch == .x86_64.
+        ;; DW_CFA_def_cfa rsp (7), 8
+        eh.bytes.append 0x0C
+        eh.bytes.append 7
+        eh.bytes.append 8
+        ;; DW_CFA_offset rip (16), 1 (at CFA - 8)
+        appendCfaOffsetReg @eh.bytes 16 1
+    else
+        ;; DW_CFA_def_cfa sp (31), 0
+        eh.bytes.append 0x0C
+        eh.bytes.append 31
+        eh.bytes.append 0
+
+    ;; Pad CIE to 8-byte alignment with DW_CFA_nop (0x00).
+    while (eh.bytes.len () - cie_start) % 8 != 0.
+        eh.bytes.append 0
+    cie_len = /instr/castWrap U32 (eh.bytes.len () - cie_start - 4)
+    sec/patchU32 (eh.bytes.slice ()) cie_start cie_len
+
+    ;; Emit one FDE per function.
+    i = local USize 0
+    while i < funcs.len.
+        fc = funcs[i]
+        fde_start = eh.bytes.len ()
+        sec/pushU32 @eh.bytes 0
+        ;; CIE_pointer = byte offset from this field back to `cie_start`.
+        cie_ptr_off = eh.bytes.len ()
+        sec/pushU32 @eh.bytes (/instr/castWrap U32 (cie_ptr_off - cie_start))
+        ;; pc_begin (relocated via PC32 against function symbol)
+        pc_begin_off = eh.bytes.len ()
+        sec/pushU32 @eh.bytes 0
+        eh.relocs.append sec/ObjReloc{
+            .offset = U64 pc_begin_off
+            .sym_idx = fc.func_sym_idx
+            .addend = 0
+            .kind = .pc32
+        }
+        ;; pc_range = function byte size
+        sec/pushU32 @eh.bytes fc.func_size
+        ;; augmentation data length = 0
+        eh.bytes.append 0
+
+        if arch == .x86_64.
+            ;; After `push rbp`: CFA = rsp + 16, rbp saved at CFA - 16
+            appendAdvanceLoc @eh.bytes fc.push_fp_end
+            eh.bytes.append 0x0E
+            eh.bytes.append 16
+            appendCfaOffsetReg @eh.bytes 6 2
+            ;; After `mov rbp, rsp`: CFA = rbp + 16
+            when fc.set_fp_end > fc.push_fp_end.
+                appendAdvanceLoc @eh.bytes (fc.set_fp_end - fc.push_fp_end)
+                eh.bytes.append 0x0D
+                eh.bytes.append 6
+            ;; Saved callee-saved registers
+            when fc.saved_regs_count > 0.
+                when fc.save_end_off > fc.set_fp_end.
+                    appendAdvanceLoc @eh.bytes (fc.save_end_off - fc.set_fp_end)
+                si = local USize 0
+                while si < USize fc.saved_regs_count.
+                    appendCfaOffsetReg @eh.bytes fc.saved_dwarf_reg[si] (U64 (fc.saved_cfa_off[si] / 8))
+                    si <- si + 1
+        else
+            ;; AArch64 standard prologue (`stp x29, x30, [sp, #-frame]! ; mov x29, sp`)
+            when fc.set_fp_end > 0.
+                appendAdvanceLoc @eh.bytes (fc.set_fp_end / 4)
+                eh.bytes.append 0x0D
+                eh.bytes.append 29
+                si = local USize 0
+                while si < USize fc.saved_regs_count.
+                    appendCfaOffsetReg @eh.bytes fc.saved_dwarf_reg[si] (U64 (fc.saved_cfa_off[si] / 8))
+                    si <- si + 1
+
+        while (eh.bytes.len () - fde_start) % 8 != 0.
+            eh.bytes.append 0
+        fde_len = /instr/castWrap U32 (eh.bytes.len () - fde_start - 4)
+        sec/patchU32 (eh.bytes.slice ()) fde_start fde_len
+        i <- i + 1

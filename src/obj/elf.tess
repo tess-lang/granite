@@ -1,0 +1,391 @@
+;;; Pure-Tess freestanding ELF64 relocatable object file (`ET_REL`, `.o`) emitter
+;;; supporting `EM_X86_64` (62) and `EM_AARCH64` (183).
+
+tgt = ~/target
+op = ~/ir/op
+sec = ~/obj/section
+
+private SHT_NULL : U32 = 0
+private SHT_PROGBITS : U32 = 1
+private SHT_SYMTAB : U32 = 2
+private SHT_STRTAB : U32 = 3
+private SHT_RELA : U32 = 4
+private SHT_NOBITS : U32 = 8
+
+private SHF_WRITE : U64 = 0x1
+private SHF_ALLOC : U64 = 0x2
+private SHF_EXECINSTR : U64 = 0x4
+private SHF_INFO_LINK : U64 = 0x40
+private SHF_TLS : U64 = 0x400
+
+private STB_LOCAL : U8 = 0
+private STB_GLOBAL : U8 = 1
+private STB_WEAK : U8 = 2
+
+private STT_NOTYPE : U8 = 0
+private STT_OBJECT : U8 = 1
+private STT_FUNC : U8 = 2
+private STT_SECTION : U8 = 3
+private STT_TLS : U8 = 6
+
+private elfSecType = fun kind: sec/SectionKind -> U32.
+    match kind.
+        .bss | .tbss => SHT_NOBITS
+        _ => SHT_PROGBITS
+
+private elfSecFlags = fun kind: sec/SectionKind -> U64.
+    match kind.
+        .text => SHF_ALLOC bor SHF_EXECINSTR
+        .rodata | .eh_frame | .custom_ro => SHF_ALLOC
+        .data | .bss | .custom_rw => SHF_ALLOC bor SHF_WRITE
+        .tdata | .tbss => SHF_ALLOC bor SHF_WRITE bor SHF_TLS
+        _ => SHF_ALLOC
+
+private elfRelocType = fun arch: tgt/Arch, kind: sec/ObjRelocKind -> U32.
+    if arch == .x86_64.
+        match kind.
+            .abs64 => 1
+            .pc32 => 2
+            .plt32 => 4
+            .gotpcrel => 9
+            .gottpoff => 22
+            .tpoff32 => 23
+            _ => 1
+    else
+        match kind.
+            .abs64 => 257
+            .pc32 => 261
+            .arm64_adr_prel_pg_hi21 => 275
+            .arm64_add_abs_lo12_nc => 277
+            .arm64_jump26 => 282
+            .arm64_call26 => 283
+            .arm64_adr_got_page => 311
+            .arm64_ld64_got_lo12_nc => 312
+            .arm64_tlsle_hi12 => 549
+            .arm64_tlsle_lo12 => 551
+            _ => 257
+
+private ElfShdr = struct {
+    .sh_name: U32 = 0
+    .sh_type: U32 = 0
+    .sh_flags: U64 = 0
+    .sh_addr: U64 = 0
+    .sh_offset: U64 = 0
+    .sh_size: U64 = 0
+    .sh_link: U32 = 0
+    .sh_info: U32 = 0
+    .sh_addralign: U64 = 0
+    .sh_entsize: U64 = 0
+}
+
+private addStr = fun tab: ptr $Rt (/mem/ArrayList $R U8), s: ptr $Rs slice U8 -> U32
+    with [/mem/Read Rs, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        off = /instr/castWrap U32 (tab.len ())
+        tab.appendSlice s
+        tab.append 0
+        off
+
+private padFile = fun out: ptr $Ro (/mem/ArrayList $R U8), align: USize -> USize
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        al = if align == 0. USize 1 else align
+        rem = out.len () % al
+        when rem != 0.
+            pad = al - rem
+            i = local USize 0
+            while i < pad.
+                out.append 0
+                i <- i + 1
+        out.len ()
+
+private writeSymEntry = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    st_name: U32
+    bind: U8
+    st_type: U8
+    shndx: U16
+    st_value: U64
+    st_size: U64
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    sec/pushU32 out st_name
+    out.append ((bind bshl 4) bor (st_type band 0x0F))
+    out.append 0
+    sec/pushU16 out shndx
+    sec/pushU64 out st_value
+    sec/pushU64 out st_size
+
+;;; Serializes `obj` into a complete ELF64 relocatable object file (`.o`) inside `out`.
+public emitElf64 = fun
+    R: Region
+    obj: ptr $Robj (sec/ObjFile $Rm)
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> () with [
+    /mem/Read Robj
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out.clear ()
+
+    ;; Reserve 64-byte ELF64 header (patched once `e_shoff`, `e_shnum`, `e_shstrndx` are known).
+    h0 = local USize 0
+    while h0 < 64.
+        out.append 0
+        h0 <- h0 + 1
+
+    shstrtab = local (/mem/ArrayList R U8).empty
+    defer shstrtab.deinit ()
+    shstrtab.append 0
+
+    strtab = local (/mem/ArrayList R U8).empty
+    defer strtab.deinit ()
+    strtab.append 0
+
+    shdrs = local (/mem/ArrayList R ElfShdr).empty
+    defer shdrs.deinit ()
+    ;; Section 0: SHT_NULL
+    shdrs.append ElfShdr{}
+
+    ;; Map ObjFile section index -> ELF section header index (`1..`).
+    n_obj_secs = obj.sections.len ()
+    sec_to_shndx = local (/mem/ArrayList R U32).empty
+    defer sec_to_shndx.deinit ()
+    sec_to_shndx.ensureCapacity n_obj_secs
+
+    ;; Emit payload for every section in `obj.sections`.
+    si = local USize 0
+    while si < n_obj_secs.
+        s = obj.getSectionPtr (/instr/castWrap U32 si)
+        sname = obj.sectionName (/instr/castWrap U32 si)
+        sh_name = addStr @shstrtab sname
+        sh_type = elfSecType s.kind
+        sh_flags = elfSecFlags s.kind
+        al = USize (if s.align == 0. U32 1 else s.align)
+        sh_off = if sh_type == SHT_NOBITS. out.len () else padFile out al
+        when sh_type != SHT_NOBITS.
+            out.appendSlice (s.bytes.slice ())
+        shndx = /instr/castWrap U32 (shdrs.len ())
+        sec_to_shndx.append shndx
+        shdrs.append ElfShdr{
+            .sh_name = sh_name
+            .sh_type = sh_type
+            .sh_flags = sh_flags
+            .sh_offset = U64 sh_off
+            .sh_size = s.size ()
+            .sh_addralign = U64 al
+        }
+        si <- si + 1
+
+    ;; Emit `.note.GNU-stack` (non-executable stack marker).
+    gnu_stack_name = addStr @shstrtab ".note.GNU-stack"
+    shdrs.append ElfShdr{
+        .sh_name = gnu_stack_name
+        .sh_type = SHT_PROGBITS
+        .sh_flags = 0
+        .sh_offset = U64 (out.len ())
+        .sh_size = 0
+        .sh_addralign = 1
+    }
+
+    ;; Build `.symtab` (STN_UNDEF + section locals + defined locals + globals/weak/imports).
+    symtab_bytes = local (/mem/ArrayList R U8).empty
+    defer symtab_bytes.deinit ()
+    ;; Symbol 0: STN_UNDEF
+    writeSymEntry @symtab_bytes 0 STB_LOCAL STT_NOTYPE 0 0 0
+
+    ;; Map ObjSym index -> ELF symtab index.
+    n_syms = obj.syms.len ()
+    sym_to_elf = local (/mem/ArrayList R U32).empty
+    defer sym_to_elf.deinit ()
+    sym_to_elf.ensureCapacity n_syms
+    s0 = local USize 0
+    while s0 < n_syms.
+        sym_to_elf.append 0
+        s0 <- s0 + 1
+    s2e = sym_to_elf.slice ()
+
+    ;; Add STB_LOCAL section symbols for each emitted section.
+    sec_sym_idx = local (/mem/ArrayList R U32).empty
+    defer sec_sym_idx.deinit ()
+    sec_sym_idx.ensureCapacity n_obj_secs
+    si2 = local USize 0
+    while si2 < n_obj_secs.
+        elf_idx = /instr/castWrap U32 (symtab_bytes.len () / 24)
+        sec_sym_idx.append elf_idx
+        writeSymEntry @symtab_bytes 0 STB_LOCAL STT_SECTION (/instr/castWrap U16 sec_to_shndx[si2]) 0 0
+        si2 <- si2 + 1
+
+    ;; Pass 1: STB_LOCAL defined symbols (`linkage == .internal`).
+    sym_i = local USize 0
+    while sym_i < n_syms.
+        sym = obj.syms[sym_i]
+        when sym.linkage == .internal and sym.sec_idx != 0xFFFFFFFF.
+            elf_idx = /instr/castWrap U32 (symtab_bytes.len () / 24)
+            s2e[sym_i] <- elf_idx
+            nm_off = addStr @strtab (obj.symName (/instr/castWrap U32 sym_i))
+            st_ty = if sym.is_tls. STT_TLS else if sym.kind == .func. STT_FUNC else STT_OBJECT
+            sh = /instr/castWrap U16 sec_to_shndx[USize sym.sec_idx]
+            writeSymEntry @symtab_bytes nm_off STB_LOCAL st_ty sh sym.offset sym.size
+        sym_i <- sym_i + 1
+
+    ;; `sh_info` of `.symtab` = index of first non-local symbol.
+    first_global = /instr/castWrap U32 (symtab_bytes.len () / 24)
+
+    ;; Pass 2: STB_GLOBAL / STB_WEAK defined symbols and SHN_UNDEF imports.
+    sym_i2 = local USize 0
+    while sym_i2 < n_syms.
+        sym = obj.syms[sym_i2]
+        unless sym.linkage == .internal and sym.sec_idx != 0xFFFFFFFF.
+            elf_idx = /instr/castWrap U32 (symtab_bytes.len () / 24)
+            s2e[sym_i2] <- elf_idx
+            nm_off = addStr @strtab (obj.symName (/instr/castWrap U32 sym_i2))
+            bind = if sym.linkage == .weak. STB_WEAK else STB_GLOBAL
+            if sym.sec_idx != 0xFFFFFFFF.
+                st_ty = if sym.is_tls. STT_TLS else if sym.kind == .func. STT_FUNC else STT_OBJECT
+                sh = /instr/castWrap U16 sec_to_shndx[USize sym.sec_idx]
+                writeSymEntry @symtab_bytes nm_off bind st_ty sh sym.offset sym.size
+            else
+                st_ty = if sym.is_tls. STT_TLS else STT_NOTYPE
+                writeSymEntry @symtab_bytes nm_off bind st_ty 0 0 0
+        sym_i2 <- sym_i2 + 1
+
+    ;; Reserve section indices for `.symtab`, `.strtab`, and `.shstrtab`.
+    symtab_shndx = /instr/castWrap U32 (shdrs.len ())
+    strtab_shndx = symtab_shndx + 1
+    shstrtab_shndx = symtab_shndx + 2
+
+    symtab_name = addStr @shstrtab ".symtab"
+    strtab_name = addStr @shstrtab ".strtab"
+    shstrtab_name = addStr @shstrtab ".shstrtab"
+
+    symtab_off = padFile out 8
+    out.appendSlice (symtab_bytes.slice ())
+    shdrs.append ElfShdr{
+        .sh_name = symtab_name
+        .sh_type = SHT_SYMTAB
+        .sh_offset = U64 symtab_off
+        .sh_size = U64 (symtab_bytes.len ())
+        .sh_link = strtab_shndx
+        .sh_info = first_global
+        .sh_addralign = 8
+        .sh_entsize = 24
+    }
+
+    strtab_off = out.len ()
+    out.appendSlice (strtab.slice ())
+    shdrs.append ElfShdr{
+        .sh_name = strtab_name
+        .sh_type = SHT_STRTAB
+        .sh_offset = U64 strtab_off
+        .sh_size = U64 (strtab.len ())
+        .sh_addralign = 1
+    }
+
+    ;; Placeholder for `.shstrtab` (patched after `.rela.*` names are added to `shstrtab`).
+    shdrs.append ElfShdr{
+        .sh_name = shstrtab_name
+        .sh_type = SHT_STRTAB
+        .sh_addralign = 1
+    }
+
+    ;; Emit `.rela.<section>` for every section with relocations.
+    rela_name_buf = local (/mem/ArrayList R U8).empty
+    defer rela_name_buf.deinit ()
+    si3 = local USize 0
+    while si3 < n_obj_secs.
+        s = obj.getSectionPtr (/instr/castWrap U32 si3)
+        rels = s.relocs.slice ()
+        when rels.len > 0.
+            rela_name_buf.clear ()
+            rela_name_buf.appendSlice ".rela"
+            rela_name_buf.appendSlice (obj.sectionName (/instr/castWrap U32 si3))
+            r_name = addStr @shstrtab (rela_name_buf.slice ())
+            r_off = padFile out 8
+            ri = local USize 0
+            while ri < rels.len.
+                rel = rels[ri]
+                sym_entry = obj.syms[USize rel.sym_idx]
+                use_sec_sym = (s.kind == .eh_frame or s.kind == .rodata) and rel.kind == .pc32 and sym_entry.sec_idx != 0xFFFFFFFF
+                elf_sym = if use_sec_sym. sec_sym_idx[USize sym_entry.sec_idx] else s2e[USize rel.sym_idx]
+                eff_addend = if use_sec_sym. rel.addend + /instr/castWrap I64 sym_entry.offset else rel.addend
+                rtype = elfRelocType obj.target.arch rel.kind
+                r_info = (U64 elf_sym bshl 32) bor U64 rtype
+                sec/pushU64 out rel.offset
+                sec/pushU64 out r_info
+                sec/pushU64 out (/refl/bitCast U64 eff_addend)
+                ri <- ri + 1
+            shdrs.append ElfShdr{
+                .sh_name = r_name
+                .sh_type = SHT_RELA
+                .sh_flags = SHF_INFO_LINK
+                .sh_offset = U64 r_off
+                .sh_size = U64 (rels.len * 24)
+                .sh_link = symtab_shndx
+                .sh_info = sec_to_shndx[si3]
+                .sh_addralign = 8
+                .sh_entsize = 24
+            }
+        si3 <- si3 + 1
+
+    ;; Now emit `.shstrtab` bytes and update its section header entry.
+    shstr_off = out.len ()
+    out.appendSlice (shstrtab.slice ())
+    shstr_hdr = shdrs.getPtr (USize shstrtab_shndx) catch unreachable
+    shstr_hdr.sh_offset <- U64 shstr_off
+    shstr_hdr.sh_size <- U64 (shstrtab.len ())
+
+    ;; Emit 64-byte aligned section header table.
+    e_shoff = U64 (padFile out 8)
+    sh_sl = shdrs.slice ()
+    hi = local USize 0
+    while hi < sh_sl.len.
+        sh = sh_sl[hi]
+        sec/pushU32 out sh.sh_name
+        sec/pushU32 out sh.sh_type
+        sec/pushU64 out sh.sh_flags
+        sec/pushU64 out sh.sh_addr
+        sec/pushU64 out sh.sh_offset
+        sec/pushU64 out sh.sh_size
+        sec/pushU32 out sh.sh_link
+        sec/pushU32 out sh.sh_info
+        sec/pushU64 out sh.sh_addralign
+        sec/pushU64 out sh.sh_entsize
+        hi <- hi + 1
+
+    ;; Patch ELF64 header at bytes `0 ..< 64`.
+    hdr = out.slice ()
+    hdr[0] <- 0x7F
+    hdr[1] <- U8 'E'
+    hdr[2] <- U8 'L'
+    hdr[3] <- U8 'F'
+    hdr[4] <- 2
+    hdr[5] <- 1
+    hdr[6] <- 1
+    hdr[7] <- 0
+    ;; e_type = ET_REL (1)
+    hdr[16] <- 1
+    hdr[17] <- 0
+    ;; e_machine = EM_X86_64 (62) or EM_AARCH64 (183)
+    em : U16 = if obj.target.arch == .aarch64. 183 else 62
+    hdr[18] <- /instr/castWrap U8 (em band 0xFF)
+    hdr[19] <- /instr/castWrap U8 (em bshr 8)
+    ;; e_version = 1
+    sec/patchU32 hdr 20 1
+    ;; e_shoff at offset 40 (64-bit)
+    sec/patchU32 hdr 40 (/instr/castWrap U32 (e_shoff band 0xFFFFFFFF))
+    sec/patchU32 hdr 44 (/instr/castWrap U32 (e_shoff bshr 32))
+    ;; e_ehsize = 64 at offset 52
+    hdr[52] <- 64
+    hdr[53] <- 0
+    ;; e_shentsize = 64 at offset 58
+    hdr[58] <- 64
+    hdr[59] <- 0
+    ;; e_shnum at offset 60
+    shnum = /instr/castWrap U16 sh_sl.len
+    hdr[60] <- /instr/castWrap U8 (shnum band 0xFF)
+    hdr[61] <- /instr/castWrap U8 (shnum bshr 8)
+    ;; e_shstrndx at offset 62
+    shstr_u16 = /instr/castWrap U16 shstrtab_shndx
+    hdr[62] <- /instr/castWrap U8 (shstr_u16 band 0xFF)
+    hdr[63] <- /instr/castWrap U8 (shstr_u16 bshr 8)

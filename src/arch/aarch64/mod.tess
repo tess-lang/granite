@@ -1,0 +1,4 @@
+;;; `aarch64` backend module namespace.
+
+public abi = ~/arch/aarch64/abi
+public emit = ~/arch/aarch64/emit

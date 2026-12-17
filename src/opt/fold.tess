@@ -1,0 +1,298 @@
+;;; Constant folding, algebraic simplification, and constant-branch folding for SSA IR.
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+cfg = ~/opt/cfg
+
+private maskForType = fun ty: tgt/Type, v: U64 -> U64.
+    match ty.
+        .i8 => v band 0xFF
+        .i16 => v band 0xFFFF
+        .i32 => v band 0xFFFFFFFF
+        _ => v
+
+private signExtendType = fun ty: tgt/Type, v: U64 -> I64.
+    match ty.
+        .i8 => I64 (/refl/bitCast I8 (/instr/castWrap U8 v))
+        .i16 => I64 (/refl/bitCast I16 (/instr/castWrap U16 v))
+        .i32 => I64 (/refl/bitCast I32 (/instr/castWrap U32 v))
+        _ => /refl/bitCast I64 v
+
+private resolveRemap = fun remap: ptr $Rr slice ids/ValueId, v: ids/ValueId -> ids/ValueId
+    with [/mem/ReadWrite Rr].
+        unless v.isValid (). return v
+        cur = local v
+        while cur.toUSize () < remap.len.
+            nxt = remap[cur.toUSize ()]
+            unless nxt.isValid () and nxt != cur. break
+            cur <- nxt
+        cur
+
+private getConstInt = fun f: ptr $Rf (m/Function $Rm), remap: ptr $Rr slice ids/ValueId, v_in: ids/ValueId -> opt U64
+    with [/mem/Read Rf, /mem/Read Rm, /mem/ReadWrite Rr].
+        v = resolveRemap remap v_in
+        when not v.isValid () or v.toUSize () >= f.valueCount (). return null
+        vd = f.values[v.toUSize ()]
+        when vd.kind != .inst_result. return null
+        ix = f.getInst (ids/InstId.fromRaw vd.owner)
+        when ix.removed or ix.op != .iconst. return null
+        maskForType ix.ty ix.aux_u64
+
+private evalIcmp = fun cond: op/IcmpCond, ty: tgt/Type, a_u: U64, b_u: U64 -> Bool.
+    a_s = signExtendType ty a_u
+    b_s = signExtendType ty b_u
+    au = maskForType ty a_u
+    bu = maskForType ty b_u
+    match cond.
+        .eq => au == bu
+        .ne => au != bu
+        .slt => a_s < b_s
+        .sle => a_s <= b_s
+        .sgt => a_s > b_s
+        .sge => a_s >= b_s
+        .ult => au < bu
+        .ule => au <= bu
+        .ugt => au > bu
+        .uge => au >= bu
+
+private rewriteToIconst = fun f: ptr $Rf (m/Function $Rm), iid: ids/InstId, ty: tgt/Type, v: U64 -> ()
+    with [/mem/ReadWrite Rf, /mem/ReadWrite Rm].
+        ip = f.getInstPtr iid
+        ip.op <- .iconst
+        ip.ty <- ty
+        ip.a <- ids/ValueId.invalid
+        ip.b <- ids/ValueId.invalid
+        ip.c <- ids/ValueId.invalid
+        ip.aux_u64 <- maskForType ty v
+        ip.aux_u32 <- 0
+
+;;; Folds constant integer/comparison expressions, algebraic identities, copy chains,
+;;; and constant `br_if` terminators across `f` in O(n_insts) time.
+public foldFunc = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
+    with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        info = local cfg/analyze R f
+        defer info.deinit ()
+        nv = f.valueCount ()
+        remap = local (/mem/ArrayList R ids/ValueId).empty
+        defer remap.deinit ()
+        remap.ensureCapacity nv
+        v0 = local USize 0
+        while v0 < nv.
+            remap.append ids/ValueId.invalid
+            v0 <- v0 + 1
+        rm_sl = remap.slice ()
+
+        rewrites = local USize 0
+        has_remap = local false
+        rpo = info.rpo_order.slice ()
+        ri = local USize 0
+        while ri < rpo.len.
+            bid = rpo[ri]
+            cur = local f.blocks[bid.toUSize ()].first
+            while cur.isValid ().
+                ix = f.getInst cur
+                nxt = ix.next
+                ra = resolveRemap rm_sl ix.a
+                rb = resolveRemap rm_sl ix.b
+                rc = resolveRemap rm_sl ix.c
+                match ix.op.
+                    .copy => do
+                        rm_sl[ix.res0.toUSize ()] <- ra
+                        has_remap <- true
+                        f.removeInst cur
+                        rewrites <- rewrites + 1
+                    .neg => when getConstInt f rm_sl ra is val av.
+                        rewriteToIconst f cur ix.ty (maskForType ix.ty (/refl/bitCast U64 (-(/refl/bitCast I64 av))))
+                        rewrites <- rewrites + 1
+                    .not_op => when getConstInt f rm_sl ra is val av.
+                        rewriteToIconst f cur ix.ty (maskForType ix.ty (bnot av))
+                        rewrites <- rewrites + 1
+                    .add => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        if ca is val av, cb is val bv.
+                            rewriteToIconst f cur ix.ty (/instr/addWrap U64 av bv)
+                            rewrites <- rewrites + 1
+                        else if cb is val bv, bv == 0.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                        else when ca is val av, av == 0, ix.ty != .ptr.
+                            rm_sl[ix.res0.toUSize ()] <- rb
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                    .sub => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        if ca is val av, cb is val bv.
+                            rewriteToIconst f cur ix.ty (/instr/subWrap U64 av bv)
+                            rewrites <- rewrites + 1
+                        else if cb is val bv, bv == 0.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                        else when ra == rb and tgt/isInt ix.ty.
+                            rewriteToIconst f cur ix.ty 0
+                            rewrites <- rewrites + 1
+                    .mul => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        if ca is val av, cb is val bv.
+                            rewriteToIconst f cur ix.ty (/instr/mulWrap U64 av bv)
+                            rewrites <- rewrites + 1
+                        else if cb is val bv, bv == 0.
+                            rewriteToIconst f cur ix.ty 0
+                            rewrites <- rewrites + 1
+                        else if ca is val av, av == 0.
+                            rewriteToIconst f cur ix.ty 0
+                            rewrites <- rewrites + 1
+                        else if cb is val bv, bv == 1.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                        else when ca is val av, av == 1.
+                            rm_sl[ix.res0.toUSize ()] <- rb
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                    .and_op => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        if ca is val av, cb is val bv.
+                            rewriteToIconst f cur ix.ty (av band bv)
+                            rewrites <- rewrites + 1
+                        else if cb is val bv, bv == 0.
+                            rewriteToIconst f cur ix.ty 0
+                            rewrites <- rewrites + 1
+                        else when ra == rb.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                    .or_op => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        if ca is val av, cb is val bv.
+                            rewriteToIconst f cur ix.ty (av bor bv)
+                            rewrites <- rewrites + 1
+                        else if cb is val bv, bv == 0.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                        else when ra == rb.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                    .xor_op => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        if ca is val av, cb is val bv.
+                            rewriteToIconst f cur ix.ty (av bxor bv)
+                            rewrites <- rewrites + 1
+                        else if cb is val bv, bv == 0.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                        else when ra == rb.
+                            rewriteToIconst f cur ix.ty 0
+                            rewrites <- rewrites + 1
+                    .shl => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        bits = U64 (tgt/typeBitWidth ix.ty)
+                        if ca is val av, cb is val bv.
+                            sh = bv % bits
+                            rewriteToIconst f cur ix.ty (maskForType ix.ty (av bshl sh))
+                            rewrites <- rewrites + 1
+                        else when cb is val bv, bv == 0.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                    .lshr => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        bits = U64 (tgt/typeBitWidth ix.ty)
+                        if ca is val av, cb is val bv.
+                            sh = bv % bits
+                            rewriteToIconst f cur ix.ty (maskForType ix.ty av bshr sh)
+                            rewrites <- rewrites + 1
+                        else when cb is val bv, bv == 0.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                    .ashr => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        bits = U64 (tgt/typeBitWidth ix.ty)
+                        if ca is val av, cb is val bv.
+                            sh = bv % bits
+                            sv = signExtendType ix.ty av
+                            r = sv bshr (/refl/bitCast I64 sh)
+                            rewriteToIconst f cur ix.ty (/refl/bitCast U64 r)
+                            rewrites <- rewrites + 1
+                        else when cb is val bv, bv == 0.
+                            rm_sl[ix.res0.toUSize ()] <- ra
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                    .zext => when getConstInt f rm_sl ra is val av.
+                        rewriteToIconst f cur ix.ty (maskForType (f.valueType ra) av)
+                        rewrites <- rewrites + 1
+                    .sext => when getConstInt f rm_sl ra is val av.
+                        sv = signExtendType (f.valueType ra) av
+                        rewriteToIconst f cur ix.ty (/refl/bitCast U64 sv)
+                        rewrites <- rewrites + 1
+                    .trunc => when getConstInt f rm_sl ra is val av.
+                        rewriteToIconst f cur ix.ty (maskForType ix.ty av)
+                        rewrites <- rewrites + 1
+                    .icmp => do
+                        ca = getConstInt f rm_sl ra
+                        cb = getConstInt f rm_sl rb
+                        when ca is val av, cb is val bv.
+                            c : op/IcmpCond = /unsafe/eraseAction (/refl/bitCast op/IcmpCond (/instr/castWrap U8 ix.aux_u32))
+                            res = evalIcmp c (f.valueType ra) av bv
+                            rewriteToIconst f cur .i8 (if res. U64 1 else U64 0)
+                            rewrites <- rewrites + 1
+                    .select => do
+                        if getConstInt f rm_sl ra is val cv.
+                            rm_sl[ix.res0.toUSize ()] <- if cv != 0. rb else rc
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                        else when rb == rc.
+                            rm_sl[ix.res0.toUSize ()] <- rb
+                            has_remap <- true
+                            f.removeInst cur
+                            rewrites <- rewrites + 1
+                    .br_if => when getConstInt f rm_sl ra is val cv.
+                        sp = ix.aux_u32
+                        ip = f.getInstPtr cur
+                        ip.op <- .jmp
+                        ip.a <- ids/ValueId.invalid
+                        if cv != 0.
+                            ip.args_len <- sp
+                        else
+                            ip.target0 <- ip.target1
+                            ip.args_start <- ip.args_start + sp
+                            ip.args_len <- ip.args_len - sp
+                        ip.target1 <- ids/BlockId.invalid
+                        ip.aux_u32 <- 0
+                        rewrites <- rewrites + 1
+                    _ => ()
+                cur <- nxt
+            ri <- ri + 1
+
+        when has_remap.
+            f.applyValueRemap rm_sl
+        rewrites

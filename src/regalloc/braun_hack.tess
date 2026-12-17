@@ -1,0 +1,961 @@
+;;; Braun-Hack SSA Two-Phase Register Allocator:
+;;;   Phase A — Exact backward liveness and Belady furthest-next-use spilling to pressure <= K.
+;;;   Phase B — Single-pass iterative dominator-tree coloring with zero backtracking,
+;;;             ABI/phi/two-address coalescing, and CFG-edge parallel move generation.
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+cfg = ~/opt/cfg
+vr = ~/regalloc/vreg
+
+private bitWords = fun n: USize -> USize.
+    (n + 63) / 64
+
+private bitGet = fun bits: ptr $R slice U64, base_w: USize, idx: USize -> Bool with [/mem/Read R].
+    w = bits[base_w + (idx / 64)]
+    w band (U64 1 bshl U64 (idx % 64)) != 0
+
+private bitSet = fun bits: ptr $R slice U64, base_w: USize, idx: USize -> Bool with [/mem/ReadWrite R].
+    wi = base_w + (idx / 64)
+    mask = U64 1 bshl U64 (idx % 64)
+    prev = bits[wi]
+    when prev band mask != 0. return false
+    bits[wi] <- prev bor mask
+    true
+
+private bitClear = fun bits: ptr $R slice U64, base_w: USize, idx: USize -> Bool with [/mem/ReadWrite R].
+    wi = base_w + (idx / 64)
+    mask = U64 1 bshl U64 (idx % 64)
+    prev = bits[wi]
+    when prev band mask == 0. return false
+    bits[wi] <- prev band bnot mask
+    true
+
+private pickLowestBit = fun mask: U64 -> U8.
+    if mask == 0. U8 0xFF else /instr/castWrap U8 (/instr/ctz U64 mask)
+
+private regBit = fun r: U8 -> U64.
+    U64 1 bshl U64 r
+
+private isCallOp = fun opc: op/Opcode -> Bool.
+    opc == .call or opc == .call_indirect
+
+private isTwoAddrOp = fun opc: op/Opcode -> Bool.
+    match opc.
+        .add | .sub | .mul | .and_op | .or_op | .xor_op | .shl | .lshr | .ashr | .rotl | .rotr | .fadd | .fsub | .fmul | .fdiv | .fmin | .fmax => true
+        _ => false
+
+;;; Chooses a physical register from `avail_mask` respecting `hint_reg` and `prefer_mask`,
+;;; returning `0xFF` if `avail_mask == 0`.
+private chooseColor = fun avail_mask: U64, prefer_mask: U64, hint_reg: U8 -> U8.
+    when avail_mask == 0. return 0xFF
+    when hint_reg != 0xFF and avail_mask band regBit hint_reg != 0.
+        return hint_reg
+    pref = avail_mask band prefer_mask
+    if pref != 0. pickLowestBit pref else pickLowestBit avail_mask
+
+private ColorCtx = fun R: Region -> Type.
+    newtype struct {
+        .nv: USize = 0
+        .nb: USize = 0
+        .bw: USize = 0
+        .cfg: vr/RegBankConfig = vr/RegBankConfig{}
+        .spilled: /mem/ArrayList R Bool = (/mem/ArrayList R Bool).empty
+        .val_spill: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        .crosses_call: /mem/ArrayList R Bool = (/mem/ArrayList R Bool).empty
+        .hint_reg: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .live_in: /mem/ArrayList R U64 = (/mem/ArrayList R U64).empty
+        .live_out: /mem/ArrayList R U64 = (/mem/ArrayList R U64).empty
+        .dom_children: /mem/ArrayList R (/mem/ArrayList R ids/BlockId) = (/mem/ArrayList R (/mem/ArrayList R ids/BlockId)).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.spilled.deinit ()
+            self.val_spill.deinit ()
+            self.crosses_call.deinit ()
+            self.hint_reg.deinit ()
+            self.live_in.deinit ()
+            self.live_out.deinit ()
+            ds = self.dom_children.slice ()
+            i = local USize 0
+            while i < ds.len.
+                ds[i].deinit ()
+                i <- i + 1
+            self.dom_children.deinit ()
+
+private markSpillUsed = fun
+    words: ptr $Rw (/mem/ArrayList $R U64)
+    slot: U32
+    width: U32
+-> () with [/mem/ReadWrite Rw, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    k = local U32 0
+    while k < width.
+        s = USize (slot + k)
+        wi = s / 64
+        while words.len () <= wi.
+            words.append 0
+        (words.slice ())[wi] <- words[wi] bor (U64 1 bshl U64 (s % 64))
+        k <- k + 1
+
+private clearSpillUsed = fun
+    words: ptr $Rw (/mem/ArrayList $R U64)
+    slot: U32
+    width: U32
+-> () with [/mem/ReadWrite Rw, /mem/ReadWrite R].
+    k = local U32 0
+    while k < width.
+        s = USize (slot + k)
+        wi = s / 64
+        when wi < words.len ().
+            (words.slice ())[wi] <- words[wi] band bnot U64 1 bshl U64 (s % 64)
+        k <- k + 1
+
+private spillSlotIsUsed = fun words: ptr $Rw (/mem/ArrayList $R U64), s: USize -> Bool with [
+    /mem/Read Rw
+    /mem/Read R
+].
+    wi = s / 64
+    when wi >= words.len (). return false
+    words[wi] band (U64 1 bshl U64 (s % 64)) != 0
+
+private assignSpillSlot = fun
+    res: ptr $Rr (vr/AllocResult $R)
+    ctx: ptr $Rc (ColorCtx R)
+    used_spills: ptr $Rsu (/mem/ArrayList R U64)
+    v: ids/ValueId
+    ty: tgt/Type
+-> vr/Loc with [
+    /mem/ReadWrite Rr
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rsu
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    vidx = v.toUSize ()
+    cls = vr/regClassForType ty
+    width : U32 = if ty == .v128. 2 else 1
+    existing = ctx.val_spill[vidx]
+    slot = local existing
+    when slot == 0xFFFFFFFF.
+        ;; Pick lowest non-interfering spill slot(s) currently free in this dominator-tree path.
+        cand = local USize 0
+        found = local false
+        while not found.
+            if width == 1.
+                if not spillSlotIsUsed used_spills cand.
+                    found <- true
+                else
+                    cand <- cand + 1
+            else
+                if
+                    not spillSlotIsUsed used_spills cand
+                    not spillSlotIsUsed used_spills (cand + 1)
+                .
+                    found <- true
+                else
+                    cand <- cand + 1
+        slot <- /instr/castWrap U32 cand
+        when slot + width > res.num_spill_slots.
+            res.num_spill_slots <- slot + width
+        (ctx.val_spill.slice ())[vidx] <- slot
+        (ctx.spilled.slice ())[vidx] <- true
+    markSpillUsed used_spills slot width
+    loc = vr/locSpill cls slot
+    (res.val_loc.slice ())[vidx] <- loc
+    loc
+
+private colorValue = fun
+    res: ptr $Rr (vr/AllocResult $R)
+    ctx: ptr $Rc (ColorCtx R)
+    used_spills: ptr $Rsu (/mem/ArrayList R U64)
+    v: ids/ValueId
+    ty: tgt/Type
+    extra_hint: U8
+    used_gpr: ptr $Rg U64
+    used_fpr: ptr $Rf U64
+-> () with [
+    /mem/ReadWrite Rr
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rsu
+    /mem/ReadWrite Rg
+    /mem/ReadWrite Rf
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    vidx = v.toUSize ()
+    cls = vr/regClassForType ty
+    when ctx.spilled[vidx].
+        _ = assignSpillSlot res ctx used_spills v ty
+        return
+
+    crosses = ctx.crosses_call[vidx]
+    h = if extra_hint != 0xFF. extra_hint else ctx.hint_reg[vidx]
+    if cls == .gpr.
+        allowed = if crosses. ctx.cfg.gpr_callee_mask else (ctx.cfg.gpr_caller_mask bor ctx.cfg.gpr_callee_mask)
+        avail = allowed band bnot used_gpr.*
+        pref = if crosses. ctx.cfg.gpr_callee_mask else ctx.cfg.gpr_caller_mask
+        reg = chooseColor avail pref h
+        if reg != 0xFF.
+            (res.val_loc.slice ())[vidx] <- vr/locReg .gpr reg
+            used_gpr.* <- used_gpr.* bor regBit reg
+            when ctx.cfg.gpr_callee_mask band regBit reg != 0.
+                res.used_callee_gpr_mask <- res.used_callee_gpr_mask bor regBit reg
+        else
+            _ = assignSpillSlot res ctx used_spills v ty
+    else
+        allowed = if crosses. ctx.cfg.fpr_callee_mask else (ctx.cfg.fpr_caller_mask bor ctx.cfg.fpr_callee_mask)
+        avail = allowed band bnot used_fpr.*
+        pref = if crosses. ctx.cfg.fpr_callee_mask else ctx.cfg.fpr_caller_mask
+        reg = chooseColor avail pref h
+        if reg != 0xFF.
+            (res.val_loc.slice ())[vidx] <- vr/locReg .fpr reg
+            used_fpr.* <- used_fpr.* bor regBit reg
+            when ctx.cfg.fpr_callee_mask band regBit reg != 0.
+                res.used_callee_fpr_mask <- res.used_callee_fpr_mask bor regBit reg
+        else
+            _ = assignSpillSlot res ctx used_spills v ty
+
+private swapRemoveVal = fun list: ptr $Rl (/mem/ArrayList $R USize), vidx: USize -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R].
+        sl = list.slice ()
+        n = sl.len
+        i = local USize 0
+        while i < n.
+            when sl[i] == vidx.
+                when i + 1 < n.
+                    sl[i] <- sl[n - 1]
+                _ = list.pop ()
+                return
+            i <- i + 1
+
+private swapRemoveAt = fun list: ptr $Rl (/mem/ArrayList $R USize), idx: USize -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R].
+        sl = list.slice ()
+        n = sl.len
+        when idx + 1 < n.
+            sl[idx] <- sl[n - 1]
+        _ = list.pop ()
+
+private recordLiveUse = fun
+    v: ids/ValueId
+    pos: U32
+    cur_gen: U32
+    lc_sl: ptr $Rlc slice U64
+    spilled: ptr $Rsp slice Bool
+    active: ptr $Ra (/mem/ArrayList $R USize)
+    nu_pos: ptr $Rnp slice U32
+    nu_gen: ptr $Rng slice U32
+-> () with [
+    /mem/ReadWrite Rlc
+    /mem/Read Rsp
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Rnp
+    /mem/ReadWrite Rng
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless v.isValid (). return
+    vidx = v.toUSize ()
+    nu_gen[vidx] <- cur_gen
+    nu_pos[vidx] <- pos
+    added = bitSet lc_sl 0 vidx
+    when added and not spilled[vidx].
+        active.append vidx
+
+private evictOne = fun
+    f: ptr $Rf (m/Function $Rm)
+    target_cls: vr/RegClass
+    cur_gen: U32
+    live_out_dist: U32
+    spilled: ptr $Rsp slice Bool
+    active: ptr $Ra (/mem/ArrayList $R USize)
+    nu_pos: ptr $Rnp slice U32
+    nu_gen: ptr $Rng slice U32
+-> Bool with [
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/ReadWrite Rsp
+    /mem/ReadWrite Ra
+    /mem/Read Rnp
+    /mem/Read Rng
+    /mem/ReadWrite R
+].
+    asl = active.slice ()
+    best_ai = local asl.len
+    best_d = local U32 0
+    ai = local USize 0
+    while ai < asl.len.
+        vidx = asl[ai]
+        when vr/regClassForType f.values[vidx].ty == target_cls.
+            d = if nu_gen[vidx] == cur_gen. nu_pos[vidx] else live_out_dist
+            when best_ai == asl.len or d > best_d.
+                best_ai <- ai
+                best_d <- d
+        ai <- ai + 1
+    when best_ai == asl.len. return false
+    victim = asl[best_ai]
+    spilled[victim] <- true
+    swapRemoveAt active best_ai
+    true
+
+;;; Iterative preorder dominator-tree coloring using shared O(nv) generation-tagged scratch tables.
+private colorDomTree = fun
+    R: Region
+    f: ptr $Rf (m/Function $Rm)
+    ctx: ptr $Rc (ColorCtx R)
+    res: ptr $Rr (vr/AllocResult R)
+    entry: ids/BlockId
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rr
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    nv = ctx.nv
+    bw = ctx.bw
+    lup_pos = local (/mem/ArrayList R U32).empty
+    defer lup_pos.deinit ()
+    lup_gen = local (/mem/ArrayList R U32).empty
+    defer lup_gen.deinit ()
+    lup_pos.ensureCapacity nv
+    lup_gen.ensureCapacity nv
+    vi0 = local USize 0
+    while vi0 < nv.
+        lup_pos.append 0
+        lup_gen.append 0
+        vi0 <- vi0 + 1
+    lp = lup_pos.slice ()
+    lg = lup_gen.slice ()
+
+    b_insts = local (/mem/ArrayList R ids/InstId).empty
+    defer b_insts.deinit ()
+
+    work = local (/mem/ArrayList R ids/BlockId).empty
+    defer work.deinit ()
+    work.append entry
+
+    used_spills = local (/mem/ArrayList R U64).empty
+    defer used_spills.deinit ()
+
+    li_sl = ctx.live_in.slice ()
+    lo_sl = ctx.live_out.slice ()
+    gen = local U32 0
+
+    while work.len () > 0.
+        bid = work.pop () orelse break
+        bidx = bid.toUSize ()
+        base = bidx * bw
+        gen <- gen + 1
+        cur_gen = gen
+
+        ;; Reconstruct live physical registers and spill slots at entry of `bid` from non-zero bitset words.
+        used_gpr = local U64 0
+        used_fpr = local U64 0
+        us_sl = used_spills.slice ()
+        usi = local USize 0
+        while usi < us_sl.len.
+            us_sl[usi] <- 0
+            usi <- usi + 1
+        w_i = local USize 0
+        while w_i < bw.
+            word = local li_sl[base + w_i]
+            while word != 0.
+                bit = /instr/castWrap USize (/instr/ctz U64 word)
+                vi = (w_i * 64) + bit
+                loc = res.val_loc[vi]
+                if loc.kind == .reg.
+                    if loc.cls == .gpr. used_gpr <- used_gpr bor regBit loc.reg
+                    else used_fpr <- used_fpr bor regBit loc.reg
+                else when loc.kind == .spill.
+                    sw : U32 = if f.values[vi].ty == .v128. 2 else 1
+                    markSpillUsed @used_spills loc.spill_slot sw
+                word <- word band (word - 1)
+            w_i <- w_i + 1
+
+        ;; Collect block instructions in order into the reusable scratch buffer.
+        b_insts.clear ()
+        cur0 = local f.blocks[bidx].first
+        while cur0.isValid ().
+            b_insts.append cur0
+            cur0 <- (f.getInst cur0).next
+
+        ;; Backward scan within `bid` recording last-use position for values not live-out of `bid`.
+        bi_sl = b_insts.slice ()
+        n_bi = bi_sl.len
+        pos = local n_bi
+        while pos > 0.
+            pos <- pos - 1
+            ix = f.getInst bi_sl[pos]
+            p_u32 = /instr/castWrap U32 pos
+            when ix.a.isValid ().
+                va = ix.a.toUSize ()
+                when lg[va] != cur_gen and not bitGet lo_sl base va.
+                    lg[va] <- cur_gen
+                    lp[va] <- p_u32
+            when ix.b.isValid ().
+                vb = ix.b.toUSize ()
+                when lg[vb] != cur_gen and not bitGet lo_sl base vb.
+                    lg[vb] <- cur_gen
+                    lp[vb] <- p_u32
+            when ix.c.isValid ().
+                vc = ix.c.toUSize ()
+                when lg[vc] != cur_gen and not bitGet lo_sl base vc.
+                    lg[vc] <- cur_gen
+                    lp[vc] <- p_u32
+            when ix.args_len > 0.
+                args = f.instArgs ix
+                ai = local USize 0
+                while ai < args.len.
+                    av = args[ai]
+                    when av.isValid ().
+                        va2 = av.toUSize ()
+                        when lg[va2] != cur_gen and not bitGet lo_sl base va2.
+                            lg[va2] <- cur_gen
+                            lp[va2] <- p_u32
+                    ai <- ai + 1
+
+        ;; Color live block parameters of `bid` simultaneously (dead unused params stay `.none` so they never generate edge moves or collide).
+        params = f.blockParams bid
+        pi = local USize 0
+        while pi < params.len.
+            pv = params[pi]
+            pidx = pv.toUSize ()
+            is_dead_param = lg[pidx] != cur_gen and not bitGet lo_sl base pidx
+            unless is_dead_param.
+                colorValue res ctx @used_spills pv (f.valueType pv) 0xFF @used_gpr @used_fpr
+            pi <- pi + 1
+
+        ;; Forward walk through instructions in `bid`: release dying operands, then color results.
+        idx = local USize 0
+        while idx < n_bi.
+            ix = f.getInst bi_sl[idx]
+            idx_u32 = /instr/castWrap U32 idx
+
+            two_addr_hint = local U8 0xFF
+            when
+                ctx.cfg.two_address_alu
+                isTwoAddrOp ix.op
+                ix.a.isValid ()
+                lg[ix.a.toUSize ()] == cur_gen
+                lp[ix.a.toUSize ()] == idx_u32
+            .
+                aloc = res.val_loc[ix.a.toUSize ()]
+                when aloc.kind == .reg and aloc.cls == vr/regClassForType ix.ty.
+                    two_addr_hint <- aloc.reg
+
+            when ix.a.isValid ().
+                va = ix.a.toUSize ()
+                when lg[va] == cur_gen and lp[va] == idx_u32.
+                    loc = res.val_loc[va]
+                    if loc.kind == .reg.
+                        if loc.cls == .gpr. used_gpr <- used_gpr band bnot regBit loc.reg
+                        else used_fpr <- used_fpr band bnot regBit loc.reg
+                    else when loc.kind == .spill.
+                        clearSpillUsed @used_spills loc.spill_slot (if f.values[va].ty == .v128. 2 else 1)
+            when ix.b.isValid ().
+                vb = ix.b.toUSize ()
+                when lg[vb] == cur_gen and lp[vb] == idx_u32.
+                    loc = res.val_loc[vb]
+                    if loc.kind == .reg.
+                        if loc.cls == .gpr. used_gpr <- used_gpr band bnot regBit loc.reg
+                        else used_fpr <- used_fpr band bnot regBit loc.reg
+                    else when loc.kind == .spill.
+                        clearSpillUsed @used_spills loc.spill_slot (if f.values[vb].ty == .v128. 2 else 1)
+            when ix.c.isValid ().
+                vc = ix.c.toUSize ()
+                when lg[vc] == cur_gen and lp[vc] == idx_u32.
+                    loc = res.val_loc[vc]
+                    if loc.kind == .reg.
+                        if loc.cls == .gpr. used_gpr <- used_gpr band bnot regBit loc.reg
+                        else used_fpr <- used_fpr band bnot regBit loc.reg
+                    else when loc.kind == .spill.
+                        clearSpillUsed @used_spills loc.spill_slot (if f.values[vc].ty == .v128. 2 else 1)
+            when ix.args_len > 0.
+                args = f.instArgs ix
+                ai = local USize 0
+                while ai < args.len.
+                    av = args[ai]
+                    when av.isValid ().
+                        va2 = av.toUSize ()
+                        when lg[va2] == cur_gen and lp[va2] == idx_u32.
+                            loc = res.val_loc[va2]
+                            if loc.kind == .reg.
+                                if loc.cls == .gpr. used_gpr <- used_gpr band bnot regBit loc.reg
+                                else used_fpr <- used_fpr band bnot regBit loc.reg
+                            else when loc.kind == .spill.
+                                clearSpillUsed @used_spills loc.spill_slot (if f.values[va2].ty == .v128. 2 else 1)
+                    ai <- ai + 1
+
+            res0_dead = local false
+            when ix.res0.isValid ().
+                r0idx = ix.res0.toUSize ()
+                h0 = if isCallOp ix.op.
+                    if vr/regClassForType ix.ty == .fpr. ctx.cfg.fpr_ret_reg else ctx.cfg.gpr_ret_reg
+                else
+                    two_addr_hint
+                colorValue res ctx @used_spills ix.res0 ix.ty h0 @used_gpr @used_fpr
+                res0_dead <- lg[r0idx] != cur_gen and not bitGet lo_sl base r0idx
+
+            res1_dead = local false
+            when ix.res1.isValid ().
+                r1idx = ix.res1.toUSize ()
+                colorValue res ctx @used_spills ix.res1 .i8 0xFF @used_gpr @used_fpr
+                res1_dead <- lg[r1idx] != cur_gen and not bitGet lo_sl base r1idx
+
+            ;; Free dead results only after both `res0` and `res1` are colored so dual-result ops never collide.
+            when res0_dead and ix.res0.isValid ().
+                r0idx = ix.res0.toUSize ()
+                loc = res.val_loc[r0idx]
+                if loc.kind == .reg.
+                    if loc.cls == .gpr. used_gpr <- used_gpr band bnot regBit loc.reg
+                    else used_fpr <- used_fpr band bnot regBit loc.reg
+                else when loc.kind == .spill.
+                    clearSpillUsed @used_spills loc.spill_slot (if f.values[r0idx].ty == .v128. 2 else 1)
+            when res1_dead and ix.res1.isValid ().
+                r1idx = ix.res1.toUSize ()
+                loc = res.val_loc[r1idx]
+                if loc.kind == .reg.
+                    if loc.cls == .gpr. used_gpr <- used_gpr band bnot regBit loc.reg
+                    else used_fpr <- used_fpr band bnot regBit loc.reg
+                else when loc.kind == .spill.
+                    clearSpillUsed @used_spills loc.spill_slot 1
+            idx <- idx + 1
+
+        ;; Push dominator-tree children in reverse order so preorder visits left-to-right.
+        kids = ctx.dom_children[bidx].slice ()
+        ki = local kids.len
+        while ki > 0.
+            ki <- ki - 1
+            work.append kids[ki]
+
+;;; Runs the Braun-Hack two-phase SSA register allocator on function `f` using `cfg_bank`.
+;;; Automatically splits critical edges in `f` if needed so parallel-copy edge placement is exact.
+public allocate = fun
+    R: Region
+    f: ptr $Rf (m/Function $Rm)
+    cfg_bank: vr/RegBankConfig
+-> vr/AllocResult R with [
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    _ = cfg/splitCriticalEdges R f
+    info = local cfg/analyze R f
+    defer info.deinit ()
+
+    res = local (vr/AllocResult R).empty
+    unwind defer res.deinit ()
+
+    nb = f.blockCount ()
+    nv = f.valueCount ()
+    res.val_loc.ensureCapacity nv
+    v0 = local USize 0
+    while v0 < nv.
+        res.val_loc.append vr/Loc{}
+        v0 <- v0 + 1
+
+    res.edge0_span.ensureCapacity nb
+    res.edge1_span.ensureCapacity nb
+    b0 = local USize 0
+    while b0 < nb.
+        res.edge0_span.append vr/EdgeMoveSpan{}
+        res.edge1_span.append vr/EdgeMoveSpan{}
+        b0 <- b0 + 1
+
+    when nb == 0 or not f.entry.isValid () or not info.isReachable f.entry.
+        return res
+
+    bw = bitWords nv
+    ctx = local (ColorCtx R){ .nv = nv, .nb = nb, .bw = bw, .cfg = cfg_bank }
+    defer ctx.deinit ()
+
+    ctx.spilled.ensureCapacity nv
+    ctx.val_spill.ensureCapacity nv
+    ctx.crosses_call.ensureCapacity nv
+    ctx.hint_reg.ensureCapacity nv
+    v1 = local USize 0
+    while v1 < nv.
+        ctx.spilled.append false
+        ctx.val_spill.append 0xFFFFFFFF
+        ctx.crosses_call.append false
+        ctx.hint_reg.append 0xFF
+        v1 <- v1 + 1
+
+    ;; Seed affinity hints for entry ABI parameters.
+    eparams = f.blockParams f.entry
+    gpr_arg_i = local U8 0
+    fpr_arg_i = local U8 0
+    epi = local USize 0
+    while epi < eparams.len.
+        pv = eparams[epi]
+        cls = vr/regClassForType (f.valueType pv)
+        if cls == .gpr.
+            when gpr_arg_i < cfg_bank.arg_gpr_count.
+                (ctx.hint_reg.slice ())[pv.toUSize ()] <- cfg_bank.arg_gpr_regs[USize gpr_arg_i]
+                gpr_arg_i <- gpr_arg_i + 1
+        else
+            when fpr_arg_i < cfg_bank.arg_fpr_count.
+                (ctx.hint_reg.slice ())[pv.toUSize ()] <- cfg_bank.arg_fpr_regs[USize fpr_arg_i]
+                fpr_arg_i <- fpr_arg_i + 1
+        epi <- epi + 1
+
+    total_bits = nb * bw
+    ctx.live_in.ensureCapacity total_bits
+    ctx.live_out.ensureCapacity total_bits
+    bi_z = local USize 0
+    while bi_z < total_bits.
+        ctx.live_in.append 0
+        ctx.live_out.append 0
+        bi_z <- bi_z + 1
+
+    rpo = info.rpo_order.slice ()
+    li_sl = ctx.live_in.slice ()
+    lo_sl = ctx.live_out.slice ()
+
+    ;; Backward dataflow liveness scoped so `use_bits` and `def_bits` are freed immediately after convergence.
+    do
+        use_bits = local (/mem/ArrayList R U64).empty
+        defer use_bits.deinit ()
+        def_bits = local (/mem/ArrayList R U64).empty
+        defer def_bits.deinit ()
+        use_bits.ensureCapacity total_bits
+        def_bits.ensureCapacity total_bits
+        bi_z2 = local USize 0
+        while bi_z2 < total_bits.
+            use_bits.append 0
+            def_bits.append 0
+            bi_z2 <- bi_z2 + 1
+
+        ub_sl = use_bits.slice ()
+        db_sl = def_bits.slice ()
+
+        ri = local USize 0
+        while ri < rpo.len.
+            bid = rpo[ri]
+            bidx = bid.toUSize ()
+            base = bidx * bw
+            ps = f.blockParams bid
+            pi = local USize 0
+            while pi < ps.len.
+                _ = bitSet db_sl base (ps[pi].toUSize ())
+                pi <- pi + 1
+            cur = local f.blocks[bidx].first
+            while cur.isValid ().
+                ix = f.getInst cur
+                when ix.a.isValid () and not bitGet db_sl base (ix.a.toUSize ()).
+                    _ = bitSet ub_sl base (ix.a.toUSize ())
+                when ix.b.isValid () and not bitGet db_sl base (ix.b.toUSize ()).
+                    _ = bitSet ub_sl base (ix.b.toUSize ())
+                when ix.c.isValid () and not bitGet db_sl base (ix.c.toUSize ()).
+                    _ = bitSet ub_sl base (ix.c.toUSize ())
+                when ix.args_len > 0.
+                    args = f.instArgs ix
+                    ai = local USize 0
+                    while ai < args.len.
+                        av = args[ai]
+                        when av.isValid () and not bitGet db_sl base (av.toUSize ()).
+                            _ = bitSet ub_sl base (av.toUSize ())
+                        ai <- ai + 1
+                when ix.op == .ret and ix.a.isValid ().
+                    rv = ix.a
+                    when ctx.hint_reg[rv.toUSize ()] == 0xFF.
+                        (ctx.hint_reg.slice ())[rv.toUSize ()] <- if vr/regClassForType (f.valueType rv) == .fpr. cfg_bank.fpr_ret_reg else cfg_bank.gpr_ret_reg
+                when ix.res0.isValid (). _ = bitSet db_sl base (ix.res0.toUSize ())
+                when ix.res1.isValid (). _ = bitSet db_sl base (ix.res1.toUSize ())
+                cur <- ix.next
+            ri <- ri + 1
+
+        tmp_succs = local (/mem/ArrayList R ids/BlockId).empty
+        defer tmp_succs.deinit ()
+        changed = local true
+        while changed.
+            changed <- false
+            k = local rpo.len
+            while k > 0.
+                k <- k - 1
+                bid = rpo[k]
+                bidx = bid.toUSize ()
+                base = bidx * bw
+
+                tmp_succs.clear ()
+                last_id = f.blocks[bidx].last
+                when last_id.isValid ().
+                    term = f.getInst last_id
+                    match term.op.
+                        .jmp => when term.target0.isValid (). tmp_succs.append term.target0
+                        .br_if => do
+                            when term.target0.isValid (). tmp_succs.append term.target0
+                            when term.target1.isValid (). tmp_succs.append term.target1
+                        .br_table => do
+                            jtid = ids/JtId.fromRaw term.aux_u32
+                            jt = f.jump_tables[jtid.toUSize ()]
+                            when jt.default_block.isValid (). tmp_succs.append jt.default_block
+                            ts = f.jtTargets jtid
+                            ti = local USize 0
+                            while ti < ts.len.
+                                tmp_succs.append ts[ti]
+                                ti <- ti + 1
+                        _ => ()
+
+                ss = tmp_succs.slice ()
+                si = local USize 0
+                while si < ss.len.
+                    sbase = ss[si].toUSize () * bw
+                    w = local USize 0
+                    while w < bw.
+                        old = lo_sl[base + w]
+                        nw = old bor li_sl[sbase + w]
+                        when nw != old.
+                            lo_sl[base + w] <- nw
+                            changed <- true
+                        w <- w + 1
+                    si <- si + 1
+
+                w2 = local USize 0
+                while w2 < bw.
+                    old_in = li_sl[base + w2]
+                    nw_in = ub_sl[base + w2] bor (lo_sl[base + w2] band bnot db_sl[base + w2])
+                    when nw_in != old_in.
+                        li_sl[base + w2] <- nw_in
+                        changed <- true
+                    w2 <- w2 + 1
+
+    ;; Phase A: O(n_insts * K) backward Belady spilling using sparse active list and generation-tagged next-use indices.
+    do
+        k_gpr = vr/popcountU64 (cfg_bank.gpr_caller_mask bor cfg_bank.gpr_callee_mask)
+        k_fpr = vr/popcountU64 (cfg_bank.fpr_caller_mask bor cfg_bank.fpr_callee_mask)
+        k_gpr_callee = vr/popcountU64 cfg_bank.gpr_callee_mask
+        k_fpr_callee = vr/popcountU64 cfg_bank.fpr_callee_mask
+
+        live_cur = local (/mem/ArrayList R U64).empty
+        defer live_cur.deinit ()
+        live_cur.ensureCapacity bw
+        w0 = local USize 0
+        while w0 < bw.
+            live_cur.append 0
+            w0 <- w0 + 1
+        lc_sl = live_cur.slice ()
+
+        nu_pos = local (/mem/ArrayList R U32).empty
+        defer nu_pos.deinit ()
+        nu_gen = local (/mem/ArrayList R U32).empty
+        defer nu_gen.deinit ()
+        nu_pos.ensureCapacity nv
+        nu_gen.ensureCapacity nv
+        v2 = local USize 0
+        while v2 < nv.
+            nu_pos.append 0
+            nu_gen.append 0
+            v2 <- v2 + 1
+        np_sl = nu_pos.slice ()
+        ng_sl = nu_gen.slice ()
+
+        active = local (/mem/ArrayList R USize).empty
+        defer active.deinit ()
+        b_insts = local (/mem/ArrayList R ids/InstId).empty
+        defer b_insts.deinit ()
+
+        sp_sl = ctx.spilled.slice ()
+        cc_sl = ctx.crosses_call.slice ()
+
+        cur_gen = local U32 0
+        ri2 = local USize 0
+        while ri2 < rpo.len.
+            bid = rpo[ri2]
+            bidx = bid.toUSize ()
+            base_w = bidx * bw
+            cur_gen <- cur_gen + 1
+            active.clear ()
+
+            w_copy = local USize 0
+            while w_copy < bw.
+                word = lo_sl[base_w + w_copy]
+                lc_sl[w_copy] <- word
+                rem = local word
+                while rem != 0.
+                    bit = /instr/castWrap USize (/instr/ctz U64 rem)
+                    vi = (w_copy * 64) + bit
+                    unless sp_sl[vi].
+                        active.append vi
+                    rem <- rem band (rem - 1)
+                w_copy <- w_copy + 1
+
+            b_insts.clear ()
+            ci = local f.blocks[bidx].first
+            while ci.isValid ().
+                b_insts.append ci
+                ci <- (f.getInst ci).next
+
+            bis = b_insts.slice ()
+            live_out_dist = /instr/castWrap U32 (bis.len + 64)
+            pos = local bis.len
+            while pos > 0.
+                pos <- pos - 1
+                ix = f.getInst bis[pos]
+                p_u32 = /instr/castWrap U32 pos
+
+                ;; Remove defs of `ix` from `live_cur` and `active` first (values live strictly across `ix` remain).
+                when ix.res0.isValid ().
+                    r0 = ix.res0.toUSize ()
+                    when bitClear lc_sl 0 r0 and not sp_sl[r0].
+                        swapRemoveVal @active r0
+                when ix.res1.isValid ().
+                    r1 = ix.res1.toUSize ()
+                    when bitClear lc_sl 0 r1 and not sp_sl[r1].
+                        swapRemoveVal @active r1
+
+                ;; Every value still in `active` crosses this call.
+                when isCallOp ix.op.
+                    live_cal_gpr = local U32 0
+                    live_cal_fpr = local U32 0
+                    asl = active.slice ()
+                    ai_c = local USize 0
+                    while ai_c < asl.len.
+                        vc = asl[ai_c]
+                        cc_sl[vc] <- true
+                        if vr/regClassForType f.values[vc].ty == .gpr. live_cal_gpr <- live_cal_gpr + 1
+                        else live_cal_fpr <- live_cal_fpr + 1
+                        ai_c <- ai_c + 1
+                    while live_cal_gpr > k_gpr_callee.
+                        unless evictOne f .gpr cur_gen live_out_dist sp_sl @active np_sl ng_sl. break
+                        live_cal_gpr <- live_cal_gpr - 1
+                    while live_cal_fpr > k_fpr_callee.
+                        unless evictOne f .fpr cur_gen live_out_dist sp_sl @active np_sl ng_sl. break
+                        live_cal_fpr <- live_cal_fpr - 1
+
+                ;; Record uses of `ix` in `live_cur`, `active`, and O(1) next-use index.
+                recordLiveUse ix.a p_u32 cur_gen lc_sl sp_sl @active np_sl ng_sl
+                recordLiveUse ix.b p_u32 cur_gen lc_sl sp_sl @active np_sl ng_sl
+                recordLiveUse ix.c p_u32 cur_gen lc_sl sp_sl @active np_sl ng_sl
+                when ix.args_len > 0.
+                    args = f.instArgs ix
+                    ai_u = local USize 0
+                    while ai_u < args.len.
+                        recordLiveUse args[ai_u] p_u32 cur_gen lc_sl sp_sl @active np_sl ng_sl
+                        ai_u <- ai_u + 1
+
+                ;; Enforce total live pressure <= K_gpr and <= K_fpr via Belady furthest-next-use eviction.
+                cur_gpr = local U32 0
+                cur_fpr = local U32 0
+                asl2 = active.slice ()
+                ai_p = local USize 0
+                while ai_p < asl2.len.
+                    if vr/regClassForType f.values[asl2[ai_p]].ty == .gpr. cur_gpr <- cur_gpr + 1
+                    else cur_fpr <- cur_fpr + 1
+                    ai_p <- ai_p + 1
+                while cur_gpr > k_gpr.
+                    unless evictOne f .gpr cur_gen live_out_dist sp_sl @active np_sl ng_sl. break
+                    cur_gpr <- cur_gpr - 1
+                while cur_fpr > k_fpr.
+                    unless evictOne f .fpr cur_gen live_out_dist sp_sl @active np_sl ng_sl. break
+                    cur_fpr <- cur_fpr - 1
+            ri2 <- ri2 + 1
+
+    ;; Build dominator-tree children adjacency list for Phase B single-pass coloring.
+    ctx.dom_children.ensureCapacity nb
+    di0 = local USize 0
+    while di0 < nb.
+        ctx.dom_children.append (/mem/ArrayList R ids/BlockId).empty
+        di0 <- di0 + 1
+    ri3 = local USize 1
+    while ri3 < rpo.len.
+        b = rpo[ri3]
+        p = info.idom[b.toUSize ()]
+        when p.isValid () and p != b.
+            (ctx.dom_children.getPtr (p.toUSize ()) catch unreachable).append b
+        ri3 <- ri3 + 1
+
+    ;; Phase B: Iterative dominator-tree preorder single-pass coloring.
+    colorDomTree R f @ctx @res f.entry
+
+    ;; Compute CFG-edge parallel move sets for all `jmp` and `br_if` terminators.
+    ri4 = local USize 0
+    while ri4 < rpo.len.
+        bid = rpo[ri4]
+        bidx = bid.toUSize ()
+        last_id = f.blocks[bidx].last
+        when last_id.isValid ().
+            term = f.getInst last_id
+            if term.op == .jmp and term.target0.isValid ().
+                args = f.instArgs term
+                params = f.blockParams term.target0
+                start = /instr/castWrap U32 (res.edge_moves.len ())
+                ai = local USize 0
+                while ai < args.len and ai < params.len.
+                    src_loc = res.locOf args[ai]
+                    dst_loc = res.locOf params[ai]
+                    when
+                        dst_loc.kind != .none
+                        src_loc.kind != .none
+                        not vr/locEql src_loc dst_loc
+                    .
+                        res.edge_moves.append vr/ParallelMove{
+                            .ty = f.valueType params[ai]
+                            .src = src_loc
+                            .dst = dst_loc
+                        }
+                    ai <- ai + 1
+                len = /instr/castWrap U32 (res.edge_moves.len ()) - start
+                (res.edge0_span.slice ())[bidx] <- vr/EdgeMoveSpan{ .start = start, .len = len }
+            else when term.op == .br_if.
+                all_a = f.instArgs term
+                sp = USize term.aux_u32
+                when term.target0.isValid ().
+                    t_args = all_a[0 ..< sp]
+                    params = f.blockParams term.target0
+                    start = /instr/castWrap U32 (res.edge_moves.len ())
+                    ai = local USize 0
+                    while ai < t_args.len and ai < params.len.
+                        src_loc = res.locOf t_args[ai]
+                        dst_loc = res.locOf params[ai]
+                        when
+                            dst_loc.kind != .none
+                            src_loc.kind != .none
+                            not vr/locEql src_loc dst_loc
+                        .
+                            res.edge_moves.append vr/ParallelMove{
+                                .ty = f.valueType params[ai]
+                                .src = src_loc
+                                .dst = dst_loc
+                            }
+                        ai <- ai + 1
+                    len = /instr/castWrap U32 (res.edge_moves.len ()) - start
+                    (res.edge0_span.slice ())[bidx] <- vr/EdgeMoveSpan{ .start = start, .len = len }
+                when term.target1.isValid ().
+                    e_args = all_a[sp ..< all_a.len]
+                    params = f.blockParams term.target1
+                    start = /instr/castWrap U32 (res.edge_moves.len ())
+                    ai = local USize 0
+                    while ai < e_args.len and ai < params.len.
+                        src_loc = res.locOf e_args[ai]
+                        dst_loc = res.locOf params[ai]
+                        when
+                            dst_loc.kind != .none
+                            src_loc.kind != .none
+                            not vr/locEql src_loc dst_loc
+                        .
+                            res.edge_moves.append vr/ParallelMove{
+                                .ty = f.valueType params[ai]
+                                .src = src_loc
+                                .dst = dst_loc
+                            }
+                        ai <- ai + 1
+                    len = /instr/castWrap U32 (res.edge_moves.len ()) - start
+                    (res.edge1_span.slice ())[bidx] <- vr/EdgeMoveSpan{ .start = start, .len = len }
+        ri4 <- ri4 + 1
+
+    res

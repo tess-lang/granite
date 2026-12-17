@@ -1,0 +1,90 @@
+;;; Top-level freestanding compilation pipeline: verifies, optimizes, lowers to native machine code
+;;; via `/isa/*`, emits the target relocatable object file (ELF64 / Mach-O / COFF), and optionally
+;;; produces on-demand disassembly and 1.3 debug location ranges.
+
+tgt = ~/target
+m = ~/ir/module
+ver = ~/ir/verify
+pipe = ~/opt/pipeline
+vr = ~/regalloc/vreg
+sec = ~/obj/section
+elf = ~/obj/elf
+macho = ~/obj/macho
+coff = ~/obj/coff
+x86_emit = ~/arch/x86_64/emit
+a64_emit = ~/arch/aarch64/emit
+
+;;; Options controlling `compileModule`.
+public CompileOptions = struct {
+    .opt_level: pipe/OptLevel = .basic
+    .verify_ir: Bool = true
+    .emit_disasm: Bool = false
+}
+
+;;; Output returned by `compileModule`, living purely in caller region `R`.
+public CompileOutput = fun R: Region -> Type.
+    newtype struct {
+        .obj_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .disasm: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .debug_ranges: /mem/ArrayList R vr/DebugRange = (/mem/ArrayList R vr/DebugRange).empty
+        .verify_res: ver/VerifyResult = ver/VerifyResult{}
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.obj_bytes.deinit ()
+            self.disasm.deinit ()
+            self.debug_ranges.deinit ()
+
+        isOk = fun self: ptr $R2 Self -> Bool with [/mem/Read R2].
+            ver/isOk self.verify_res and self.obj_bytes.len () > 0
+
+;;; Compiles `mod` in-place (running optional verification and optimization passes) into a native
+;;; relocatable object file (`.o`) in caller region `R`. 100% freestanding (`native` and `wasm32`).
+public compileModule = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    opts: CompileOptions
+-> CompileOutput R with [
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (CompileOutput R).empty
+    unwind defer out.deinit ()
+
+    when opts.verify_ir.
+        vr_res = ver/verifyModule R mod
+        out.verify_res <- vr_res
+        unless ver/isOk vr_res.
+            return out
+
+    when opts.opt_level != .none.
+        pipe/optimizeModule R mod opts.opt_level
+
+    obj = local (sec/ObjFile R).init mod.target
+    defer obj.deinit ()
+
+    match mod.target.arch.
+        .x86_64 => do
+            x86_emit/emitModule R mod @obj @out.debug_ranges
+            when opts.emit_disasm.
+                x86_emit/disassembleObj @obj @out.disasm
+        .aarch64 => do
+            a64_emit/emitModule R mod @obj @out.debug_ranges
+            when opts.emit_disasm.
+                a64_emit/disassembleObj @obj @out.disasm
+
+    match tgt/objFormat mod.target.
+        .elf => elf/emitElf64 R @obj @out.obj_bytes
+        .macho => macho/emitMachO64 R @obj @out.obj_bytes
+        .coff => coff/emitCoff64 R @obj @out.obj_bytes
+
+    out

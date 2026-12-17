@@ -1,0 +1,189 @@
+;;; Target architectures, operating systems, calling conventions, and scalar/aggregate ABI types.
+
+;;; Target CPU architecture.
+public Arch = enum [/attr/backing U8] {
+    .x86_64 = 0
+    .aarch64 = 1
+}
+
+;;; Target operating system and object/ABI platform.
+public Os = enum [/attr/backing U8] {
+    .linux = 0
+    .macos = 1
+    .windows = 2
+}
+
+;;; Object file format inferred from target OS.
+public ObjFormat = enum [/attr/backing U8] {
+    .elf = 0
+    .macho = 1
+    .coff = 2
+}
+
+;;; Code model / relocation mode.
+public CodeModel = enum [/attr/backing U8] {
+    .small = 0
+    .pic = 1
+}
+
+;;; Function calling convention.
+public CallConv = enum [/attr/backing U8] {
+    .sysv_x64 = 0
+    .win64 = 1
+    .aapcs64 = 2
+    .darwin_aapcs64 = 3
+    .tess_fast = 4
+}
+
+;;; Complete native compilation target specification.
+public Target = struct {
+    .arch: Arch = .x86_64
+    .os: Os = .linux
+    .code_model: CodeModel = .small
+}
+
+;;; Returns the canonical object file format for `t`.
+public objFormat = fun t: Target -> ObjFormat.
+    match t.os.
+        .linux => .elf
+        .macos => .macho
+        .windows => .coff
+
+;;; Returns the default platform C ABI calling convention for `t`.
+public defaultCallConv = fun t: Target -> CallConv.
+    match t.arch.
+        .x86_64 => match t.os.
+            .windows => .win64
+            _ => .sysv_x64
+        .aarch64 => match t.os.
+            .macos => .darwin_aapcs64
+            _ => .aapcs64
+
+;;; Returns `true` when `t` targets position-independent code (always true on macOS and PIC Linux).
+public isPic = fun t: Target -> Bool.
+    t.code_model == .pic or t.os == .macos
+
+;;; Returns `true` when C symbols carry a leading underscore on `t` (Darwin Mach-O).
+public hasLeadingUnderscore = fun t: Target -> Bool.
+    t.os == .macos
+
+;;; Returns `true` when `(arch, os)` is a supported Tier-1 target combination.
+public isValidTarget = fun t: Target -> Bool.
+    match t.arch.
+        .x86_64 => t.os == .linux or t.os == .windows or t.os == .macos
+        .aarch64 => t.os == .linux or t.os == .macos or t.os == .windows
+
+;;; Target-independent SSA value type.
+public Type = enum [/attr/backing U8] {
+    .void_ty = 0
+    .i8 = 1
+    .i16 = 2
+    .i32 = 3
+    .i64 = 4
+    .f32 = 5
+    .f64 = 6
+    .ptr = 7
+    .v128 = 8
+}
+
+;;; Returns `true` for integer scalar types (`i8`, `i16`, `i32`, `i64`).
+public isInt = fun ty: Type -> Bool.
+    match ty.
+        .i8 | .i16 | .i32 | .i64 => true
+        _ => false
+
+;;; Returns `true` for integer or pointer scalar types (`i8..i64`, `ptr`).
+public isIntOrPtr = fun ty: Type -> Bool.
+    isInt ty or ty == .ptr
+
+;;; Returns `true` for IEEE-754 scalar float types (`f32`, `f64`).
+public isFloat = fun ty: Type -> Bool.
+    ty == .f32 or ty == .f64
+
+;;; Returns the byte size of a scalar SSA `Type` on 64-bit targets (`0` for `.void_ty`).
+public typeByteSize = fun ty: Type -> U32.
+    match ty.
+        .void_ty => 0
+        .i8 => 1
+        .i16 => 2
+        .i32 | .f32 => 4
+        .i64 | .f64 | .ptr => 8
+        .v128 => 16
+
+;;; Returns the bit width of a scalar SSA `Type` on 64-bit targets (`0` for `.void_ty`).
+public typeBitWidth = fun ty: Type -> U32.
+    typeByteSize ty * 8
+
+;;; Returns the canonical text spelling of `ty` (e.g. `"i64"`, `"f32"`, `"ptr"`).
+public typeName = fun ty: Type -> ptr 'Constant slice U8.
+    match ty.
+        .void_ty => "void"
+        .i8 => "i8"
+        .i16 => "i16"
+        .i32 => "i32"
+        .i64 => "i64"
+        .f32 => "f32"
+        .f64 => "f64"
+        .ptr => "ptr"
+        .v128 => "v128"
+
+;;; Parses a scalar SSA `Type` from its canonical text spelling.
+public parseTypeName = fun s: ptr $Rs slice U8 -> opt Type with [/mem/Read Rs].
+    when /str/eql s "void". return .void_ty
+    when /str/eql s "i8". return .i8
+    when /str/eql s "i16". return .i16
+    when /str/eql s "i32". return .i32
+    when /str/eql s "i64". return .i64
+    when /str/eql s "f32". return .f32
+    when /str/eql s "f64". return .f64
+    when /str/eql s "ptr". return .ptr
+    when /str/eql s "v128". return .v128
+    null
+
+;;; Returns the canonical text spelling of `cc`.
+public callConvName = fun cc: CallConv -> ptr 'Constant slice U8.
+    match cc.
+        .sysv_x64 => "sysv_x64"
+        .win64 => "win64"
+        .aapcs64 => "aapcs64"
+        .darwin_aapcs64 => "darwin_aapcs64"
+        .tess_fast => "tess_fast"
+
+;;; Parses a `CallConv` from its canonical text spelling.
+public parseCallConv = fun s: ptr $Rs slice U8 -> opt CallConv with [/mem/Read Rs].
+    when /str/eql s "sysv_x64". return .sysv_x64
+    when /str/eql s "win64". return .win64
+    when /str/eql s "aapcs64". return .aapcs64
+    when /str/eql s "darwin_aapcs64". return .darwin_aapcs64
+    when /str/eql s "tess_fast". return .tess_fast
+    null
+
+;;; ABI passing extension/qualifier for scalar or aggregate function parameters and returns.
+public AbiKind = enum [/attr/backing U8] {
+    .scalar = 0
+    .sext = 1
+    .zext = 2
+    .by_val = 3
+    .sret = 4
+}
+
+;;; Flattened field descriptor inside an `AggLayout` used by SysV/Win64/AAPCS64 ABI classifiers.
+public AggField = struct {
+    .byte_off: U32 = 0
+    .ty: Type = .i64
+}
+
+;;; Aggregate layout metadata for by-value struct/array ABI passing and returning.
+public AggLayout = struct {
+    .size: U32 = 0
+    .align: U32 = 1
+    .fields_start: U32 = 0
+    .fields_len: U32 = 0
+}
+
+;;; ABI signature descriptor for a single function parameter or return value.
+public AbiParam = struct {
+    .ty: Type = .void_ty
+    .kind: AbiKind = .scalar
+    .agg_id: U32 = 0xFFFFFFFF
+}

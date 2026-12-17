@@ -1,0 +1,9 @@
+tess-out/
+.tess-cache/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+*.exe

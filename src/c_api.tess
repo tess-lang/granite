@@ -1,0 +1,851 @@
+;;; Standalone C11/C++17 static and shared library facade (`libssa` + `ssa.h`).
+;;; Exposes SSA IR construction, `.tssa` formatting/parsing, verification, and optimization
+;;; with zero unwinding across the C ABI boundary.
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+ver = ~/ir/verify
+fmt = ~/ir/format
+prs = ~/ir/parse
+pipe = ~/opt/pipeline
+comp = ~/compile
+
+private lib_version = "0.1.0"
+
+;;; Opaque handle to an SSA compilation module (`SsaModule*`).
+public SsaModule = newtype Opaque
+
+;;; Opaque handle to a stateful function IR builder (`SsaBuilder*`).
+public SsaBuilder = newtype Opaque
+
+;;; Opaque handle to an owned byte/text buffer returned by formatting or compilation (`SsaBuffer*`).
+public SsaBuffer = newtype Opaque
+
+;;; Target CPU architecture.
+public SsaArch = newtype tgt/Arch
+
+;;; Target operating system and object/ABI platform.
+public SsaOs = newtype tgt/Os
+
+;;; Code model / relocation mode.
+public SsaCodeModel = newtype tgt/CodeModel
+
+;;; Function calling convention.
+public SsaCallConv = newtype tgt/CallConv
+
+;;; Target-independent SSA scalar/vector value type.
+public SsaType = newtype tgt/Type
+
+;;; ABI parameter or return value passing qualifier.
+public SsaAbiKind = newtype tgt/AbiKind
+
+;;; Symbol linkage visibility.
+public SsaLinkage = newtype op/Linkage
+
+;;; Symbol kind (function or static data).
+public SsaSymKind = newtype op/SymKind
+
+;;; Static data section classification.
+public SsaDataKind = newtype op/DataKind
+
+;;; Static data relocation kind.
+public SsaDataRelocKind = newtype op/DataRelocKind
+
+;;; Target-independent SSA instruction opcode.
+public SsaOpcode = newtype op/Opcode
+
+;;; Integer comparison predicate for `icmp`.
+public SsaIcmp = newtype op/IcmpCond
+
+;;; Floating-point comparison predicate for `fcmp`.
+public SsaFcmp = newtype op/FcmpCond
+
+;;; Atomic read-modify-write operation kind.
+public SsaAtomicRmw = newtype op/AtomicRmwOp
+
+;;; Atomic memory ordering.
+public SsaMemOrder = newtype op/MemOrder
+
+;;; Continuation/effect/safepoint frame note kind.
+public SsaFrameNoteKind = newtype op/FrameNoteKind
+
+;;; Mid-end optimization pipeline level.
+public SsaOptLevel = newtype pipe/OptLevel
+
+;;; Structural and SSA verification error code.
+public SsaVerifyError = newtype ver/VerifyError
+
+;;; Target triple specification for module creation and code generation.
+public SsaTarget = struct {
+    .arch: SsaArch = SsaArch .x86_64
+    .os: SsaOs = SsaOs .linux
+    .code_model: SsaCodeModel = SsaCodeModel .small
+}
+
+;;; Source location attached to emitted SSA instructions.
+public SsaSourceLoc = struct {
+    .file_id: U32 = 0xFFFFFFFF
+    .line: U32 = 0
+    .col: U16 = 0
+    .inlined_at: U16 = 0
+}
+
+;;; Pair of SSA value IDs returned by overflow-checking arithmetic builders.
+public SsaOvfPair = struct {
+    .val: U32 = 0xFFFFFFFF
+    .overflow: U32 = 0xFFFFFFFF
+}
+
+;;; Detailed verification status returned by `ssa_module_verify`.
+public SsaVerifyResult = struct {
+    .err: SsaVerifyError = SsaVerifyError .ok
+    .func_id: U32 = 0xFFFFFFFF
+    .block_id: U32 = 0xFFFFFFFF
+    .inst_id: U32 = 0xFFFFFFFF
+    .message: /c/NonNullConstCStr = "".ptr
+}
+
+;;; Flattened aggregate field descriptor for C ABI by-value structs.
+public SsaAggField = struct {
+    .byte_off: U32 = 0
+    .ty: SsaType = SsaType .i64
+}
+
+;;; ABI signature descriptor for a parameter or return value.
+public SsaAbiParam = struct {
+    .ty: SsaType = SsaType .void_ty
+    .kind: SsaAbiKind = SsaAbiKind .scalar
+    .agg_id: U32 = 0xFFFFFFFF
+}
+
+;;; Static data relocation record.
+public SsaDataReloc = struct {
+    .offset: U32 = 0
+    .target_sym: U32 = 0xFFFFFFFF
+    .addend: I64 = 0
+    .kind: SsaDataRelocKind = SsaDataRelocKind .abs64
+}
+
+private OwnedBuf = struct {
+    .bytes: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
+    .logical_len: USize = 0
+}
+
+private runCAlloc = fun
+    body: fun () -> $O with [/mem/Alloc 'C, /ctrl/Err, ...$Rest]
+-> opt O with [/mem/ReadWrite 'C, /host/Interop, ...Rest].
+    /c/c_allocator.run. fun ().
+        (body ()) catch null
+
+private sliceFromCIn = fun p: opt ptr 'CIn buffer U8, len: USize -> ptr 'CIn slice U8.
+    if p is val pv, len > 0.
+        /unsafe/eraseAction pv[0 ..< len]
+    else
+        /mem/emptySlice 'CIn U8
+
+private cstrSliceIn = fun p: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> ptr 'CIn slice U8 with [/mem/Read 'CIn].
+    raw = p orelse return /mem/emptySlice 'CIn U8
+    buf : ptr 'CIn buffer U8 = /unsafe/eraseAction (/refl/bitCast (ptr 'CIn buffer U8) raw)
+    n = local USize 0
+    while /unsafe/eraseAction buf[n] != 0.
+        n <- n + 1
+    if n == 0. /mem/emptySlice 'CIn U8 else /unsafe/eraseAction buf[0 ..< n]
+
+private valSliceIn = fun p: opt ptr 'CIn buffer U32, len: USize -> ptr 'CIn slice ids/ValueId.
+    if p is val pv, len > 0.
+        vbuf : ptr 'CIn buffer ids/ValueId = /unsafe/eraseAction (/refl/bitCast (ptr 'CIn buffer ids/ValueId) pv)
+        /unsafe/eraseAction vbuf[0 ..< len]
+    else
+        /mem/emptySlice 'CIn ids/ValueId
+
+private blkSliceIn = fun p: opt ptr 'CIn buffer U32, len: USize -> ptr 'CIn slice ids/BlockId.
+    if p is val pv, len > 0.
+        bbuf : ptr 'CIn buffer ids/BlockId = /unsafe/eraseAction (/refl/bitCast (ptr 'CIn buffer ids/BlockId) pv)
+        /unsafe/eraseAction bbuf[0 ..< len]
+    else
+        /mem/emptySlice 'CIn ids/BlockId
+
+private asConstCStr = fun s: ptr 'Constant slice U8 -> /c/NonNullConstCStr.
+    /unsafe/eraseAction (/refl/bitCast /c/NonNullConstCStr s.ptr)
+
+private castMod = fun raw: ptr $R SsaModule -> ptr R (m/Module 'C).
+    /unsafe/eraseAction (/refl/bitCast (ptr R (m/Module 'C)) raw)
+
+private castBld = fun raw: ptr $R SsaBuilder -> ptr R (bld/FuncBuilder 'C).
+    /unsafe/eraseAction (/refl/bitCast (ptr R (bld/FuncBuilder 'C)) raw)
+
+private castBuf = fun raw: ptr $R SsaBuffer -> ptr R OwnedBuf.
+    /unsafe/eraseAction (/refl/bitCast (ptr R OwnedBuf) raw)
+
+private toTarget = fun t: SsaTarget -> tgt/Target.
+    tgt/Target{
+        .arch = tgt/Arch t.arch
+        .os = tgt/Os t.os
+        .code_model = tgt/CodeModel t.code_model
+    }
+
+private toAbiParam = fun ap: SsaAbiParam -> tgt/AbiParam.
+    tgt/AbiParam{
+        .ty = tgt/Type ap.ty
+        .kind = tgt/AbiKind ap.kind
+        .agg_id = ap.agg_id
+    }
+
+private toSourceLoc = fun loc: SsaSourceLoc -> op/SourceLoc.
+    op/SourceLoc{
+        .file_id = loc.file_id
+        .line = loc.line
+        .col = loc.col
+        .inlined_at = loc.inlined_at
+    }
+
+private allocBufferFromList = fun src: ptr $Rs (/mem/ArrayList 'C U8) -> opt ptr 'C SsaBuffer
+    with [/mem/Read Rs, /mem/ReadWrite 'C, /host/Interop].
+        res = runCAlloc. fun ().
+            p = /mem/create 'C OwnedBuf
+            p.* <- OwnedBuf{}
+            sl = src.slice ()
+            p.logical_len <- sl.len
+            p.bytes.appendSlice sl
+            p.bytes.append 0
+            p
+        if res is val bp.
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuffer) bp)
+        else null
+
+;;; Returns the NUL-terminated `libssa` version string.
+public ssa_version = external "c"/"ssa_version"
+    fun () -> /c/NonNullConstCStr.
+        lib_version.ptr
+
+;;; Returns a default `SsaTarget` for the requested architecture, OS, and code model.
+public ssa_target_make = external "c"/"ssa_target_make"
+    fun arch: SsaArch, os: SsaOs, code_model: SsaCodeModel -> SsaTarget.
+        SsaTarget{ .arch = arch, .os = os, .code_model = code_model }
+
+;;; Returns the default platform calling convention for `target`.
+public ssa_target_default_cc = external "c"/"ssa_target_default_cc"
+    fun target: SsaTarget -> SsaCallConv.
+        SsaCallConv (tgt/defaultCallConv (toTarget target))
+
+;;; Creates a new empty `SsaModule*` for `target`, or returns NULL on allocation failure.
+public ssa_module_new = external "c"/"ssa_module_new"
+    fun target: SsaTarget -> opt ptr 'C SsaModule with [/mem/ReadWrite 'C, /host/Interop].
+        t = toTarget target
+        res = runCAlloc. fun ().
+            p = /mem/create 'C (m/Module 'C)
+            p.* <- (m/Module 'C).init t
+            p
+        if res is val mp.
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaModule) mp)
+        else null
+
+;;; Destroys an `SsaModule*` created by `ssa_module_new` or `ssa_module_parse`.
+public ssa_module_free = external "c"/"ssa_module_free"
+    fun mod: opt ptr 'C SsaModule -> () with [/mem/ReadWrite 'C, /host/Interop].
+        when mod is val raw.
+            mp = castMod raw
+            _ = runCAlloc. fun ().
+                mp.deinit ()
+                /mem/destroy mp
+                ()
+
+;;; Parses `.tssa` IR text (`src_ptr[0..src_len]`) into a new `SsaModule*`, or returns NULL on syntax error.
+public ssa_module_parse = external "c"/"ssa_module_parse"
+    fun src_ptr: opt ptr 'CIn buffer U8, src_len: USize -> opt ptr 'C SsaModule
+    with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        src = sliceFromCIn src_ptr src_len
+        res = runCAlloc. fun ().
+            parsed = prs/parseModule 'C src
+            p = /mem/create 'C (m/Module 'C)
+            p.* <- parsed
+            p
+        if res is val mp.
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaModule) mp)
+        else null
+
+;;; Formats `mod` into canonical `.tssa` text returned in an owned `SsaBuffer*` (caller frees via `ssa_buffer_free`).
+public ssa_module_format = external "c"/"ssa_module_format"
+    fun mod: opt ptr 'CIn SsaModule -> opt ptr 'C SsaBuffer
+    with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return null
+        mp = castMod raw
+        res = runCAlloc. fun ().
+            p = /mem/create 'C OwnedBuf
+            p.* <- OwnedBuf{}
+            unwind defer do
+                p.bytes.deinit ()
+                /mem/destroy p
+            fmt/formatModule mp @p.bytes
+            p.logical_len <- p.bytes.len ()
+            p.bytes.append 0
+            p
+        if res is val bp.
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuffer) bp)
+        else null
+
+;;; Verifies all functions, symbols, and static data relocations in `mod`.
+public ssa_module_verify = external "c"/"ssa_module_verify"
+    fun mod: opt ptr 'CIn SsaModule -> SsaVerifyResult
+    with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return SsaVerifyResult{
+            .err = SsaVerifyError .invalid_target
+            .message = "null SsaModule pointer".ptr
+        }
+        mp = castMod raw
+        res = runCAlloc. fun ().
+            r = ver/verifyModule 'C mp
+            SsaVerifyResult{
+                .err = SsaVerifyError r.err
+                .func_id = r.func.raw ()
+                .block_id = r.block.raw ()
+                .inst_id = r.inst.raw ()
+                .message = asConstCStr r.msg
+            }
+        res orelse SsaVerifyResult{
+            .err = SsaVerifyError .invalid_target
+            .message = "out of memory during verification".ptr
+        }
+
+;;; Runs the mid-end SSA optimization pipeline at `level` across all functions in `mod`.
+public ssa_module_optimize = external "c"/"ssa_module_optimize"
+    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel -> Bool
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return false
+        mp = castMod raw
+        lv = pipe/OptLevel level
+        res = runCAlloc. fun ().
+            pipe/optimizeModule 'C mp lv
+            true
+        res orelse false
+
+;;; Compiles `mod` into a native relocatable object file (`.o`/`.obj`) returned in an owned `SsaBuffer*`.
+;;; Returns NULL if verification or compilation fails.
+public ssa_module_compile_object = external "c"/"ssa_module_compile_object"
+    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel -> opt ptr 'C SsaBuffer
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return null
+        mp = castMod raw
+        lv = pipe/OptLevel level
+        res = runCAlloc. fun ().
+            co = local comp/compileModule 'C mp comp/CompileOptions{ .opt_level = lv, .verify_ir = true, .emit_disasm = false }
+            defer co.deinit ()
+            unless co.isOk (). return null
+            p = /mem/create 'C OwnedBuf
+            p.* <- OwnedBuf{}
+            sl = co.obj_bytes.slice ()
+            p.logical_len <- sl.len
+            p.bytes.appendSlice sl
+            p.bytes.append 0
+            p
+        if res is val bp_opt, bp_opt is val bp.
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuffer) bp)
+        else null
+
+;;; Compiles `mod` and returns Intel/AArch64 disassembly text in an owned `SsaBuffer*`, or NULL on error.
+public ssa_module_disasm = external "c"/"ssa_module_disasm"
+    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel -> opt ptr 'C SsaBuffer
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return null
+        mp = castMod raw
+        lv = pipe/OptLevel level
+        res = runCAlloc. fun ().
+            co = local comp/compileModule 'C mp comp/CompileOptions{ .opt_level = lv, .verify_ir = true, .emit_disasm = true }
+            defer co.deinit ()
+            unless co.isOk (). return null
+            p = /mem/create 'C OwnedBuf
+            p.* <- OwnedBuf{}
+            sl = co.disasm.slice ()
+            p.logical_len <- sl.len
+            p.bytes.appendSlice sl
+            p.bytes.append 0
+            p
+        if res is val bp_opt, bp_opt is val bp.
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuffer) bp)
+        else null
+
+;;; Returns the number of defined functions in `mod`.
+public ssa_module_func_count = external "c"/"ssa_module_func_count"
+    fun mod: opt ptr 'CIn SsaModule -> U32 with [/mem/Read 'CIn].
+        raw = mod orelse return 0
+        mp = castMod raw
+        /instr/castWrap U32 (mp.funcs.len ())
+
+;;; Declares or updates a symbol in `mod` and returns its `SymId` (`0xFFFFFFFF` on failure).
+public ssa_module_declare_symbol = external "c"/"ssa_module_declare_symbol"
+    fun
+        mod: opt ptr 'C SsaModule
+        name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
+        kind: SsaSymKind
+        linkage: SsaLinkage
+        is_tls: Bool
+    -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return 0xFFFFFFFF
+        mp = castMod raw
+        nm = cstrSliceIn name
+        res = runCAlloc. fun ().
+            (mp.declareSymbol nm (op/SymKind kind) (op/Linkage linkage) is_tls).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Registers a source file path for 1.3 debug line tables and returns its `FileId`.
+public ssa_module_add_source_file = external "c"/"ssa_module_add_source_file"
+    fun mod: opt ptr 'C SsaModule, path: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> U32
+    with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return 0xFFFFFFFF
+        mp = castMod raw
+        p = cstrSliceIn path
+        res = runCAlloc. fun ().
+            (mp.addSourceFile p).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Registers an aggregate ABI layout in `mod` and returns its `AggId`.
+public ssa_module_add_agg_layout = external "c"/"ssa_module_add_agg_layout"
+    fun
+        mod: opt ptr 'C SsaModule
+        size: U32
+        align: U32
+        fields: opt ptr 'CIn buffer SsaAggField
+        fields_len: USize
+    -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return 0xFFFFFFFF
+        mp = castMod raw
+        res = runCAlloc. fun ().
+            tmp = local (/mem/ArrayList 'C tgt/AggField).empty
+            defer tmp.deinit ()
+            when fields is val fp, fields_len > 0.
+                i = local USize 0
+                while i < fields_len.
+                    f = /unsafe/eraseAction fp[i]
+                    tmp.append tgt/AggField{ .byte_off = f.byte_off, .ty = tgt/Type f.ty }
+                    i <- i + 1
+            (mp.addAggLayout size align (tmp.slice ())).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Adds an initialized static data object with optional relocations and returns its `DataId`.
+public ssa_module_add_data = external "c"/"ssa_module_add_data"
+    fun
+        mod: opt ptr 'C SsaModule
+        name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
+        linkage: SsaLinkage
+        kind: SsaDataKind
+        align: U32
+        bytes: opt ptr 'CIn buffer U8
+        bytes_len: USize
+        relocs: opt ptr 'CIn buffer SsaDataReloc
+        relocs_len: USize
+    -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return 0xFFFFFFFF
+        mp = castMod raw
+        nm = cstrSliceIn name
+        bs = sliceFromCIn bytes bytes_len
+        res = runCAlloc. fun ().
+            rs = local (/mem/ArrayList 'C m/DataReloc).empty
+            defer rs.deinit ()
+            when relocs is val rp, relocs_len > 0.
+                i = local USize 0
+                while i < relocs_len.
+                    r = /unsafe/eraseAction rp[i]
+                    rs.append m/DataReloc{
+                        .offset = r.offset
+                        .target = ids/SymId.fromRaw r.target_sym
+                        .addend = r.addend
+                        .kind = op/DataRelocKind r.kind
+                    }
+                    i <- i + 1
+            (mp.addDataBytes nm (op/Linkage linkage) (op/DataKind kind) align bs (rs.slice ())).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Adds a zero-initialized `.bss` or `.tbss` static data object and returns its `DataId`.
+public ssa_module_add_data_zero = external "c"/"ssa_module_add_data_zero"
+    fun
+        mod: opt ptr 'C SsaModule
+        name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
+        linkage: SsaLinkage
+        is_tls: Bool
+        align: U32
+        zero_len: U64
+    -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return 0xFFFFFFFF
+        mp = castMod raw
+        nm = cstrSliceIn name
+        res = runCAlloc. fun ().
+            (mp.addDataZero nm (op/Linkage linkage) is_tls align zero_len).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Adds a defined function to `mod` and returns its `FuncId` (`0xFFFFFFFF` on failure).
+public ssa_module_add_func = external "c"/"ssa_module_add_func"
+    fun
+        mod: opt ptr 'C SsaModule
+        name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
+        linkage: SsaLinkage
+        cc: SsaCallConv
+    -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return 0xFFFFFFFF
+        mp = castMod raw
+        nm = cstrSliceIn name
+        res = runCAlloc. fun ().
+            (mp.addFunc nm (op/Linkage linkage) (tgt/CallConv cc)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Creates an `SsaBuilder*` positioned on function `func_id` inside `mod`.
+;;; The builder must be freed before adding further functions to `mod` (which may reallocate the function table).
+public ssa_builder_new = external "c"/"ssa_builder_new"
+    fun mod: opt ptr 'C SsaModule, func_id: U32 -> opt ptr 'C SsaBuilder
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = mod orelse return null
+        mp = castMod raw
+        when USize func_id >= mp.funcs.len (). return null
+        fp = mp.getFuncPtr (ids/FuncId.fromRaw func_id)
+        res = runCAlloc. fun ().
+            p = /mem/create 'C (bld/FuncBuilder 'C)
+            p.* <- (bld/FuncBuilder 'C).init fp
+            p
+        if res is val bp.
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuilder) bp)
+        else null
+
+;;; Destroys an `SsaBuilder*` created by `ssa_builder_new`.
+public ssa_builder_free = external "c"/"ssa_builder_free"
+    fun builder: opt ptr 'C SsaBuilder -> () with [/mem/ReadWrite 'C, /host/Interop].
+        when builder is val raw.
+            bp = castBld raw
+            _ = runCAlloc. fun ().
+                /mem/destroy bp
+                ()
+
+;;; Sets the source location attached to subsequent instructions emitted by `builder`.
+public ssa_builder_set_loc = external "c"/"ssa_builder_set_loc"
+    fun builder: opt ptr 'C SsaBuilder, loc: SsaSourceLoc -> () with [/mem/ReadWrite 'C].
+        when builder is val raw.
+            bp = castBld raw
+            bp.setLoc (toSourceLoc loc)
+
+;;; Appends an ABI parameter descriptor to the function signature.
+public ssa_builder_add_abi_param = external "c"/"ssa_builder_add_abi_param"
+    fun builder: opt ptr 'C SsaBuilder, param: SsaAbiParam -> Bool
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return false
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            bp.addAbiParam (toAbiParam param)
+            true
+        res orelse false
+
+;;; Sets the ABI return descriptor of the function signature.
+public ssa_builder_set_abi_ret = external "c"/"ssa_builder_set_abi_ret"
+    fun builder: opt ptr 'C SsaBuilder, ret_param: SsaAbiParam -> () with [/mem/ReadWrite 'C].
+        when builder is val raw.
+            bp = castBld raw
+            bp.setAbiRet (toAbiParam ret_param)
+
+;;; Creates a new basic block in the function and returns its `BlockId`.
+public ssa_builder_create_block = external "c"/"ssa_builder_create_block"
+    fun builder: opt ptr 'C SsaBuilder -> U32 with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.createBlock ()).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Switches the builder insertion cursor to `block_id`.
+public ssa_builder_switch_to = external "c"/"ssa_builder_switch_to"
+    fun builder: opt ptr 'C SsaBuilder, block_id: U32 -> () with [/mem/ReadWrite 'C].
+        when builder is val raw.
+            bp = castBld raw
+            bp.switchTo (ids/BlockId.fromRaw block_id)
+
+;;; Appends an SSA block parameter of type `ty` to `block_id` and returns its `ValueId`.
+public ssa_builder_add_block_param = external "c"/"ssa_builder_add_block_param"
+    fun builder: opt ptr 'C SsaBuilder, block_id: U32, ty: SsaType -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.addBlockParam (ids/BlockId.fromRaw block_id) (tgt/Type ty)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Allocates a function-local stack slot and returns its `SlotId`.
+public ssa_builder_add_slot = external "c"/"ssa_builder_add_slot"
+    fun builder: opt ptr 'C SsaBuilder, size: U32, align: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.addStackSlot size align ids/StrId.invalid).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits an integer constant (`iconst`) and returns its `ValueId`.
+public ssa_build_iconst = external "c"/"ssa_build_iconst"
+    fun builder: opt ptr 'C SsaBuilder, ty: SsaType, val_bits: U64 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.iconst (tgt/Type ty) val_bits).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 32-bit float constant (`fconst f32`) and returns its `ValueId`.
+public ssa_build_fconst32 = external "c"/"ssa_build_fconst32"
+    fun builder: opt ptr 'C SsaBuilder, val_f32: F32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.fconst32 val_f32).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 64-bit float constant (`fconst f64`) and returns its `ValueId`.
+public ssa_build_fconst64 = external "c"/"ssa_build_fconst64"
+    fun builder: opt ptr 'C SsaBuilder, val_f64: F64 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.fconst64 val_f64).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a unary SSA instruction (`neg`, `not`, `sext`, `zext`, `trunc`, `bitcast`, etc.) and returns its `ValueId`.
+public ssa_build_unary = external "c"/"ssa_build_unary"
+    fun builder: opt ptr 'C SsaBuilder, opcode: SsaOpcode, ty: SsaType, a: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.unary (op/Opcode opcode) (tgt/Type ty) (ids/ValueId.fromRaw a)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a binary SSA instruction (`add`, `sub`, `mul`, `fadd`, etc.) and returns its `ValueId`.
+public ssa_build_binary = external "c"/"ssa_build_binary"
+    fun builder: opt ptr 'C SsaBuilder, opcode: SsaOpcode, ty: SsaType, a: U32, b: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.binary (op/Opcode opcode) (tgt/Type ty) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits an overflow-checking arithmetic instruction and returns both the wrapped result and overflow flag `ValueId`s.
+public ssa_build_binary_ovf = external "c"/"ssa_build_binary_ovf"
+    fun builder: opt ptr 'C SsaBuilder, opcode: SsaOpcode, ty: SsaType, a: U32, b: U32 -> SsaOvfPair
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return SsaOvfPair{}
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            p = bp.binaryOvf (op/Opcode opcode) (tgt/Type ty) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)
+            SsaOvfPair{ .val = p.val.raw (), .overflow = p.overflow.raw () }
+        res orelse SsaOvfPair{}
+
+;;; Emits an integer comparison (`icmp`) producing an `i8` boolean `ValueId`.
+public ssa_build_icmp = external "c"/"ssa_build_icmp"
+    fun builder: opt ptr 'C SsaBuilder, cond: SsaIcmp, a: U32, b: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.icmp (op/IcmpCond cond) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a floating-point comparison (`fcmp`) producing an `i8` boolean `ValueId`.
+public ssa_build_fcmp = external "c"/"ssa_build_fcmp"
+    fun builder: opt ptr 'C SsaBuilder, cond: SsaFcmp, a: U32, b: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.fcmp (op/FcmpCond cond) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a conditional select (`select`) and returns its `ValueId`.
+public ssa_build_select = external "c"/"ssa_build_select"
+    fun builder: opt ptr 'C SsaBuilder, ty: SsaType, cond: U32, t_val: U32, f_val: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.select (tgt/Type ty) (ids/ValueId.fromRaw cond) (ids/ValueId.fromRaw t_val) (ids/ValueId.fromRaw f_val)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits `slot_addr` producing the `ptr` address of stack slot `slot_id + byte_off`.
+public ssa_build_slot_addr = external "c"/"ssa_build_slot_addr"
+    fun builder: opt ptr 'C SsaBuilder, slot_id: U32, byte_off: U64 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.slotAddr (ids/SlotId.fromRaw slot_id) byte_off).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits `sym_addr` producing the `ptr` address of module symbol `sym_id`.
+public ssa_build_sym_addr = external "c"/"ssa_build_sym_addr"
+    fun builder: opt ptr 'C SsaBuilder, sym_id: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.symAddr (ids/SymId.fromRaw sym_id)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a memory load (`load`) of type `ty` from `addr + byte_off` and returns its `ValueId`.
+public ssa_build_load = external "c"/"ssa_build_load"
+    fun builder: opt ptr 'C SsaBuilder, ty: SsaType, addr: U32, byte_off: I64, align: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            (bp.load (tgt/Type ty) (ids/ValueId.fromRaw addr) byte_off align).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a memory store (`store`) of `val_id` to `addr + byte_off`.
+public ssa_build_store = external "c"/"ssa_build_store"
+    fun builder: opt ptr 'C SsaBuilder, addr: U32, val_id: U32, byte_off: I64, align: U32 -> Bool
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return false
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            _ = bp.store (ids/ValueId.fromRaw addr) (ids/ValueId.fromRaw val_id) byte_off align
+            true
+        res orelse false
+
+;;; Emits a direct call (`call`) to `callee_sym` and returns its result `ValueId` (`0xFFFFFFFF` for void).
+public ssa_build_call = external "c"/"ssa_build_call"
+    fun
+        builder: opt ptr 'C SsaBuilder
+        ret_ty: SsaType
+        callee_sym: U32
+        args: opt ptr 'CIn buffer U32
+        args_len: USize
+    -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        av = valSliceIn args args_len
+        res = runCAlloc. fun ().
+            (bp.call (tgt/Type ret_ty) (ids/SymId.fromRaw callee_sym) av).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits an unconditional branch (`jmp`) to `target_block` with block arguments.
+public ssa_build_jmp = external "c"/"ssa_build_jmp"
+    fun
+        builder: opt ptr 'C SsaBuilder
+        target_block: U32
+        args: opt ptr 'CIn buffer U32
+        args_len: USize
+    -> Bool with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return false
+        bp = castBld raw
+        av = valSliceIn args args_len
+        res = runCAlloc. fun ().
+            _ = bp.jmp (ids/BlockId.fromRaw target_block) av
+            true
+        res orelse false
+
+;;; Emits a conditional branch (`br_if`) with separate argument slices for `then_block` and `else_block`.
+public ssa_build_br_if = external "c"/"ssa_build_br_if"
+    fun
+        builder: opt ptr 'C SsaBuilder
+        cond: U32
+        then_block: U32
+        then_args: opt ptr 'CIn buffer U32
+        then_len: USize
+        else_block: U32
+        else_args: opt ptr 'CIn buffer U32
+        else_len: USize
+    -> Bool with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return false
+        bp = castBld raw
+        ta = valSliceIn then_args then_len
+        ea = valSliceIn else_args else_len
+        res = runCAlloc. fun ().
+            _ = bp.brIf (ids/ValueId.fromRaw cond) (ids/BlockId.fromRaw then_block) ta (ids/BlockId.fromRaw else_block) ea
+            true
+        res orelse false
+
+;;; Emits a jump table (`br_table`) dispatching on `index` with `default_block` and `targets[0..targets_len]`.
+public ssa_build_br_table = external "c"/"ssa_build_br_table"
+    fun
+        builder: opt ptr 'C SsaBuilder
+        index: U32
+        default_block: U32
+        targets: opt ptr 'CIn buffer U32
+        targets_len: USize
+    -> Bool with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return false
+        bp = castBld raw
+        ts = blkSliceIn targets targets_len
+        res = runCAlloc. fun ().
+            jtid = bp.fn_ptr.addJumpTable (ids/BlockId.fromRaw default_block) ts
+            _ = bp.brTable (ids/ValueId.fromRaw index) jtid
+            true
+        res orelse false
+
+;;; Emits a return terminator (`ret`). Pass `has_val = false` for void functions.
+public ssa_build_ret = external "c"/"ssa_build_ret"
+    fun builder: opt ptr 'C SsaBuilder, has_val: Bool, val_id: U32 -> Bool
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return false
+        bp = castBld raw
+        v_opt : opt ids/ValueId = if has_val. ids/ValueId.fromRaw val_id else null
+        res = runCAlloc. fun ().
+            _ = bp.ret v_opt
+            true
+        res orelse false
+
+;;; Emits a hardware trap terminator (`trap`).
+public ssa_build_trap = external "c"/"ssa_build_trap"
+    fun builder: opt ptr 'C SsaBuilder, code: U32 -> Bool
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return false
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            _ = bp.trapInst code
+            true
+        res orelse false
+
+;;; Emits an `unreachable` terminator.
+public ssa_build_unreachable = external "c"/"ssa_build_unreachable"
+    fun builder: opt ptr 'C SsaBuilder -> Bool
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return false
+        bp = castBld raw
+        res = runCAlloc. fun ().
+            _ = bp.unreachableInst ()
+            true
+        res orelse false
+
+;;; Returns the raw byte pointer of an `SsaBuffer*` (read-only), or NULL if `buf` is NULL.
+public ssa_buffer_ptr = external "c"/"ssa_buffer_ptr"
+    fun buf: opt ptr 'CIn SsaBuffer -> opt ptr 'CIn buffer U8 with [/mem/Read 'CIn, /mem/Read 'C].
+        raw = buf orelse return null
+        bp = castBuf raw
+        sl = bp.bytes.slice ()
+        if sl.len == 0. null else /unsafe/eraseAction (/refl/bitCast (opt ptr 'CIn buffer U8) sl.ptr)
+
+;;; Returns the NUL-terminated C string pointer of a text `SsaBuffer*`, or `""` if `buf` is NULL.
+public ssa_buffer_cstr = external "c"/"ssa_buffer_cstr"
+    fun buf: opt ptr 'CIn SsaBuffer -> opt ptr 'CIn buffer [/attr/sentinel 0] U8 with [
+        /mem/Read 'CIn
+        /mem/Read 'C
+    ].
+        raw = buf orelse return null
+        bp = castBuf raw
+        sl = bp.bytes.slice ()
+        if sl.len == 0. null else /unsafe/eraseAction (/refl/bitCast (opt ptr 'CIn buffer [/attr/sentinel 0] U8) sl.ptr)
+
+;;; Returns the logical byte length of `buf` (excluding the trailing NUL terminator).
+public ssa_buffer_len = external "c"/"ssa_buffer_len"
+    fun buf: opt ptr 'CIn SsaBuffer -> USize with [/mem/Read 'CIn].
+        raw = buf orelse return 0
+        bp = castBuf raw
+        bp.logical_len
+
+;;; Frees an `SsaBuffer*` returned by `ssa_module_format` or object compilation APIs.
+public ssa_buffer_free = external "c"/"ssa_buffer_free"
+    fun buf: opt ptr 'C SsaBuffer -> () with [/mem/ReadWrite 'C, /host/Interop].
+        when buf is val raw.
+            bp = castBuf raw
+            _ = runCAlloc. fun ().
+                bp.bytes.deinit ()
+                /mem/destroy bp
+                ()

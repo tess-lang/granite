@@ -1,0 +1,165 @@
+;;; Freestanding unit tests for `aarch64` (Linux AAPCS64 & macOS Darwin) code generation via `/isa/aarch64`,
+;;; ELF64 `EM_AARCH64` object emission, and Mach-O 64 (`MH_OBJECT`) emission (`native` & `wasm32`).
+
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile
+
+private test_heap = shared (array 1048576 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        t/expect. fl.initSlice test_heap[0 ..< 1048576]
+        fl.run body
+
+private readU32Le = fun bs: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    U32 bs[off] bor (U32 bs[off + 1] bshl 8) bor (U32 bs[off + 2] bshl 16) bor (U32 bs[off + 3] bshl 24)
+
+private buildArm64Sample = fun R: Region, target: tgt/Target -> m/Module R
+    with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        mod = local (m/Module R).init target
+        unwind defer mod.deinit ()
+        cc = tgt/defaultCallConv target
+
+        ext_fn = mod.declareSymbol "ext_sink" .func .import false
+        tls_init = local [U8 1, 0, 0, 0, 0, 0, 0, 0]
+        _ = mod.addDataBytes "tls_var" .internal .tdata 8 (@tls_init)[0 ..< 8] (/mem/emptySlice R m/DataReloc)
+        tls_sym = (mod.lookupSymbol "tls_var") orelse /ctrl/fail 'MissingSym "tls_var missing"
+
+        fid = mod.addFunc "arm_kernel" .export cc
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder R).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .f64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .ptr }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+
+        entry = b.createBlock ()
+        hdr = b.createBlock ()
+        body = b.createBlock ()
+        done = b.createBlock ()
+
+        n = b.addBlockParam entry .i64
+        fv = b.addBlockParam entry .f64
+        p = b.addBlockParam entry .ptr
+        i_p = b.addBlockParam hdr .i64
+        acc_p = b.addBlockParam hdr .i64
+        empty = /mem/emptySlice R ids/ValueId
+
+        b.switchTo entry
+        z = b.iconst .i64 0
+        one = b.iconst .i64 1
+        _ = b.atomicRmw .i64 .add p one .seq_cst
+        _ = b.fence .seq_cst
+        when target.os == .linux.
+            _ = b.tlsAddr tls_sym
+        sq = b.unary .fsqrt .f64 fv
+        fi = b.unary .fptosi .i64 sq
+        a0 = local [z, fi]
+        _ = b.jmp hdr (@a0)[0 ..< 2]
+
+        b.switchTo hdr
+        c = b.icmp .slt i_p n
+        _ = b.brIf c body empty done empty
+
+        b.switchTo body
+        ov = b.binaryOvf .sadd_ovf .i64 acc_p i_p
+        pc = b.unary .popcnt .i64 ov.val
+        na = b.binary .add .i64 ov.val pc
+        ni = b.binary .add .i64 i_p one
+        a1 = local [ni, na]
+        _ = b.jmp hdr (@a1)[0 ..< 2]
+
+        b.switchTo done
+        ca = local [acc_p]
+        r = b.call .i64 ext_fn (@ca)[0 ..< 1]
+        _ = b.ret r
+        mod
+
+test aarch64_elf64_emit_disasm_and_determinism = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
+        m1 = local buildArm64Sample 'Shared target
+        defer m1.deinit ()
+        c1 = local comp/compileModule 'Shared @m1 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
+        defer c1.deinit ()
+        t/expect. c1.isOk ()
+
+        bs = c1.obj_bytes.slice ()
+        ;; ELF64 magic, ELFCLASS64 (2), ET_REL (1), EM_AARCH64 (183).
+        t/expect. bs.len >= 64
+        t/expectEqual (U8 0x7F) bs[0]
+        t/expectEqual (U8 'E') bs[1]
+        t/expectEqual (U8 'L') bs[2]
+        t/expectEqual (U8 'F') bs[3]
+        t/expectEqual (U8 2) bs[4]
+        t/expectEqual (U8 1) bs[16]
+        t/expectEqual (U8 183) bs[18]
+        t/expect. /str/contains (c1.disasm.slice ()) "arm_kernel:"
+        t/expect. /str/contains (c1.disasm.slice ()) "stp x29, x30"
+        t/expect. /str/contains (c1.disasm.slice ()) "ret"
+
+        m2 = local buildArm64Sample 'Shared target
+        defer m2.deinit ()
+        c2 = local comp/compileModule 'Shared @m2 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+        defer c2.deinit ()
+        t/expect. c2.isOk ()
+        t/expect. /mem/eql (c1.obj_bytes.slice ()) (c2.obj_bytes.slice ())
+
+test aarch64_macho64_emit_and_header = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
+        m1 = local buildArm64Sample 'Shared target
+        defer m1.deinit ()
+        c1 = local comp/compileModule 'Shared @m1 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
+        defer c1.deinit ()
+        t/expect. c1.isOk ()
+
+        bs = c1.obj_bytes.slice ()
+        ;; Mach-O 64 magic `0xFEEDFACF`, CPU_TYPE_ARM64 `0x0100000C`, MH_OBJECT `1`, 4 load commands.
+        t/expect. bs.len >= 128
+        t/expectEqual (U32 0xFEEDFACF) (readU32Le bs 0)
+        t/expectEqual (U32 0x0100000C) (readU32Le bs 4)
+        t/expectEqual (U32 1) (readU32Le bs 12)
+        t/expectEqual (U32 4) (readU32Le bs 16)
+        ;; Leading underscore Darwin symbol prefix in string table.
+        t/expect. /str/contains bs "_arm_kernel"
+        t/expect. /str/contains bs "_ext_sink"
+
+test x86_64_macho64_emit_and_header = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .x86_64, .os = .macos, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+        fid = mod.addFunc "mac_add" .export .sysv_x64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+        e = b.createBlock ()
+        x = b.addBlockParam e .i64
+        y = b.addBlockParam e .i64
+        b.switchTo e
+        _ = b.ret (b.binary .add .i64 x y)
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        bs = co.obj_bytes.slice ()
+        t/expectEqual (U32 0xFEEDFACF) (readU32Le bs 0)
+        t/expectEqual (U32 0x01000007) (readU32Le bs 4)
+        t/expectEqual (U32 1) (readU32Le bs 12)
+        t/expect. /str/contains bs "_mac_add"

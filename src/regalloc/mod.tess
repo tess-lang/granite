@@ -1,0 +1,4 @@
+;;; Register allocation module namespace.
+
+public vreg = ~/regalloc/vreg
+public braun_hack = ~/regalloc/braun_hack

@@ -1,0 +1,113 @@
+;;; AAPCS64 (Linux) and Darwin AAPCS64 (macOS) `aarch64` ABI configuration,
+;;; register mapping helpers, and HFA / composite aggregate classification.
+
+a64 = /isa/aarch64/mod
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+vr = ~/regalloc/vreg
+
+;;; Reserved intra-procedure scratch GPRs (`x16`, `x17`) and FPRs (`v30`, `v31`).
+public scratch_gpr0 : U8 = 16
+public scratch_gpr1 : U8 = 17
+public scratch_fpr0 : U8 = 30
+public scratch_fpr1 : U8 = 31
+
+;;; Returns the `i`-th AAPCS64 callee-saved GPR index (`x19..x28`, 10 regs).
+public calleeGpr = fun i: USize -> U8.
+    /instr/castWrap U8 (19 + i)
+
+;;; Returns the `i`-th AAPCS64 callee-saved FPR index (`v8..v15`, 8 regs).
+public calleeFpr = fun i: USize -> U8.
+    /instr/castWrap U8 (8 + i)
+
+;;; Returns the Braun-Hack `RegBankConfig` for `aarch64` (AAPCS64 / Darwin AAPCS64).
+;;; Reserves `x16`/`x17` (scratch), `x18` (platform register on Darwin/Windows), `x29` (FP), `x30` (LR), `sp`.
+public aarch64RegBankConfig = fun () -> vr/RegBankConfig.
+    vr/RegBankConfig{
+        ;; Caller-saved GPRs: x0..x15 (bits 0..15)
+        .gpr_caller_mask = 0xFFFF
+        ;; Callee-saved GPRs: x19..x28 (bits 19..28)
+        .gpr_callee_mask = (U64 0x3FF) bshl 19
+        ;; Caller-saved FPRs: v0..v7 (bits 0..7) and v16..v29 (bits 16..29); v30..v31 scratch
+        .fpr_caller_mask = 0xFF bor ((U64 0x3FFF) bshl 16)
+        ;; Callee-saved FPRs: v8..v15 (bits 8..15)
+        .fpr_callee_mask = (U64 0xFF) bshl 8
+        .gpr_scratch0 = scratch_gpr0
+        .gpr_scratch1 = scratch_gpr1
+        .fpr_scratch0 = scratch_fpr0
+        .fpr_scratch1 = scratch_fpr1
+        .gpr_ret_reg = 0
+        .fpr_ret_reg = 0
+        .arg_gpr_count = 8
+        .arg_fpr_count = 8
+        .arg_gpr_regs = [0, 1, 2, 3, 4, 5, 6, 7]
+        .arg_fpr_regs = [0, 1, 2, 3, 4, 5, 6, 7]
+        .two_address_alu = false
+    }
+
+;;; Maps a hardware GPR index (`0..30`) to its 64-bit `xN` `Reg`.
+public xReg = fun idx: U8 -> a64/Reg.
+    a64/reg/gpReg true false idx
+
+;;; Maps a hardware GPR index (`0..30`) to its 32-bit `wN` `Reg`.
+public wReg = fun idx: U8 -> a64/Reg.
+    a64/reg/gpReg false false idx
+
+;;; Maps a hardware GPR index (`0..30`) and SSA `Type` to `xN` (`i64`/`ptr`) or `wN` (`i8`/`i16`/`i32`).
+public gpForType = fun idx: U8, ty: tgt/Type -> a64/Reg.
+    a64/reg/gpReg (ty == .i64 or ty == .ptr) false idx
+
+;;; Maps a hardware FP index (`0..31`) and SSA `Type` to `sN`, `dN`, or `qN`.
+public fpForType = fun idx: U8, ty: tgt/Type -> a64/Reg.
+    w : U16 = match ty.
+        .f32 => 32
+        .v128 => 128
+        _ => 64
+    a64/reg/fpReg w idx
+
+;;; AAPCS64 composite aggregate passing classification.
+public AapcsAggClass = enum [/attr/backing U8] {
+    .empty = 0
+    .gpr_direct = 1
+    .hfa_f32 = 2
+    .hfa_f64 = 3
+    .indirect_x8 = 4
+}
+
+;;; Classification result for an `AggLayout` under AAPCS64 / Darwin AAPCS64.
+public AapcsAggInfo = struct {
+    .cls: AapcsAggClass = .empty
+    .reg_count: U8 = 0
+}
+
+;;; Classifies an aggregate `AggLayout` (`aid`) under AAPCS64 rules (HFAs up to 4 floats, composites <= 16B).
+public classifyAgg = fun mod: ptr $Rm (m/Module $R), aid: ids/AggId -> AapcsAggInfo
+    with [/mem/Read Rm, /mem/Read R].
+        al = mod.aggs[aid.toUSize ()]
+        when al.size == 0. return AapcsAggInfo{}
+        fs = mod.aggFields aid
+
+        ;; Check Homogeneous Floating-Point Aggregate (1..4 fields all `f32` or all `f64`).
+        when fs.len >= 1 and fs.len <= 4.
+            first_ty = fs[0].ty
+            when first_ty == .f32 or first_ty == .f64.
+                all_same = local true
+                elem_sz = tgt/typeByteSize first_ty
+                fi = local USize 0
+                while fi < fs.len.
+                    when fs[fi].ty != first_ty or fs[fi].byte_off != /instr/castWrap U32 fi * elem_sz.
+                        all_same <- false
+                        break
+                    fi <- fi + 1
+                when all_same and al.size == /instr/castWrap U32 fs.len * elem_sz.
+                    return AapcsAggInfo{
+                        .cls = if first_ty == .f32. .hfa_f32 else .hfa_f64
+                        .reg_count = /instr/castWrap U8 fs.len
+                    }
+
+        when al.size <= 16.
+            n_regs : U8 = if al.size > 8. 2 else 1
+            return AapcsAggInfo{ .cls = .gpr_direct, .reg_count = n_regs }
+
+        AapcsAggInfo{ .cls = .indirect_x8, .reg_count = 0 }

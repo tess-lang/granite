@@ -1,0 +1,6 @@
+;;; `x86_64` backend module namespace.
+
+public abi_sysv = ~/arch/x86_64/abi_sysv
+public abi_win64 = ~/arch/x86_64/abi_win64
+public agg_abi = ~/arch/x86_64/agg_abi
+public emit = ~/arch/x86_64/emit

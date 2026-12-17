@@ -1,0 +1,49 @@
+;;; Strongly-typed 32-bit index handles for SSA IR entities.
+
+private invalid_raw : U32 = 0xFFFFFFFF
+
+private makeId = fun () -> Type.
+    newtype U32 with
+        use /ops/Eq.derive Self
+        invalid = Self invalid_raw
+        fromUSize = fun i: USize -> Self. Self (/instr/castWrap U32 i)
+        fromRaw = fun r: U32 -> Self. Self r
+        raw = fun self: Self -> U32. U32 self
+        toUSize = fun self: Self -> USize. USize (U32 self)
+        isValid = fun self: Self -> Bool. U32 self != invalid_raw
+
+;;; Handle to an interned UTF-8 string in `Module.strings`.
+public StrId = makeId ()
+
+;;; Handle to a module-level symbol (`FuncId` or `DataId` or external import).
+public SymId = makeId ()
+
+;;; Handle to a defined function in `Module.funcs`.
+public FuncId = makeId ()
+
+;;; Handle to a static data object in `Module.data`.
+public DataId = makeId ()
+
+;;; Handle to an aggregate ABI layout in `Module.aggs`.
+public AggId = makeId ()
+
+;;; Handle to a source file path entry in `Module.source_files`.
+public FileId = makeId ()
+
+;;; Handle to a basic block inside a `Function`.
+public BlockId = makeId ()
+
+;;; Handle to an instruction inside a `Function`.
+public InstId = makeId ()
+
+;;; Handle to an SSA value (instruction result or block parameter) inside a `Function`.
+public ValueId = makeId ()
+
+;;; Handle to a function-local stack slot inside a `Function`.
+public SlotId = makeId ()
+
+;;; Handle to a switch jump table inside a `Function`.
+public JtId = makeId ()
+
+;;; Handle to a source-level debug variable inside a `Function`.
+public VarId = makeId ()

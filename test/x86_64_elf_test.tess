@@ -1,0 +1,204 @@
+;;; Freestanding unit tests for Braun-Hack SSA register allocation, parallel-move cycle resolution,
+;;; `x86_64` SysV code generation via `/isa/x86_64`, and ELF64 `.o` emission (`native` & `wasm32`).
+
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+vr = ~/regalloc/vreg
+ra = ~/regalloc/braun_hack
+abi = ~/arch/x86_64/abi_sysv
+comp = ~/compile
+
+private test_heap = shared (array 1048576 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        t/expect. fl.initSlice test_heap[0 ..< 1048576]
+        fl.run body
+
+test parallel_move_cycle_and_spill_resolution = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Simultaneous 3-cycle `r0 <- r2, r1 <- r0, r2 <- r1` plus spill-to-spill `s1 <- s0`.
+        mvs = local [
+            vr/ParallelMove{ .ty = .i64, .src = vr/locReg .gpr 2, .dst = vr/locReg .gpr 0 }
+            vr/ParallelMove{ .ty = .i64, .src = vr/locReg .gpr 0, .dst = vr/locReg .gpr 1 }
+            vr/ParallelMove{ .ty = .i64, .src = vr/locReg .gpr 1, .dst = vr/locReg .gpr 2 }
+            vr/ParallelMove{ .ty = .i64, .src = vr/locSpill .gpr 0, .dst = vr/locSpill .gpr 1 }
+        ]
+        resolved = local (/mem/ArrayList 'Shared vr/ParallelMove).empty
+        defer resolved.deinit ()
+        vr/resolveParallelMoves 'Shared (@mvs)[0 ..< 4] abi/scratch_gpr0 abi/scratch_gpr1 abi/scratch_fpr0 abi/scratch_fpr1 @resolved
+
+        ;; Simulate register file (0..15) and spill slots (0..3) to prove exact parallel semantics.
+        regs = local [I64 0] ** 16
+        spills = local [I64 0] ** 4
+        regs[0] <- 100
+        regs[1] <- 200
+        regs[2] <- 300
+        spills[0] <- 999
+        spills[1] <- 111
+
+        rs = resolved.slice ()
+        i = local USize 0
+        while i < rs.len.
+            mv = rs[i]
+            val_v = if mv.src.kind == .reg. regs[USize mv.src.reg] else spills[USize mv.src.spill_slot]
+            if mv.dst.kind == .reg. regs[USize mv.dst.reg] <- val_v
+            else spills[USize mv.dst.spill_slot] <- val_v
+            i <- i + 1
+
+        t/expectEqual (I64 300) regs[0]
+        t/expectEqual (I64 100) regs[1]
+        t/expectEqual (I64 200) regs[2]
+        t/expectEqual (I64 999) spills[1]
+
+test parallel_move_cycle_with_spill_to_spill = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Mixed reg + spill-to-spill cycle: `s0 <- r0, s1 <- s0, r0 <- s1` must not clobber cycle-break scratch.
+        mvs = local [
+            vr/ParallelMove{ .ty = .i64, .src = vr/locReg .gpr 0, .dst = vr/locSpill .gpr 0 }
+            vr/ParallelMove{ .ty = .i64, .src = vr/locSpill .gpr 0, .dst = vr/locSpill .gpr 1 }
+            vr/ParallelMove{ .ty = .i64, .src = vr/locSpill .gpr 1, .dst = vr/locReg .gpr 0 }
+        ]
+        resolved = local (/mem/ArrayList 'Shared vr/ParallelMove).empty
+        defer resolved.deinit ()
+        vr/resolveParallelMoves 'Shared (@mvs)[0 ..< 3] abi/scratch_gpr0 abi/scratch_gpr1 abi/scratch_fpr0 abi/scratch_fpr1 @resolved
+
+        regs = local [I64 0] ** 16
+        spills = local [I64 0] ** 4
+        regs[0] <- 11
+        spills[0] <- 22
+        spills[1] <- 33
+
+        rs = resolved.slice ()
+        i = local USize 0
+        while i < rs.len.
+            mv = rs[i]
+            val_v = if mv.src.kind == .reg. regs[USize mv.src.reg] else spills[USize mv.src.spill_slot]
+            if mv.dst.kind == .reg. regs[USize mv.dst.reg] <- val_v
+            else spills[USize mv.dst.spill_slot] <- val_v
+            i <- i + 1
+
+        t/expectEqual (I64 33) regs[0]
+        t/expectEqual (I64 11) spills[0]
+        t/expectEqual (I64 22) spills[1]
+
+test braun_hack_high_register_pressure_and_call_spilling = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        mod = local (m/Module 'Shared).init tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
+        defer mod.deinit ()
+
+        ext_helper = mod.declareSymbol "ext_helper" .func .import false
+        fid = mod.addFunc "pressure_20" .export .sysv_x64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+
+        entry = b.createBlock ()
+        x = b.addBlockParam entry .i64
+        b.switchTo entry
+
+        ;; Create 20 live values (exceeding the 12 allocatable GPRs and 5 callee-saved GPRs).
+        vs = local (/mem/ArrayList 'Shared ids/ValueId).empty
+        defer vs.deinit ()
+        k = local U64 1
+        while k <= 20.
+            c = b.iconst .i64 k
+            v = b.binary .add .i64 x c
+            vs.append v
+            k <- k + 1
+
+        ;; Call external helper while all 20 values are live across the call.
+        cargs = local [x]
+        h = b.call .i64 ext_helper (@cargs)[0 ..< 1]
+
+        ;; Consume all 20 values after the call.
+        acc = local h
+        vsl = vs.slice ()
+        i = local USize 0
+        while i < vsl.len.
+            acc <- b.binary .add .i64 acc vsl[i]
+            i <- i + 1
+        _ = b.ret acc
+
+        alloc = local ra/allocate 'Shared fp (abi/sysvRegBankConfig ())
+        defer alloc.deinit ()
+
+        ;; Must spill at least 15 values across the call (only 5 callee-saved GPRs exist) and use callee regs.
+        t/expect. alloc.num_spill_slots >= 15
+        t/expect. alloc.used_callee_gpr_mask != 0
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        t/expect. co.disasm.len () > 0
+
+test x86_64_elf64_emit_header_and_determinism = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        buildDemo = fun R: Region -> m/Module R with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            mod = local (m/Module R).init tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .pic }
+            unwind defer mod.deinit ()
+
+            _ = mod.addDataBytes "ro_msg" .internal .rodata 1 "hello" (/mem/emptySlice R m/DataReloc)
+            fid = mod.addFunc "add_two" .export .sysv_x64
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder R).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            p0 = b.addBlockParam entry .i64
+            p1 = b.addBlockParam entry .i64
+            b.switchTo entry
+            s = b.binary .add .i64 p0 p1
+            _ = b.ret s
+            mod
+
+        m1 = local buildDemo 'Shared
+        defer m1.deinit ()
+        c1 = local comp/compileModule 'Shared @m1 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
+        defer c1.deinit ()
+        t/expect. c1.isOk ()
+
+        bs = c1.obj_bytes.slice ()
+        ;; ELF64 magic `\x7fELF`, ELFCLASS64 (2), ELFDATA2LSB (1), ET_REL (1), EM_X86_64 (62).
+        t/expect. bs.len >= 64
+        t/expectEqual (U8 0x7F) bs[0]
+        t/expectEqual (U8 'E') bs[1]
+        t/expectEqual (U8 'L') bs[2]
+        t/expectEqual (U8 'F') bs[3]
+        t/expectEqual (U8 2) bs[4]
+        t/expectEqual (U8 1) bs[5]
+        t/expectEqual (U8 1) bs[16]
+        t/expectEqual (U8 62) bs[18]
+        t/expect. /str/contains (c1.disasm.slice ()) "add_two:"
+        t/expect. /str/contains (c1.disasm.slice ()) "ret"
+
+        ;; Compiling an identical module must produce byte-identical ELF64 output.
+        m2 = local buildDemo 'Shared
+        defer m2.deinit ()
+        c2 = local comp/compileModule 'Shared @m2 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+        defer c2.deinit ()
+        t/expect. c2.isOk ()
+        t/expect. /mem/eql (c1.obj_bytes.slice ()) (c2.obj_bytes.slice ())

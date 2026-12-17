@@ -1,0 +1,246 @@
+;;; Target-neutral relocatable object file representation (`ObjFile`, `ObjSection`, `ObjSym`, `ObjReloc`).
+
+tgt = ~/target
+op = ~/ir/op
+
+;;; Section classification for object file emission (ELF64, Mach-O 64, COFF/PE64).
+public SectionKind = enum [/attr/backing U8] {
+    .text = 0
+    .rodata = 1
+    .data = 2
+    .bss = 3
+    .tdata = 4
+    .tbss = 5
+    .eh_frame = 6
+    .pdata = 7
+    .xdata = 8
+    .custom_ro = 9
+    .custom_rw = 10
+}
+
+;;; Target-neutral object relocation kind mapped to ELF64 / Mach-O / COFF codes during emission.
+public ObjRelocKind = enum [/attr/backing U8] {
+    .abs64 = 0
+    .pc32 = 1
+    .plt32 = 2
+    .gotpcrel = 3
+    .tpoff32 = 4
+    .gottpoff = 5
+    ;; AArch64 relocations
+    .arm64_call26 = 6
+    .arm64_jump26 = 7
+    .arm64_adr_prel_pg_hi21 = 8
+    .arm64_add_abs_lo12_nc = 9
+    .arm64_adr_got_page = 10
+    .arm64_ld64_got_lo12_nc = 11
+    .arm64_tlsle_hi12 = 12
+    .arm64_tlsle_lo12 = 13
+    ;; Win64 / COFF relocations
+    .coff_rel32 = 14
+    .coff_addr32nb = 15
+    .coff_secrel = 16
+}
+
+;;; Object relocation referencing an `ObjSym` by index inside `ObjFile.syms`.
+public ObjReloc = struct {
+    .offset: U64 = 0
+    .sym_idx: U32 = 0
+    .addend: I64 = 0
+    .kind: ObjRelocKind = .abs64
+}
+
+;;; Object symbol entry.
+public ObjSym = struct {
+    .name_start: U32 = 0
+    .name_len: U32 = 0
+    .kind: op/SymKind = .func
+    .linkage: op/Linkage = .internal
+    .is_tls: Bool = false
+    .sec_idx: U32 = 0xFFFFFFFF
+    .offset: U64 = 0
+    .size: U64 = 0
+}
+
+;;; Object section owning emitted bytes (or zero-fill length for `.bss`/`.tbss`) and relocations.
+public ObjSection = fun R: Region -> Type.
+    newtype struct {
+        .name_start: U32 = 0
+        .name_len: U32 = 0
+        .kind: SectionKind = .text
+        .align: U32 = 1
+        .bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .zero_len: U64 = 0
+        .relocs: /mem/ArrayList R ObjReloc = (/mem/ArrayList R ObjReloc).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.bytes.deinit ()
+            self.relocs.deinit ()
+
+        size = fun self: ptr $R2 Self -> U64 with [/mem/Read R2].
+            if self.kind == .bss or self.kind == .tbss. self.zero_len else U64 (self.bytes.len ())
+
+        alignTo = fun self: ptr $R2 Self, alignment: U32, fill_byte: U8 -> U64
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                al = U64 (if alignment == 0. U32 1 else alignment)
+                when alignment > self.align. self.align <- alignment
+                when self.kind == .bss or self.kind == .tbss.
+                    rem = self.zero_len % al
+                    when rem != 0. self.zero_len <- self.zero_len + (al - rem)
+                    return self.zero_len
+                cur = U64 (self.bytes.len ())
+                rem = cur % al
+                when rem != 0.
+                    pad = al - rem
+                    i = local U64 0
+                    while i < pad.
+                        self.bytes.append fill_byte
+                        i <- i + 1
+                U64 (self.bytes.len ())
+
+;;; Target-neutral relocatable object file assembled by a backend before container serialization.
+public ObjFile = fun R: Region -> Type.
+    newtype struct {
+        .target: tgt/Target = tgt/Target{}
+        .names: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .sections: /mem/ArrayList R (ObjSection R) = (/mem/ArrayList R (ObjSection R)).empty
+        .syms: /mem/ArrayList R ObjSym = (/mem/ArrayList R ObjSym).empty
+    } with
+        init = fun target: tgt/Target -> Self.
+            Self{ .target = target }
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            ss = self.sections.slice ()
+            i = local USize 0
+            while i < ss.len.
+                ss[i].deinit ()
+                i <- i + 1
+            self.sections.deinit ()
+            self.names.deinit ()
+            self.syms.deinit ()
+
+        internName = fun self: ptr $R2 Self, s: ptr $Rs slice U8 -> U32
+            with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                start = /instr/castWrap U32 (self.names.len ())
+                self.names.appendSlice s
+                start
+
+        getName = fun self: ptr $R2 Self, start: U32, len: U32 -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            s = USize start
+            e = s + USize len
+            (self.names.slice ())[s ..< e]
+
+        sectionName = fun self: ptr $R2 Self, sec_idx: U32 -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            sec = self.sections[USize sec_idx]
+            self.getName sec.name_start sec.name_len
+
+        symName = fun self: ptr $R2 Self, sym_idx: U32 -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            sym = self.syms[USize sym_idx]
+            self.getName sym.name_start sym.name_len
+
+        ;;; Finds an existing section by exact name or creates a new one.
+        getOrCreateSection = fun self: ptr $R2 Self, name: ptr $Rn slice U8, kind: SectionKind, align: U32 -> U32
+            with [/mem/Read Rn, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                i = local USize 0
+                while i < self.sections.len ().
+                    sec = self.sections[i]
+                    when /str/eql (self.getName sec.name_start sec.name_len) name.
+                        sp = self.sections.getPtr i catch unreachable
+                        when align > sp.align. sp.align <- align
+                        return /instr/castWrap U32 i
+                    i <- i + 1
+                idx = /instr/castWrap U32 (self.sections.len ())
+                ns = self.internName name
+                self.sections.append (ObjSection R){
+                    .name_start = ns
+                    .name_len = /instr/castWrap U32 name.len
+                    .kind = kind
+                    .align = if align == 0. U32 1 else align
+                }
+                idx
+
+        getSectionPtr = fun self: ptr $R2 Self, sec_idx: U32 -> ptr R (ObjSection R) with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            self.sections.getPtr (USize sec_idx) catch unreachable
+
+        ;;; Finds a symbol by name or adds a new undefined/imported symbol entry.
+        getOrAddSym = fun
+            self: ptr $R2 Self
+            name: ptr $Rn slice U8
+            kind: op/SymKind
+            linkage: op/Linkage
+            is_tls: Bool
+        -> U32 with [/mem/Read Rn, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            i = local USize 0
+            while i < self.syms.len ().
+                s = self.syms[i]
+                when /str/eql (self.getName s.name_start s.name_len) name.
+                    sp = self.syms.getPtr i catch unreachable
+                    when linkage != .import. sp.linkage <- linkage
+                    when is_tls. sp.is_tls <- true
+                    return /instr/castWrap U32 i
+                i <- i + 1
+            idx = /instr/castWrap U32 (self.syms.len ())
+            ns = self.internName name
+            self.syms.append ObjSym{
+                .name_start = ns
+                .name_len = /instr/castWrap U32 name.len
+                .kind = kind
+                .linkage = linkage
+                .is_tls = is_tls
+            }
+            idx
+
+        defineSym = fun self: ptr $R2 Self, sym_idx: U32, sec_idx: U32, offset: U64, size: U64 -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+                sp = self.syms.getPtr (USize sym_idx) catch unreachable
+                sp.sec_idx <- sec_idx
+                sp.offset <- offset
+                sp.size <- size
+
+;;; Appends a little-endian `U16` to `out`.
+public pushU16 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U16 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 (v band 0xFF))
+        out.append (/instr/castWrap U8 ((v bshr 8) band 0xFF))
+
+;;; Appends a little-endian `U32` to `out`.
+public pushU32 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 (v band 0xFF))
+        out.append (/instr/castWrap U8 ((v bshr 8) band 0xFF))
+        out.append (/instr/castWrap U8 ((v bshr 16) band 0xFF))
+        out.append (/instr/castWrap U8 ((v bshr 24) band 0xFF))
+
+;;; Appends a little-endian `U64` to `out`.
+public pushU64 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        pushU32 out (/instr/castWrap U32 (v band 0xFFFFFFFF))
+        pushU32 out (/instr/castWrap U32 (v bshr 32))
+
+;;; Patches a little-endian `U32` at byte offset `off` inside `buf`.
+public patchU32 = fun buf: ptr $Rb slice U8, off: USize, v: U32 -> () with [/mem/Write Rb].
+    buf[off] <- /instr/castWrap U8 (v band 0xFF)
+    buf[off + 1] <- /instr/castWrap U8 ((v bshr 8) band 0xFF)
+    buf[off + 2] <- /instr/castWrap U8 ((v bshr 16) band 0xFF)
+    buf[off + 3] <- /instr/castWrap U8 ((v bshr 24) band 0xFF)

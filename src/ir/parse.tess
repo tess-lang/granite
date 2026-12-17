@@ -1,0 +1,718 @@
+;;; Deterministic `.tssa` text parser for round-tripping `ssa/ir/format` output.
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+
+private Parser = fun R: Region, Rs: Region -> Type.
+    newtype struct {
+        .src: ptr Rs slice U8
+        .pos: USize = 0
+        .line: U32 = 1
+    } with
+        init = fun src: ptr Rs slice U8 -> Self. Self{ .src = src }
+
+        eof = fun self: ptr $R2 Self -> Bool with [/mem/Read R2, /mem/Read Rs].
+            self.pos >= self.src.len
+
+        peek = fun self: ptr $R2 Self -> U8 with [/mem/Read R2, /mem/Read Rs].
+            if self.pos < self.src.len. self.src[self.pos] else U8 0
+
+        skipWs = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Read Rs].
+            while self.pos < self.src.len.
+                b = self.src[self.pos]
+                if b == U8 ' ' or b == U8 '\t' or b == U8 '\r'.
+                    self.pos <- self.pos + 1
+                else if b == U8 ';'.
+                    while self.pos < self.src.len and self.src[self.pos] != U8 '\n'.
+                        self.pos <- self.pos + 1
+                else
+                    break
+
+        skipWsAndNewlines = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Read Rs].
+            while self.pos < self.src.len.
+                self.skipWs ()
+                when self.pos < self.src.len and self.src[self.pos] == U8 '\n'.
+                    self.pos <- self.pos + 1
+                    self.line <- self.line + 1
+                    continue
+                break
+
+        expectByte = fun self: ptr $R2 Self, want: U8 -> () with [
+            /mem/ReadWrite R2
+            /mem/Read Rs
+            /ctrl/Err
+        ].
+            self.skipWs ()
+            when self.pos >= self.src.len or self.src[self.pos] != want.
+                /ctrl/fail 'ParseError "unexpected character in .tssa input"
+            self.pos <- self.pos + 1
+
+        tryByte = fun self: ptr $R2 Self, want: U8 -> Bool with [/mem/ReadWrite R2, /mem/Read Rs].
+            self.skipWs ()
+            when self.pos < self.src.len and self.src[self.pos] == want.
+                self.pos <- self.pos + 1
+                return true
+            false
+
+        readWord = fun self: ptr $R2 Self -> ptr Rs slice U8 with [/mem/ReadWrite R2, /mem/Read Rs].
+            self.skipWs ()
+            start = self.pos
+            while self.pos < self.src.len.
+                b = self.src[self.pos]
+                ok = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == U8 '_' or b == U8 '.' or b == U8 '-' or b == U8 '$'
+                unless ok. break
+                self.pos <- self.pos + 1
+            self.src[start ..< self.pos]
+
+        readSym = fun self: ptr $R2 Self -> ptr Rs slice U8 with [
+            /mem/ReadWrite R2
+            /mem/Read Rs
+            /ctrl/Err
+        ].
+            self.expectByte (U8 '@')
+            start = self.pos
+            while self.pos < self.src.len.
+                b = self.src[self.pos]
+                when b == U8 ' ' or b == U8 '\t' or b == U8 '\r' or b == U8 '\n' or b == U8 '(' or b == U8 ')' or b == U8 ',' or b == U8 '{' or b == U8 '}' or b == U8 '[' or b == U8 ']'.
+                    break
+                self.pos <- self.pos + 1
+            when self.pos == start. /ctrl/fail 'ParseError "empty symbol name after @"
+            self.src[start ..< self.pos]
+
+        readQuoted = fun self: ptr $R2 Self, out: ptr $Ro (/mem/ArrayList R U8) -> ()
+            with [
+                /mem/ReadWrite R2
+                /mem/Read Rs
+                /mem/ReadWrite Ro
+                /mem/ReadWrite R
+                /mem/Alloc R
+                /ctrl/Err
+            ].
+                self.expectByte (U8 '"')
+                out.clear ()
+                while self.pos < self.src.len.
+                    b = self.src[self.pos]
+                    self.pos <- self.pos + 1
+                    when b == U8 '"'. return
+                    if b == U8 '\\' and self.pos < self.src.len.
+                        esc = self.src[self.pos]
+                        self.pos <- self.pos + 1
+                        if esc == U8 'n'. out.append (U8 '\n')
+                        else if esc == U8 'r'. out.append (U8 '\r')
+                        else if esc == U8 't'. out.append (U8 '\t')
+                        else out.append esc
+                    else
+                        out.append b
+                /ctrl/fail 'ParseError "unterminated string literal"
+
+        readI64 = fun self: ptr $R2 Self -> I64 with [/mem/ReadWrite R2, /mem/Read Rs, /ctrl/Err].
+            self.skipWs ()
+            sign = local false
+            if self.pos < self.src.len and self.src[self.pos] == U8 '+'.
+                self.pos <- self.pos + 1
+            else when self.pos < self.src.len and self.src[self.pos] == U8 '-'.
+                sign <- true
+                self.pos <- self.pos + 1
+            w = self.readWord ()
+            when w.len == 0. /ctrl/fail 'ParseError "expected integer literal"
+            u = if /str/startsWith w "0x" or /str/startsWith w "0X".
+                /str/parseHexU64 w[2 ..< w.len] catch /ctrl/fail 'ParseError "invalid hex integer"
+            else
+                /str/parseU64 w catch /ctrl/fail 'ParseError "invalid integer"
+            if sign. -(/refl/bitCast I64 u) else /refl/bitCast I64 u
+
+        readU64 = fun self: ptr $R2 Self -> U64 with [/mem/ReadWrite R2, /mem/Read Rs, /ctrl/Err].
+            self.skipWs ()
+            w = self.readWord ()
+            when w.len == 0. /ctrl/fail 'ParseError "expected unsigned integer"
+            if /str/startsWith w "0x" or /str/startsWith w "0X".
+                /str/parseHexU64 w[2 ..< w.len] catch /ctrl/fail 'ParseError "invalid hex unsigned integer"
+            else
+                /str/parseU64 w catch /ctrl/fail 'ParseError "invalid unsigned integer"
+
+private parsePrefixedU32 = fun w: ptr $Rs slice U8, pfx: ptr 'Constant slice U8 -> U32
+    with [/mem/Read Rs, /ctrl/Err].
+        unless /str/startsWith w pfx and w.len > pfx.len.
+            /ctrl/fail 'ParseError "expected prefixed numeric identifier"
+        u = /str/parseU64 w[pfx.len ..< w.len] catch /ctrl/fail 'ParseError "invalid numeric identifier"
+        /instr/castWrap U32 u
+
+private hexVal = fun b: U8 -> opt U8.
+    if b >= '0' and b <= '9'. b - U8 '0'
+    else if b >= 'a' and b <= 'f'. (b - U8 'a') + 10
+    else if b >= 'A' and b <= 'F'. (b - U8 'A') + 10
+    else null
+
+private mapBlock = fun
+    f: ptr $Rf (m/Function $R)
+    bmap: ptr $Rm (/mem/HashMap R U32 ids/BlockId)
+    num: U32
+-> ids/BlockId with [
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Rm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when bmap.get num is val bid. return bid
+    while f.blockCount () <= USize num.
+        _ = f.createBlock ()
+    bid = ids/BlockId.fromRaw num
+    bmap.put num bid
+    bid
+
+private parseBlockRef = fun
+    p: ptr $Rp (Parser $R $Rs)
+    f: ptr $Rf (m/Function R)
+    bmap: ptr $Rb (/mem/HashMap R U32 ids/BlockId)
+    vmap: ptr $Rv (/mem/HashMap R U32 ids/ValueId)
+    out_args: ptr $Ra (/mem/ArrayList R ids/ValueId)
+-> ids/BlockId with [
+    /mem/Read Rs
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rf
+    /mem/ReadWrite Rb
+    /mem/Read Rv
+    /mem/ReadWrite Ra
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    w = p.readWord ()
+    bnum = parsePrefixedU32 w "bb"
+    bid = mapBlock f bmap bnum
+    when p.tryByte (U8 '(').
+        unless p.tryByte (U8 ')').
+            while true.
+                vw = p.readWord ()
+                vn = parsePrefixedU32 vw "v"
+                vid = vmap.get vn orelse /ctrl/fail 'ParseError "unknown value in branch argument"
+                out_args.append vid
+                unless p.tryByte (U8 ','). break
+            p.expectByte (U8 ')')
+    bid
+
+private lookupVal = fun vmap: ptr $Rv (/mem/HashMap $R U32 ids/ValueId), w: ptr $Rs slice U8 -> ids/ValueId
+    with [/mem/Read Rv, /mem/Read R, /mem/Read Rs, /ctrl/Err].
+        vn = parsePrefixedU32 w "v"
+        vmap.get vn orelse /ctrl/fail 'ParseError "unknown SSA value reference"
+
+private parseFunc = fun
+    R: Region
+    p: ptr $Rp (Parser R $Rs)
+    mod: ptr $Rmod (m/Module R)
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    lk_w = p.readWord ()
+    lk = op/parseLinkage lk_w orelse /ctrl/fail 'ParseError "invalid function linkage"
+    sym_name = p.readSym ()
+
+    p.expectByte (U8 '(')
+    sig_param_tys = local (/mem/ArrayList R tgt/Type).empty
+    defer sig_param_tys.deinit ()
+    unless p.tryByte (U8 ')').
+        while true.
+            _ = p.readWord ()
+            p.expectByte (U8 ':')
+            tw = p.readWord ()
+            ty = tgt/parseTypeName tw orelse /ctrl/fail 'ParseError "invalid parameter type"
+            sig_param_tys.append ty
+            unless p.tryByte (U8 ','). break
+        p.expectByte (U8 ')')
+
+    p.expectByte (U8 '-')
+    p.expectByte (U8 '>')
+    ret_ty = tgt/parseTypeName (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid return type"
+    cc_kw = p.readWord ()
+    unless /str/eql cc_kw "cc". /ctrl/fail 'ParseError "expected cc keyword"
+    cc = tgt/parseCallConv (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid calling convention"
+
+    fid = mod.addFunc sym_name lk cc
+    f = mod.getFuncPtr fid
+    f.abi_ret <- tgt/AbiParam{ .ty = ret_ty }
+    spts = sig_param_tys.slice ()
+    spi = local USize 0
+    while spi < spts.len.
+        f.abi_params.append tgt/AbiParam{ .ty = spts[spi] }
+        spi <- spi + 1
+
+    p.expectByte (U8 '{')
+    bmap = local (/mem/HashMap R U32 ids/BlockId).empty
+    defer bmap.deinit ()
+    vmap = local (/mem/HashMap R U32 ids/ValueId).empty
+    defer vmap.deinit ()
+    smap = local (/mem/HashMap R U32 ids/SlotId).empty
+    defer smap.deinit ()
+    dmap = local (/mem/HashMap R U32 ids/VarId).empty
+    defer dmap.deinit ()
+    jmap = local (/mem/HashMap R U32 ids/JtId).empty
+    defer jmap.deinit ()
+    str_tmp = local (/mem/ArrayList R U8).empty
+    defer str_tmp.deinit ()
+
+    ;; Track first basic block header as entry block
+    cur_blk = local ids/BlockId.invalid
+    saw_entry = local false
+    while true.
+        p.skipWsAndNewlines ()
+        when p.tryByte (U8 '}'). break
+        when p.eof (). /ctrl/fail 'ParseError "unterminated function body"
+
+        w0 = p.readWord ()
+        when w0.len == 0. /ctrl/fail 'ParseError "expected declaration, block label, or instruction"
+
+        ;; Stack slot header: `ssN = slot SIZE align ALIGN ["name"]`
+        when /str/startsWith w0 "ss".
+            sn = parsePrefixedU32 w0 "ss"
+            p.expectByte (U8 '=')
+            kw = p.readWord ()
+            unless /str/eql kw "slot". /ctrl/fail 'ParseError "expected slot keyword"
+            sz = /instr/castWrap U32 (p.readU64 ())
+            al_kw = p.readWord ()
+            unless /str/eql al_kw "align". /ctrl/fail 'ParseError "expected align keyword"
+            al = /instr/castWrap U32 (p.readU64 ())
+            p.skipWs ()
+            nm = local ids/StrId.invalid
+            when p.peek () == U8 '"'.
+                p.readQuoted @str_tmp
+                nm <- mod.intern (str_tmp.slice ())
+            sid = f.addStackSlot sz al nm
+            smap.put sn sid
+            continue
+
+        ;; Debug variable header: `dvN = var "name" TY [param K]`
+        when /str/startsWith w0 "dv".
+            dn = parsePrefixedU32 w0 "dv"
+            p.expectByte (U8 '=')
+            kw = p.readWord ()
+            unless /str/eql kw "var". /ctrl/fail 'ParseError "expected var keyword"
+            p.readQuoted @str_tmp
+            nm = if str_tmp.len () > 0. mod.intern (str_tmp.slice ()) else ids/StrId.invalid
+            ty = tgt/parseTypeName (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid debug var type"
+            p.skipWs ()
+            is_p = local false
+            p_idx = local U16 0
+            when p.peek () == U8 'p'.
+                pk = p.readWord ()
+                when /str/eql pk "param".
+                    is_p <- true
+                    p_idx <- /instr/castWrap U16 (p.readU64 ())
+            vid = f.addDebugVar m/DebugVar{ .name = nm, .ty = ty, .is_param = is_p, .param_index = p_idx }
+            dmap.put dn vid
+            continue
+
+        ;; Jump table header: `jtN = jt default bbD [bb0, bb1, ...]`
+        when /str/startsWith w0 "jt".
+            jn = parsePrefixedU32 w0 "jt"
+            p.expectByte (U8 '=')
+            kw = p.readWord ()
+            unless /str/eql kw "jt". /ctrl/fail 'ParseError "expected jt keyword"
+            dk = p.readWord ()
+            unless /str/eql dk "default". /ctrl/fail 'ParseError "expected default keyword"
+            db = mapBlock f @bmap (parsePrefixedU32 (p.readWord ()) "bb")
+            p.expectByte (U8 '[')
+            ts = local (/mem/ArrayList R ids/BlockId).empty
+            defer ts.deinit ()
+            unless p.tryByte (U8 ']').
+                while true.
+                    tb = mapBlock f @bmap (parsePrefixedU32 (p.readWord ()) "bb")
+                    ts.append tb
+                    unless p.tryByte (U8 ','). break
+                p.expectByte (U8 ']')
+            jtid = f.addJumpTable db (ts.slice ())
+            jmap.put jn jtid
+            continue
+
+        ;; Basic block header: `bbN[(vK: ty, ...)]:`
+        when /str/startsWith w0 "bb".
+            bn = parsePrefixedU32 w0 "bb"
+            bid = mapBlock f @bmap bn
+            unless saw_entry.
+                f.entry <- bid
+                saw_entry <- true
+            when p.tryByte (U8 '(').
+                unless p.tryByte (U8 ')').
+                    while true.
+                        vn = parsePrefixedU32 (p.readWord ()) "v"
+                        p.expectByte (U8 ':')
+                        ty = tgt/parseTypeName (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid block param type"
+                        vid = f.addBlockParam bid ty
+                        vmap.put vn vid
+                        unless p.tryByte (U8 ','). break
+                    p.expectByte (U8 ')')
+            p.expectByte (U8 ':')
+            cur_blk <- bid
+            continue
+
+        unless cur_blk.isValid ().
+            /ctrl/fail 'ParseError "instruction appears before any basic block"
+
+        ;; Instruction: optional `vR: ty [, vR2: i8] =` prefix
+        has_res0 = local false
+        res0_num = local U32 0
+        res0_ty = local tgt/Type .void_ty
+        has_res1 = local false
+        res1_num = local U32 0
+        op_word = local w0
+
+        when /str/startsWith w0 "v" and w0.len > 1 and w0[1] >= '0' and w0[1] <= '9'.
+            has_res0 <- true
+            res0_num <- parsePrefixedU32 w0 "v"
+            p.expectByte (U8 ':')
+            res0_ty <- tgt/parseTypeName (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid result type"
+            when p.tryByte (U8 ',').
+                has_res1 <- true
+                res1_num <- parsePrefixedU32 (p.readWord ()) "v"
+                p.expectByte (U8 ':')
+                _ = p.readWord ()
+            p.expectByte (U8 '=')
+            op_word <- p.readWord ()
+
+        opc = op/parseOpcode op_word orelse /ctrl/fail 'ParseError "unknown SSA opcode"
+        proto = local m/Inst{ .op = opc, .ty = res0_ty }
+
+        match opc.
+            .iconst => do
+                iv = p.readI64 ()
+                proto.aux_u64 <- /refl/bitCast U64 iv
+            .fconst => do
+                proto.aux_u64 <- p.readU64 ()
+            .copy | .neg | .not_op | .clz | .ctz | .popcnt | .fneg | .fabs | .fsqrt | .ffloor | .fceil | .ftrunc | .fround | .sext | .zext | .trunc | .sitofp | .uitofp | .fptosi | .fptoui | .fpext | .fptrunc | .bitcast => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+            .add | .sub | .mul | .sdiv | .udiv | .srem | .urem | .sadd_ovf | .uadd_ovf | .ssub_ovf | .usub_ovf | .smul_ovf | .umul_ovf | .and_op | .or_op | .xor_op | .shl | .lshr | .ashr | .rotl | .rotr | .fadd | .fsub | .fmul | .fdiv | .fmin | .fmax => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .fma | .select => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.c <- lookupVal @vmap (p.readWord ())
+            .icmp => do
+                c = op/parseIcmp (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid icmp predicate"
+                proto.aux_u32 <- U32 (U8 c)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .fcmp => do
+                c = op/parseFcmp (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid fcmp predicate"
+                proto.aux_u32 <- U32 (U8 c)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .slot_addr => do
+                sn = parsePrefixedU32 (p.readWord ()) "ss"
+                sid = smap.get sn orelse /ctrl/fail 'ParseError "unknown stack slot"
+                proto.aux_u32 <- sid.raw ()
+                when p.tryByte (U8 '+').
+                    proto.aux_u64 <- p.readU64 ()
+            .sym_addr | .tls_addr => do
+                snm = p.readSym ()
+                sym = mod.declareSymbol snm .data .import (opc == .tls_addr)
+                proto.aux_u32 <- sym.raw ()
+            .load => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.skipWs ()
+                w1 = p.readWord ()
+                if /str/eql w1 "off".
+                    off_i = p.readI64 ()
+                    proto.aux_u64 <- /refl/bitCast U64 off_i
+                    w2 = p.readWord ()
+                    unless /str/eql w2 "align". /ctrl/fail 'ParseError "expected align in load"
+                    proto.aux_u32 <- /instr/castWrap U32 (p.readU64 ())
+                else if /str/eql w1 "align".
+                    proto.aux_u32 <- /instr/castWrap U32 (p.readU64 ())
+                else
+                    /ctrl/fail 'ParseError "expected off or align in load"
+            .store => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+                w1 = p.readWord ()
+                if /str/eql w1 "off".
+                    off_i = p.readI64 ()
+                    proto.aux_u64 <- /refl/bitCast U64 off_i
+                    w2 = p.readWord ()
+                    unless /str/eql w2 "align". /ctrl/fail 'ParseError "expected align in store"
+                    proto.aux_u32 <- /instr/castWrap U32 (p.readU64 ())
+                else if /str/eql w1 "align".
+                    proto.aux_u32 <- /instr/castWrap U32 (p.readU64 ())
+                else
+                    /ctrl/fail 'ParseError "expected off or align in store"
+            .memcpy | .memfill => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.c <- lookupVal @vmap (p.readWord ())
+                ak = p.readWord ()
+                unless /str/eql ak "align". /ctrl/fail 'ParseError "expected align in memcpy/memfill"
+                proto.aux_u32 <- /instr/castWrap U32 (p.readU64 ())
+            .atomic_load => do
+                mo = op/parseMemOrder (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid memory order"
+                proto.aux_u32 <- U32 (U8 mo)
+                proto.a <- lookupVal @vmap (p.readWord ())
+            .atomic_store => do
+                mo = op/parseMemOrder (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid memory order"
+                proto.aux_u32 <- U32 (U8 mo)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .atomic_rmw => do
+                rmw = op/parseAtomicRmw (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid atomic_rmw op"
+                mo = op/parseMemOrder (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid memory order"
+                proto.aux_u32 <- U32 (U8 rmw) bor (U32 (U8 mo) bshl 8)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .atomic_cas => do
+                mo = op/parseMemOrder (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid memory order"
+                proto.aux_u32 <- U32 (U8 mo)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.c <- lookupVal @vmap (p.readWord ())
+            .fence => do
+                mo = op/parseMemOrder (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid memory order"
+                proto.aux_u32 <- U32 (U8 mo)
+            .call => do
+                callee_nm = p.readSym ()
+                sym = mod.declareSymbol callee_nm .func .import false
+                proto.aux_u32 <- sym.raw ()
+                p.expectByte (U8 '(')
+                cargs = local (/mem/ArrayList R ids/ValueId).empty
+                defer cargs.deinit ()
+                unless p.tryByte (U8 ')').
+                    while true.
+                        cargs.append (lookupVal @vmap (p.readWord ()))
+                        unless p.tryByte (U8 ','). break
+                    p.expectByte (U8 ')')
+                proto.args_start <- f.pushArgs (cargs.slice ())
+                proto.args_len <- /instr/castWrap U32 (cargs.len ())
+            .call_indirect => do
+                cc_c = tgt/parseCallConv (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid call_indirect cc"
+                proto.aux_u32 <- U32 (U8 cc_c)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 '(')
+                cargs = local (/mem/ArrayList R ids/ValueId).empty
+                defer cargs.deinit ()
+                unless p.tryByte (U8 ')').
+                    while true.
+                        cargs.append (lookupVal @vmap (p.readWord ()))
+                        unless p.tryByte (U8 ','). break
+                    p.expectByte (U8 ')')
+                proto.args_start <- f.pushArgs (cargs.slice ())
+                proto.args_len <- /instr/castWrap U32 (cargs.len ())
+            .jmp => do
+                jargs = local (/mem/ArrayList R ids/ValueId).empty
+                defer jargs.deinit ()
+                t0 = parseBlockRef p f @bmap @vmap @jargs
+                proto.target0 <- t0
+                proto.args_start <- f.pushArgs (jargs.slice ())
+                proto.args_len <- /instr/castWrap U32 (jargs.len ())
+            .br_if => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                t_args = local (/mem/ArrayList R ids/ValueId).empty
+                defer t_args.deinit ()
+                t0 = parseBlockRef p f @bmap @vmap @t_args
+                p.expectByte (U8 ',')
+                e_args = local (/mem/ArrayList R ids/ValueId).empty
+                defer e_args.deinit ()
+                t1 = parseBlockRef p f @bmap @vmap @e_args
+                proto.target0 <- t0
+                proto.target1 <- t1
+                proto.args_start <- f.pushArgs (t_args.slice ())
+                _ = f.pushArgs (e_args.slice ())
+                proto.args_len <- /instr/castWrap U32 (t_args.len () + e_args.len ())
+                proto.aux_u32 <- /instr/castWrap U32 (t_args.len ())
+            .br_table => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                jn = parsePrefixedU32 (p.readWord ()) "jt"
+                jtid = jmap.get jn orelse /ctrl/fail 'ParseError "unknown jump table"
+                proto.aux_u32 <- jtid.raw ()
+            .ret => do
+                p.skipWs ()
+                when p.peek () == U8 'v'.
+                    proto.a <- lookupVal @vmap (p.readWord ())
+            .trap => do
+                proto.aux_u32 <- /instr/castWrap U32 (p.readU64 ())
+            .unreachable => ()
+            .dbg_value => do
+                dn = parsePrefixedU32 (p.readWord ()) "dv"
+                dvid = dmap.get dn orelse /ctrl/fail 'ParseError "unknown debug var"
+                proto.aux_u32 <- dvid.raw ()
+                p.expectByte (U8 ',')
+                proto.a <- lookupVal @vmap (p.readWord ())
+            .dbg_declare => do
+                dn = parsePrefixedU32 (p.readWord ()) "dv"
+                dvid = dmap.get dn orelse /ctrl/fail 'ParseError "unknown debug var"
+                proto.aux_u32 <- dvid.raw ()
+                p.expectByte (U8 ',')
+                sn = parsePrefixedU32 (p.readWord ()) "ss"
+                sid = smap.get sn orelse /ctrl/fail 'ParseError "unknown stack slot"
+                off = local U64 0
+                when p.tryByte (U8 '+').
+                    off <- p.readU64 ()
+                proto.aux_u64 <- U64 (sid.raw ()) bor (off bshl 32)
+            .frame_note => do
+                fk = op/parseFrameNoteKind (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid frame_note kind"
+                proto.aux_u32 <- U32 (U8 fk)
+                proto.aux_u64 <- p.readU64 ()
+                when p.tryByte (U8 '[').
+                    fargs = local (/mem/ArrayList R ids/ValueId).empty
+                    defer fargs.deinit ()
+                    unless p.tryByte (U8 ']').
+                        while true.
+                            fargs.append (lookupVal @vmap (p.readWord ()))
+                            unless p.tryByte (U8 ','). break
+                        p.expectByte (U8 ']')
+                    proto.args_start <- f.pushArgs (fargs.slice ())
+                    proto.args_len <- /instr/castWrap U32 (fargs.len ())
+
+        ;; Optional `!loc file:line:col` suffix
+        when p.tryByte (U8 '!').
+            lkw = p.readWord ()
+            unless /str/eql lkw "loc". /ctrl/fail 'ParseError "expected !loc"
+            fid_n = /instr/castWrap U32 (p.readU64 ())
+            p.expectByte (U8 ':')
+            line_n = /instr/castWrap U32 (p.readU64 ())
+            p.expectByte (U8 ':')
+            col_n = /instr/castWrap U16 (p.readU64 ())
+            proto.loc <- op/SourceLoc{ .file_id = fid_n, .line = line_n, .col = col_n }
+
+        iid = f.allocInst proto
+        f.appendInst cur_blk iid
+        ix = f.getInst iid
+        when has_res0. vmap.put res0_num ix.res0
+        when has_res1. vmap.put res1_num ix.res1
+
+private parseData = fun
+    R: Region
+    p: ptr $Rp (Parser R $Rs)
+    mod: ptr $Rmod (m/Module R)
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rmod
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    lk = op/parseLinkage (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid data linkage"
+    sym_name = p.readSym ()
+    kind = op/parseDataKind (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid data kind"
+    sec_buf = local (/mem/ArrayList R U8).empty
+    defer sec_buf.deinit ()
+    when kind == .custom.
+        p.readQuoted @sec_buf
+    ak = p.readWord ()
+    unless /str/eql ak "align". /ctrl/fail 'ParseError "expected align in data object"
+    al = /instr/castWrap U32 (p.readU64 ())
+    p.expectByte (U8 '{')
+
+    bytes = local (/mem/ArrayList R U8).empty
+    defer bytes.deinit ()
+    rels = local (/mem/ArrayList R m/DataReloc).empty
+    defer rels.deinit ()
+    zero_len = local U64 0
+    hex_str = local (/mem/ArrayList R U8).empty
+    defer hex_str.deinit ()
+
+    while true.
+        p.skipWsAndNewlines ()
+        when p.tryByte (U8 '}'). break
+        kw = p.readWord ()
+        if /str/eql kw "zero".
+            zero_len <- p.readU64 ()
+        else if /str/eql kw "bytes".
+            p.readQuoted @hex_str
+            hs = hex_str.slice ()
+            when hs.len % 2 != 0. /ctrl/fail 'ParseError "odd number of hex digits in bytes"
+            hi = local USize 0
+            while hi < hs.len.
+                a = hexVal hs[hi] orelse /ctrl/fail 'ParseError "invalid hex digit"
+                b = hexVal hs[hi + 1] orelse /ctrl/fail 'ParseError "invalid hex digit"
+                bytes.append ((a bshl 4) bor b)
+                hi <- hi + 2
+        else if /str/eql kw "reloc".
+            off = /instr/castWrap U32 (p.readU64 ())
+            rk_w = p.readWord ()
+            rk : op/DataRelocKind = if /str/eql rk_w "abs64". .abs64
+                else if /str/eql rk_w "rel32". .rel32
+                else /ctrl/fail 'ParseError "invalid reloc kind"
+            tnm = p.readSym ()
+            tsym = mod.declareSymbol tnm .data .import false
+            addend = p.readI64 ()
+            rels.append m/DataReloc{ .offset = off, .target = tsym, .addend = addend, .kind = rk }
+        else
+            /ctrl/fail 'ParseError "unexpected directive inside data block"
+
+    if kind == .bss or kind == .tbss.
+        _ = mod.addDataZero sym_name lk (kind == .tbss) al zero_len
+    else if kind == .custom.
+        _ = mod.addCustomSection sym_name (sec_buf.slice ()) lk al (bytes.slice ()) (rels.slice ())
+    else
+        _ = mod.addDataBytes sym_name lk kind al (bytes.slice ()) (rels.slice ())
+
+;;; Parses a `.tssa` module source buffer into a fresh `Module R`.
+public parseModule = fun R: Region, src: ptr $Rs slice U8 -> m/Module R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        p = local (Parser R Rs).init src
+        mod = local (m/Module R).init tgt/Target{}
+        unwind defer mod.deinit ()
+        str_tmp = local (/mem/ArrayList R U8).empty
+        defer str_tmp.deinit ()
+
+        while true.
+            p.skipWsAndNewlines ()
+            when p.eof (). break
+            kw = p.readWord ()
+            if /str/eql kw "target".
+                aw = p.readWord ()
+                arch : tgt/Arch = if /str/eql aw "x86_64". .x86_64
+                    else if /str/eql aw "aarch64". .aarch64
+                    else /ctrl/fail 'ParseError "unknown target arch"
+                ow = p.readWord ()
+                os : tgt/Os = if /str/eql ow "linux". .linux
+                    else if /str/eql ow "macos". .macos
+                    else if /str/eql ow "windows". .windows
+                    else /ctrl/fail 'ParseError "unknown target os"
+                cw = p.readWord ()
+                cm : tgt/CodeModel = if /str/eql cw "pic". .pic
+                    else if /str/eql cw "small". .small
+                    else /ctrl/fail 'ParseError "unknown code model"
+                mod.target <- tgt/Target{ .arch = arch, .os = os, .code_model = cm }
+            else if /str/eql kw "file".
+                _ = p.readWord ()
+                p.readQuoted @str_tmp
+                _ = mod.addSourceFile (str_tmp.slice ())
+            else if /str/eql kw "import".
+                kk = p.readWord ()
+                sk : op/SymKind = if /str/eql kk "fn". .func else if /str/eql kk "data". .data else /ctrl/fail 'ParseError "expected fn or data after import"
+                p.skipWs ()
+                is_tls = local false
+                when p.peek () != U8 '@'.
+                    tw = p.readWord ()
+                    unless /str/eql tw "tls". /ctrl/fail 'ParseError "expected tls or @symbol"
+                    is_tls <- true
+                snm = p.readSym ()
+                _ = mod.declareSymbol snm sk .import is_tls
+            else if /str/eql kw "data".
+                parseData R @p @mod
+            else if /str/eql kw "fn".
+                parseFunc R @p @mod
+            else
+                /ctrl/fail 'ParseError "unexpected top-level token in .tssa"
+        mod

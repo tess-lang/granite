@@ -1,0 +1,406 @@
+;;; Target-neutral register classes, physical locations, constraints, parallel moves,
+;;; and 1.3 live-range debug location maps for the Braun-Hack SSA register allocator.
+
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+
+;;; Physical register bank classification.
+public RegClass = enum [/attr/backing U8] {
+    .gpr = 0
+    .fpr = 1
+}
+
+;;; Returns the register class required for SSA scalar/vector type `ty`.
+public regClassForType = fun ty: tgt/Type -> RegClass.
+    match ty.
+        .f32 | .f64 | .v128 => .fpr
+        _ => .gpr
+
+;;; Assigned home storage category for an SSA value.
+public LocKind = enum [/attr/backing U8] {
+    .none = 0
+    .reg = 1
+    .spill = 2
+}
+
+;;; Target-neutral assigned storage location (physical register index or spill slot).
+public Loc = struct {
+    .kind: LocKind = .none
+    .cls: RegClass = .gpr
+    .reg: U8 = 0xFF
+    .spill_slot: U32 = 0xFFFFFFFF
+}
+
+;;; Constructs a physical register `Loc`.
+public locReg = fun cls: RegClass, r: U8 -> Loc.
+    Loc{ .kind = .reg, .cls = cls, .reg = r }
+
+;;; Constructs a stack spill-slot `Loc`.
+public locSpill = fun cls: RegClass, slot: U32 -> Loc.
+    Loc{ .kind = .spill, .cls = cls, .spill_slot = slot }
+
+;;; Returns `true` when two `Loc` values denote the exact same physical register or spill slot.
+public locEql = fun a: Loc, b: Loc -> Bool.
+    when a.kind != b.kind. return false
+    match a.kind.
+        .none => true
+        .reg => a.cls == b.cls and a.reg == b.reg
+        .spill => a.spill_slot == b.spill_slot
+
+;;; Target register bank configuration supplied to the Braun-Hack register allocator.
+public RegBankConfig = struct {
+    ;;; Bitmask of allocatable caller-saved GPR indices (`0..63`).
+    .gpr_caller_mask: U64 = 0
+    ;;; Bitmask of allocatable callee-saved GPR indices (`0..63`).
+    .gpr_callee_mask: U64 = 0
+    ;;; Bitmask of allocatable caller-saved FPR indices (`0..63`).
+    .fpr_caller_mask: U64 = 0
+    ;;; Bitmask of allocatable callee-saved FPR indices (`0..63`).
+    .fpr_callee_mask: U64 = 0
+    ;;; Two reserved scratch GPR indices for reload/store/cycle-breaking (not in alloc masks).
+    .gpr_scratch0: U8 = 0xFF
+    .gpr_scratch1: U8 = 0xFF
+    ;;; Two reserved scratch FPR indices for reload/store/cycle-breaking (not in alloc masks).
+    .fpr_scratch0: U8 = 0xFF
+    .fpr_scratch1: U8 = 0xFF
+    ;;; Preferred return register index for GPR / FPR.
+    .gpr_ret_reg: U8 = 0
+    .fpr_ret_reg: U8 = 0
+    ;;; Number of GPR / FPR ABI argument registers in `arg_gpr_regs` / `arg_fpr_regs`.
+    .arg_gpr_count: U8 = 0
+    .arg_fpr_count: U8 = 0
+    ;;; Ordered ABI argument GPR indices (e.g. SysV `rdi, rsi, rdx, rcx, r8, r9`).
+    .arg_gpr_regs: array 8 U8 = [U8 0xFF] ** 8
+    ;;; Ordered ABI argument FPR indices (e.g. SysV `xmm0..xmm7`).
+    .arg_fpr_regs: array 8 U8 = [U8 0xFF] ** 8
+    ;;; True on two-address ISAs (`x86_64`) where `res0` benefits from coalescing with `ix.a`.
+    .two_address_alu: Bool = false
+}
+
+;;; Counts the number of set bits in `mask`.
+public popcountU64 = fun mask: U64 -> U32.
+    /instr/castWrap U32 (/instr/popcnt U64 mask)
+
+;;; Single parallel copy assignment executed on a CFG edge or ABI boundary.
+public ParallelMove = struct {
+    .ty: tgt/Type = .i64
+    .src: Loc = Loc{}
+    .dst: Loc = Loc{}
+}
+
+;;; Edge move span referencing a contiguous slice inside `AllocResult.edge_moves`.
+public EdgeMoveSpan = struct {
+    .start: U32 = 0
+    .len: U32 = 0
+}
+
+;;; Source-level debug variable live-range record emitted alongside machine code (1.3 hook).
+public DebugRange = struct {
+    .var_id: ids/VarId = ids/VarId.invalid
+    .start_off: U32 = 0
+    .end_off: U32 = 0
+    .loc: Loc = Loc{}
+}
+
+;;; Output of the Braun-Hack SSA register allocator for one function.
+public AllocResult = fun R: Region -> Type.
+    newtype struct {
+        ;;; Assigned `Loc` per `ValueId`.
+        .val_loc: /mem/ArrayList R Loc = (/mem/ArrayList R Loc).empty
+        ;;; Total number of 8-byte (or 16-byte) spill slots required in the stack frame.
+        .num_spill_slots: U32 = 0
+        ;;; Bitmask of callee-saved GPRs actually assigned by the allocator.
+        .used_callee_gpr_mask: U64 = 0
+        ;;; Bitmask of callee-saved FPRs actually assigned by the allocator.
+        .used_callee_fpr_mask: U64 = 0
+        ;;; Flat pool of all CFG-edge parallel moves.
+        .edge_moves: /mem/ArrayList R ParallelMove = (/mem/ArrayList R ParallelMove).empty
+        ;;; Per-block primary edge (`jmp` or `br_if` then-branch) move span, indexed by `BlockId`.
+        .edge0_span: /mem/ArrayList R EdgeMoveSpan = (/mem/ArrayList R EdgeMoveSpan).empty
+        ;;; Per-block secondary edge (`br_if` else-branch) move span, indexed by `BlockId`.
+        .edge1_span: /mem/ArrayList R EdgeMoveSpan = (/mem/ArrayList R EdgeMoveSpan).empty
+    } with
+        empty = Self{}
+
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.val_loc.deinit ()
+            self.edge_moves.deinit ()
+            self.edge0_span.deinit ()
+            self.edge1_span.deinit ()
+
+        locOf = fun self: ptr $R2 Self, v: ids/ValueId -> Loc with [/mem/Read R2, /mem/Read R].
+            if v.isValid () and v.toUSize () < self.val_loc.len ().
+                self.val_loc[v.toUSize ()]
+            else
+                Loc{}
+
+        edgeMoves0 = fun self: ptr $R2 Self, bid: ids/BlockId -> ptr R slice ParallelMove with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            sp = self.edge0_span[bid.toUSize ()]
+            s = USize sp.start
+            e = s + USize sp.len
+            (self.edge_moves.slice ())[s ..< e]
+
+        edgeMoves1 = fun self: ptr $R2 Self, bid: ids/BlockId -> ptr R slice ParallelMove with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            sp = self.edge1_span[bid.toUSize ()]
+            s = USize sp.start
+            e = s + USize sp.len
+            (self.edge_moves.slice ())[s ..< e]
+
+;;; Resolves a set of simultaneous `ParallelMove`s into an ordered sequence of sequential moves,
+;;; breaking permutation cycles with `*_scratch0` and lowering spill-to-spill copies with `*_scratch1`
+;;; so a spill-to-spill copy inside a broken cycle can never clobber the cycle-break scratch register.
+public resolveParallelMoves = fun
+    R: Region
+    moves_in: ptr $Rm slice ParallelMove
+    gpr_scratch0: U8
+    gpr_scratch1: U8
+    fpr_scratch0: U8
+    fpr_scratch1: U8
+    out: ptr $Ro (/mem/ArrayList R ParallelMove)
+-> () with [/mem/Read Rm, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    pending = local (/mem/ArrayList R ParallelMove).empty
+    defer pending.deinit ()
+
+    ;; Filter out dead/unallocated destinations and no-op self-moves.
+    i0 = local USize 0
+    while i0 < moves_in.len.
+        mv = moves_in[i0]
+        when mv.src.kind != .none and mv.dst.kind != .none and not locEql mv.src mv.dst.
+            pending.append mv
+        i0 <- i0 + 1
+
+    while pending.len () > 0.
+        ;; Look for any move whose `dst` is not currently read as a `src` by another pending move.
+        ps = pending.slice ()
+        ready = local USize ps.len
+        i = local USize 0
+        while i < ps.len.
+            dst = ps[i].dst
+            blocked = local false
+            j = local USize 0
+            while j < ps.len.
+                when j != i and locEql ps[j].src dst.
+                    blocked <- true
+                    break
+                j <- j + 1
+            unless blocked.
+                ready <- i
+                break
+            i <- i + 1
+
+        if ready < ps.len.
+            mv = ps[ready]
+            ;; Remove `ready` by swapping with last element.
+            last_idx = ps.len - 1
+            when ready != last_idx.
+                ps[ready] <- ps[last_idx]
+            _ = pending.pop ()
+
+            if mv.src.kind == .spill and mv.dst.kind == .spill.
+                scr = if mv.src.cls == .fpr. locReg .fpr fpr_scratch1 else locReg .gpr gpr_scratch1
+                out.append ParallelMove{ .ty = mv.ty, .src = mv.src, .dst = scr }
+                out.append ParallelMove{ .ty = mv.ty, .src = scr, .dst = mv.dst }
+            else
+                out.append mv
+        else
+            ;; All remaining moves form one or more pure permutation cycles; break cycle at index 0 using `scratch0`.
+            mv0 = ps[0]
+            scr = if mv0.src.cls == .fpr. locReg .fpr fpr_scratch0 else locReg .gpr gpr_scratch0
+            saved_src = mv0.src
+            out.append ParallelMove{ .ty = mv0.ty, .src = saved_src, .dst = scr }
+            ;; Rewrite every pending move reading `saved_src` to read from `scr`.
+            k = local USize 0
+            while k < ps.len.
+                when locEql ps[k].src saved_src.
+                    ps[k].src <- scr
+                k <- k + 1
+
+private markSlotUse = fun
+    slot_state: ptr $Rs slice U32
+    val_slot: ptr $Rv slice U32
+    v: ids/ValueId
+    bid_raw: U32
+    escapes: Bool
+-> () with [/mem/ReadWrite Rs, /mem/Read Rv].
+    unless v.isValid (). return
+    vi = v.toUSize ()
+    when vi >= val_slot.len. return
+    s = val_slot[vi]
+    when s == 0xFFFFFFFF. return
+    si = USize s
+    when escapes or slot_state[si] != bid_raw.
+        slot_state[si] <- 0xFFFFFFFE
+
+;;; Computes negative frame-pointer offsets for `f.slots`, skipping unreferenced slots
+;;; and packing non-escaping single-block temporary slots across disjoint basic blocks.
+public layoutStackSlots = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    f: ptr $Rf (m/Function Rm)
+    rpo: ptr $Rr slice ids/BlockId
+    cur_depth: ptr $Rd I32
+    out_offsets: ptr $Ro (/mem/ArrayList R I32)
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/Read Rr
+    /mem/ReadWrite Rd
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    slots = f.slots.slice ()
+    ns = slots.len
+    out_offsets.ensureCapacity ns
+    when ns == 0. return
+
+    nb = f.blockCount ()
+    nv = f.valueCount ()
+
+    ;; `slot_state`: 0xFFFFFFFF = unused, 0xFFFFFFFE = persistent/escaped, else single-block `bid.raw ()`.
+    slot_state = local (/mem/ArrayList R U32).empty
+    defer slot_state.deinit ()
+    slot_state.ensureCapacity ns
+    s0 = local USize 0
+    while s0 < ns.
+        slot_state.append 0xFFFFFFFF
+        s0 <- s0 + 1
+    ss_sl = slot_state.slice ()
+
+    val_slot = local (/mem/ArrayList R U32).empty
+    defer val_slot.deinit ()
+    val_slot.ensureCapacity nv
+    v0 = local USize 0
+    while v0 < nv.
+        val_slot.append 0xFFFFFFFF
+        v0 <- v0 + 1
+    vs_sl = val_slot.slice ()
+
+    ;; Pass 1: discover slot references and propagate derived pointer values (`add`/`sub`/`bitcast`/`copy`).
+    ri1 = local USize 0
+    while ri1 < rpo.len.
+        bid = rpo[ri1]
+        braw = bid.raw ()
+        cur = local f.blocks[bid.toUSize ()].first
+        while cur.isValid ().
+            ix = f.getInst cur
+            if ix.op == .slot_addr and USize ix.aux_u32 < ns.
+                si = USize ix.aux_u32
+                if ss_sl[si] == 0xFFFFFFFF. ss_sl[si] <- braw
+                else when ss_sl[si] != braw. ss_sl[si] <- 0xFFFFFFFE
+                when ix.res0.isValid (). vs_sl[ix.res0.toUSize ()] <- ix.aux_u32
+            else when ix.res0.isValid () and (ix.op == .add or ix.op == .sub or ix.op == .bitcast or ix.op == .copy).
+                sa : U32 = if ix.a.isValid (). vs_sl[ix.a.toUSize ()] else 0xFFFFFFFF
+                sb : U32 = if ix.b.isValid (). vs_sl[ix.b.toUSize ()] else 0xFFFFFFFF
+                if sa != 0xFFFFFFFF and sb == 0xFFFFFFFF. vs_sl[ix.res0.toUSize ()] <- sa
+                else if sb != 0xFFFFFFFF and sa == 0xFFFFFFFF. vs_sl[ix.res0.toUSize ()] <- sb
+                else when sa != 0xFFFFFFFF and sb != 0xFFFFFFFF.
+                    ;; Both operands derive from stack slots: conservatively mark both persistent.
+                    ss_sl[USize sa] <- 0xFFFFFFFE
+                    ss_sl[USize sb] <- 0xFFFFFFFE
+            cur <- ix.next
+        ri1 <- ri1 + 1
+
+    ;; Pass 2: mark any slot whose address escapes or crosses blocks as persistent (`0xFFFFFFFE`).
+    ri2 = local USize 0
+    while ri2 < rpo.len.
+        bid = rpo[ri2]
+        braw = bid.raw ()
+        cur = local f.blocks[bid.toUSize ()].first
+        while cur.isValid ().
+            ix = f.getInst cur
+            match ix.op.
+                .load => markSlotUse ss_sl vs_sl ix.a braw false
+                .store => do
+                    markSlotUse ss_sl vs_sl ix.a braw false
+                    markSlotUse ss_sl vs_sl ix.b braw true
+                .memcpy | .memfill => do
+                    markSlotUse ss_sl vs_sl ix.a braw false
+                    markSlotUse ss_sl vs_sl ix.b braw false
+                    markSlotUse ss_sl vs_sl ix.c braw true
+                .add | .sub | .bitcast | .copy => do
+                    markSlotUse ss_sl vs_sl ix.a braw false
+                    markSlotUse ss_sl vs_sl ix.b braw false
+                .call | .call_indirect => do
+                    markSlotUse ss_sl vs_sl ix.a braw true
+                    ;; `ix.b` is the hidden `sret` destination written by the callee before return.
+                    markSlotUse ss_sl vs_sl ix.b braw false
+                    has_sig = ix.aux_u64 != 0
+                    sig_id = if has_sig. /instr/castWrap U32 (ix.aux_u64 - 1) else U32 0
+                    sig_ps = if has_sig. mod.callSigParams sig_id else /mem/emptySlice Rm tgt/AbiParam
+                    cargs = f.instArgs ix
+                    ai = local USize 0
+                    while ai < cargs.len.
+                        is_byval = has_sig and ai < sig_ps.len and sig_ps[ai].kind == .by_val
+                        markSlotUse ss_sl vs_sl cargs[ai] braw (not is_byval)
+                        ai <- ai + 1
+                _ => do
+                    markSlotUse ss_sl vs_sl ix.a braw true
+                    markSlotUse ss_sl vs_sl ix.b braw true
+                    markSlotUse ss_sl vs_sl ix.c braw true
+                    when ix.args_len > 0.
+                        cargs = f.instArgs ix
+                        ai = local USize 0
+                        while ai < cargs.len.
+                            markSlotUse ss_sl vs_sl cargs[ai] braw true
+                            ai <- ai + 1
+            cur <- ix.next
+        ri2 <- ri2 + 1
+
+    ;; Pass 3: lay out persistent slots first, then pack block-local slots starting from a shared base.
+    si0 = local USize 0
+    while si0 < ns.
+        out_offsets.append 0
+        si0 <- si0 + 1
+    off_sl = out_offsets.slice ()
+
+    si1 = local USize 0
+    while si1 < ns.
+        when ss_sl[si1] == 0xFFFFFFFE.
+            al = /instr/castWrap I32 (if slots[si1].align == 0. U32 1 else slots[si1].align)
+            sz = /instr/castWrap I32 (if slots[si1].size == 0. U32 1 else slots[si1].size)
+            cur_depth.* <- cur_depth.* + sz
+            rem = cur_depth.* % al
+            when rem != 0. cur_depth.* <- cur_depth.* + (al - rem)
+            off_sl[si1] <- -cur_depth.*
+        si1 <- si1 + 1
+
+    local_base = cur_depth.*
+    max_depth = local local_base
+    blk_depth = local (/mem/ArrayList R I32).empty
+    defer blk_depth.deinit ()
+    blk_depth.ensureCapacity nb
+    b0 = local USize 0
+    while b0 < nb.
+        blk_depth.append local_base
+        b0 <- b0 + 1
+    bd_sl = blk_depth.slice ()
+
+    si2 = local USize 0
+    while si2 < ns.
+        st = ss_sl[si2]
+        when USize st < nb.
+            al = /instr/castWrap I32 (if slots[si2].align == 0. U32 1 else slots[si2].align)
+            sz = /instr/castWrap I32 (if slots[si2].size == 0. U32 1 else slots[si2].size)
+            d = local bd_sl[USize st] + sz
+            rem = d % al
+            when rem != 0. d <- d + (al - rem)
+            bd_sl[USize st] <- d
+            off_sl[si2] <- -d
+            when d > max_depth. max_depth <- d
+        si2 <- si2 + 1
+
+    cur_depth.* <- max_depth

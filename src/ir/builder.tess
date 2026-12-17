@@ -1,0 +1,319 @@
+;;; Ergonomic SSA IR instruction builder for constructing `Function R` basic blocks.
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+
+;;; Pair of SSA values returned by overflow-checking arithmetic instructions.
+public OvfPair = struct {
+    .val: ids/ValueId = ids/ValueId.invalid
+    .overflow: ids/ValueId = ids/ValueId.invalid
+}
+
+;;; Stateful cursor-based builder inserting instructions into a `Function R`.
+public FuncBuilder = fun R: Region -> Type.
+    newtype struct {
+        .fn_ptr: ptr R (m/Function R)
+        .cur_block: ids/BlockId = ids/BlockId.invalid
+        .cur_loc: op/SourceLoc = op/SourceLoc{}
+    } with
+        init = fun fp: ptr R (m/Function R) -> Self.
+            Self{ .fn_ptr = fp }
+
+        setLoc = fun self: ptr $R2 Self, loc: op/SourceLoc -> () with [/mem/ReadWrite R2].
+            self.cur_loc <- loc
+
+        clearLoc = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2].
+            self.cur_loc <- op/SourceLoc{}
+
+        createBlock = fun self: ptr $R2 Self -> ids/BlockId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.fn_ptr.createBlock ()
+
+        switchTo = fun self: ptr $R2 Self, bid: ids/BlockId -> () with [/mem/ReadWrite R2].
+            self.cur_block <- bid
+
+        addBlockParam = fun self: ptr $R2 Self, bid: ids/BlockId, ty: tgt/Type -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.fn_ptr.addBlockParam bid ty
+
+        addAbiParam = fun self: ptr $R2 Self, ap: tgt/AbiParam -> ()
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.fn_ptr.abi_params.append ap
+
+        setAbiRet = fun self: ptr $R2 Self, ap: tgt/AbiParam -> ()
+            with [/mem/Read R2, /mem/ReadWrite R].
+                self.fn_ptr.abi_ret <- ap
+
+        addStackSlot = fun self: ptr $R2 Self, size: U32, align: U32, name: ids/StrId -> ids/SlotId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.fn_ptr.addStackSlot size align name
+
+        addDebugVar = fun self: ptr $R2 Self, dv: m/DebugVar -> ids/VarId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.fn_ptr.addDebugVar dv
+
+        emit = fun self: ptr $R2 Self, proto: m/Inst -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                ix = local proto
+                ix.loc <- self.cur_loc
+                iid = self.fn_ptr.allocInst ix
+                self.fn_ptr.appendInst self.cur_block iid
+                iid
+
+        iconst = fun self: ptr $R2 Self, ty: tgt/Type, val_bits: U64 -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .iconst, .ty = ty, .aux_u64 = val_bits }
+                (self.fn_ptr.getInst iid).res0
+
+        fconst32 = fun self: ptr $R2 Self, v: F32 -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                bits : U32 = /refl/bitCast U32 v
+                iid = self.emit m/Inst{ .op = .fconst, .ty = .f32, .aux_u64 = U64 bits }
+                (self.fn_ptr.getInst iid).res0
+
+        fconst64 = fun self: ptr $R2 Self, v: F64 -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                bits : U64 = /refl/bitCast U64 v
+                iid = self.emit m/Inst{ .op = .fconst, .ty = .f64, .aux_u64 = bits }
+                (self.fn_ptr.getInst iid).res0
+
+        unary = fun self: ptr $R2 Self, opc: op/Opcode, ty: tgt/Type, a: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = opc, .ty = ty, .a = a }
+                (self.fn_ptr.getInst iid).res0
+
+        binary = fun self: ptr $R2 Self, opc: op/Opcode, ty: tgt/Type, a: ids/ValueId, b: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = opc, .ty = ty, .a = a, .b = b }
+                (self.fn_ptr.getInst iid).res0
+
+        binaryOvf = fun self: ptr $R2 Self, opc: op/Opcode, ty: tgt/Type, a: ids/ValueId, b: ids/ValueId -> OvfPair
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = opc, .ty = ty, .a = a, .b = b }
+                ix = self.fn_ptr.getInst iid
+                OvfPair{ .val = ix.res0, .overflow = ix.res1 }
+
+        ternary = fun self: ptr $R2 Self, opc: op/Opcode, ty: tgt/Type, a: ids/ValueId, b: ids/ValueId, c: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = opc, .ty = ty, .a = a, .b = b, .c = c }
+                (self.fn_ptr.getInst iid).res0
+
+        icmp = fun self: ptr $R2 Self, cond: op/IcmpCond, a: ids/ValueId, b: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .icmp, .ty = .i8, .a = a, .b = b, .aux_u32 = U32 (U8 cond) }
+                (self.fn_ptr.getInst iid).res0
+
+        fcmp = fun self: ptr $R2 Self, cond: op/FcmpCond, a: ids/ValueId, b: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .fcmp, .ty = .i8, .a = a, .b = b, .aux_u32 = U32 (U8 cond) }
+                (self.fn_ptr.getInst iid).res0
+
+        select = fun self: ptr $R2 Self, ty: tgt/Type, cond: ids/ValueId, t_val: ids/ValueId, f_val: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.ternary .select ty cond t_val f_val
+
+        slotAddr = fun self: ptr $R2 Self, slot: ids/SlotId, byte_off: U64 -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .slot_addr, .ty = .ptr, .aux_u32 = slot.raw (), .aux_u64 = byte_off }
+                (self.fn_ptr.getInst iid).res0
+
+        symAddr = fun self: ptr $R2 Self, sym: ids/SymId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .sym_addr, .ty = .ptr, .aux_u32 = sym.raw () }
+                (self.fn_ptr.getInst iid).res0
+
+        tlsAddr = fun self: ptr $R2 Self, sym: ids/SymId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .tls_addr, .ty = .ptr, .aux_u32 = sym.raw () }
+                (self.fn_ptr.getInst iid).res0
+
+        load = fun self: ptr $R2 Self, ty: tgt/Type, addr: ids/ValueId, byte_off: I64, align: U32 -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                al = if align == 0. tgt/typeByteSize ty else align
+                off_bits : U64 = /refl/bitCast U64 byte_off
+                iid = self.emit m/Inst{ .op = .load, .ty = ty, .a = addr, .aux_u64 = off_bits, .aux_u32 = al }
+                (self.fn_ptr.getInst iid).res0
+
+        store = fun self: ptr $R2 Self, addr: ids/ValueId, val_v: ids/ValueId, byte_off: I64, align: U32 -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                al = if align == 0. tgt/typeByteSize (self.fn_ptr.valueType val_v) else align
+                off_bits : U64 = /refl/bitCast U64 byte_off
+                self.emit m/Inst{ .op = .store, .ty = .void_ty, .a = addr, .b = val_v, .aux_u64 = off_bits, .aux_u32 = al }
+
+        memcpy = fun self: ptr $R2 Self, dst: ids/ValueId, src: ids/ValueId, len_v: ids/ValueId, align: U32 -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.emit m/Inst{ .op = .memcpy, .ty = .void_ty, .a = dst, .b = src, .c = len_v, .aux_u32 = align }
+
+        memfill = fun self: ptr $R2 Self, dst: ids/ValueId, byte_v: ids/ValueId, len_v: ids/ValueId, align: U32 -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.emit m/Inst{ .op = .memfill, .ty = .void_ty, .a = dst, .b = byte_v, .c = len_v, .aux_u32 = align }
+
+        atomicLoad = fun self: ptr $R2 Self, ty: tgt/Type, addr: ids/ValueId, order: op/MemOrder -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .atomic_load, .ty = ty, .a = addr, .aux_u32 = U32 (U8 order) }
+                (self.fn_ptr.getInst iid).res0
+
+        atomicStore = fun self: ptr $R2 Self, addr: ids/ValueId, val_v: ids/ValueId, order: op/MemOrder -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.emit m/Inst{ .op = .atomic_store, .ty = .void_ty, .a = addr, .b = val_v, .aux_u32 = U32 (U8 order) }
+
+        atomicRmw = fun self: ptr $R2 Self, ty: tgt/Type, rmw: op/AtomicRmwOp, addr: ids/ValueId, val_v: ids/ValueId, order: op/MemOrder -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                packed = U32 (U8 rmw) bor (U32 (U8 order) bshl 8)
+                iid = self.emit m/Inst{ .op = .atomic_rmw, .ty = ty, .a = addr, .b = val_v, .aux_u32 = packed }
+                (self.fn_ptr.getInst iid).res0
+
+        atomicCas = fun self: ptr $R2 Self, ty: tgt/Type, addr: ids/ValueId, expected: ids/ValueId, desired: ids/ValueId, order: op/MemOrder -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .atomic_cas, .ty = ty, .a = addr, .b = expected, .c = desired, .aux_u32 = U32 (U8 order) }
+                (self.fn_ptr.getInst iid).res0
+
+        fence = fun self: ptr $R2 Self, order: op/MemOrder -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.emit m/Inst{ .op = .fence, .ty = .void_ty, .aux_u32 = U32 (U8 order) }
+
+        call = fun self: ptr $R2 Self, ret_ty: tgt/Type, callee: ids/SymId, args: ptr $Ra slice ids/ValueId -> ids/ValueId
+            with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                start = self.fn_ptr.pushArgs args
+                iid = self.emit m/Inst{
+                    .op = .call
+                    .ty = ret_ty
+                    .args_start = start
+                    .args_len = /instr/castWrap U32 args.len
+                    .aux_u32 = callee.raw ()
+                }
+                (self.fn_ptr.getInst iid).res0
+
+        callWithSig = fun
+            self: ptr $R2 Self
+            ret_ty: tgt/Type
+            callee: ids/SymId
+            args: ptr $Ra slice ids/ValueId
+            sig_id: U32
+            ret_ptr_opt: opt ids/ValueId
+        -> ids/ValueId with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            start = self.fn_ptr.pushArgs args
+            iid = self.emit m/Inst{
+                .op = .call
+                .ty = ret_ty
+                .b = ret_ptr_opt orelse ids/ValueId.invalid
+                .args_start = start
+                .args_len = /instr/castWrap U32 args.len
+                .aux_u32 = callee.raw ()
+                .aux_u64 = U64 sig_id + 1
+            }
+            (self.fn_ptr.getInst iid).res0
+
+        callIndirect = fun self: ptr $R2 Self, ret_ty: tgt/Type, callee_ptr: ids/ValueId, args: ptr $Ra slice ids/ValueId, cc: tgt/CallConv -> ids/ValueId
+            with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                start = self.fn_ptr.pushArgs args
+                iid = self.emit m/Inst{
+                    .op = .call_indirect
+                    .ty = ret_ty
+                    .a = callee_ptr
+                    .args_start = start
+                    .args_len = /instr/castWrap U32 args.len
+                    .aux_u32 = U32 (U8 cc)
+                }
+                (self.fn_ptr.getInst iid).res0
+
+        callIndirectWithSig = fun
+            self: ptr $R2 Self
+            ret_ty: tgt/Type
+            callee_ptr: ids/ValueId
+            args: ptr $Ra slice ids/ValueId
+            cc: tgt/CallConv
+            sig_id: U32
+            ret_ptr_opt: opt ids/ValueId
+        -> ids/ValueId with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            start = self.fn_ptr.pushArgs args
+            iid = self.emit m/Inst{
+                .op = .call_indirect
+                .ty = ret_ty
+                .a = callee_ptr
+                .b = ret_ptr_opt orelse ids/ValueId.invalid
+                .args_start = start
+                .args_len = /instr/castWrap U32 args.len
+                .aux_u32 = U32 (U8 cc)
+                .aux_u64 = U64 sig_id + 1
+            }
+            (self.fn_ptr.getInst iid).res0
+
+        jmp = fun self: ptr $R2 Self, target: ids/BlockId, args: ptr $Ra slice ids/ValueId -> ids/InstId
+            with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                start = self.fn_ptr.pushArgs args
+                self.emit m/Inst{
+                    .op = .jmp
+                    .ty = .void_ty
+                    .target0 = target
+                    .args_start = start
+                    .args_len = /instr/castWrap U32 args.len
+                }
+
+        brIf = fun
+            self: ptr $R2 Self
+            cond: ids/ValueId
+            then_blk: ids/BlockId
+            then_args: ptr $Rt slice ids/ValueId
+            else_blk: ids/BlockId
+            else_args: ptr $Re slice ids/ValueId
+        -> ids/InstId with [
+            /mem/Read Rt
+            /mem/Read Re
+            /mem/Read R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            start = self.fn_ptr.pushArgs then_args
+            _ = self.fn_ptr.pushArgs else_args
+            total = /instr/castWrap U32 (then_args.len + else_args.len)
+            self.emit m/Inst{
+                .op = .br_if
+                .ty = .void_ty
+                .a = cond
+                .target0 = then_blk
+                .target1 = else_blk
+                .args_start = start
+                .args_len = total
+                .aux_u32 = /instr/castWrap U32 then_args.len
+            }
+
+        brTable = fun self: ptr $R2 Self, index: ids/ValueId, jtid: ids/JtId -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.emit m/Inst{ .op = .br_table, .ty = .void_ty, .a = index, .aux_u32 = jtid.raw () }
+
+        ret = fun self: ptr $R2 Self, val_opt: opt ids/ValueId -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.emit m/Inst{ .op = .ret, .ty = .void_ty, .a = val_opt orelse ids/ValueId.invalid }
+
+        trapInst = fun self: ptr $R2 Self, code: U32 -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.emit m/Inst{ .op = .trap, .ty = .void_ty, .aux_u32 = code }
+
+        unreachableInst = fun self: ptr $R2 Self -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.emit m/Inst{ .op = .unreachable, .ty = .void_ty }
+
+        dbgValue = fun self: ptr $R2 Self, var_id: ids/VarId, val_v: ids/ValueId -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.emit m/Inst{ .op = .dbg_value, .ty = .void_ty, .a = val_v, .aux_u32 = var_id.raw () }
+
+        dbgDeclare = fun self: ptr $R2 Self, var_id: ids/VarId, slot: ids/SlotId, byte_off: U32 -> ids/InstId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                packed = U64 (slot.raw ()) bor (U64 byte_off bshl 32)
+                self.emit m/Inst{ .op = .dbg_declare, .ty = .void_ty, .aux_u32 = var_id.raw (), .aux_u64 = packed }
+
+        frameNote = fun self: ptr $R2 Self, kind: op/FrameNoteKind, tag: U64, live_vals: ptr $Ra slice ids/ValueId -> ids/InstId
+            with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                start = self.fn_ptr.pushArgs live_vals
+                self.emit m/Inst{
+                    .op = .frame_note
+                    .ty = .void_ty
+                    .args_start = start
+                    .args_len = /instr/castWrap U32 live_vals.len
+                    .aux_u32 = U32 (U8 kind)
+                    .aux_u64 = tag
+                }
