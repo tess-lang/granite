@@ -258,3 +258,150 @@ test aarch64_macho64_underscore_symbol_and_abs64_addend = fun () -> () with [
         ;; In-place 64-bit little-endian addend 0x12345678 must appear in the emitted Mach-O payload.
         needle = local [U8 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0]
         t/expect. /str/contains bs (@needle)[0 ..< 8]
+
+test aarch64_large_frame_byval_struct_call_preserves_scratch_gpr0 = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+
+        ;; 16-byte slice-like `{ ptr, i64 }` composite passed by value in `x0..x1` (`gpr_direct`).
+        flds = local [
+            tgt/AggField{ .byte_off = 0, .ty = .ptr }
+            tgt/AggField{ .byte_off = 8, .ty = .i64 }
+        ]
+        slice_agg = mod.addAggLayout 16 8 (@flds)[0 ..< 2]
+        callee_sym = mod.declareSymbol "consume_slice" .func .import false
+        sig_ps = local [tgt/AbiParam{ .ty = .ptr, .kind = .by_val, .agg_id = slice_agg.raw () }]
+        sig_id = mod.addCallSig (@sig_ps)[0 ..< 1] tgt/AbiParam{ .ty = .void_ty }
+
+        fid = mod.addFunc "call_byval_large_frame" .export .aapcs64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        big_slot = b.addStackSlot 512 16 ids/StrId.invalid
+        sl_slot = b.addStackSlot 16 8 ids/StrId.invalid
+        entry = b.createBlock ()
+        b.switchTo entry
+        bp = b.slotAddr big_slot 0
+        sp = b.slotAddr sl_slot 0
+        _ = b.store sp bp 0 8
+        c320 = b.iconst .i64 320
+        _ = b.store sp c320 8 8
+        ca = local [sp]
+        _ = b.callWithSig .void_ty callee_sym (@ca)[0 ..< 1] sig_id ids/ValueId.invalid
+        _ = b.ret null
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        dis = co.disasm.slice ()
+        ;; Staging the 2x8B chunks into `agg_stage_base` (beyond -256) must use `x17`, never clobbering `x16`.
+        t/expect. not /str/contains dis "str x9, [x16]"
+        t/expect. /str/contains dis "str x9, [x17]"
+        t/expect. /str/contains dis "ldur x9, [x16, #8]"
+
+test aarch64_large_frame_spill_cycle_preserves_scratch_gpr0 = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+
+        fid = mod.addFunc "spill_cycle_kernel" .export .aapcs64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+
+        entry = b.createBlock ()
+        hdr = b.createBlock ()
+        exit_b = b.createBlock ()
+        n = b.addBlockParam entry .i64
+
+        ;; 48 loop-carried values force >20 spill slots (`off < -256`) and a pure permutation cycle on back-edge.
+        hdr_ps = local [ids/ValueId.invalid] ** 48
+        pi = local USize 0
+        while pi < 48.
+            hdr_ps[pi] <- b.addBlockParam hdr .i64
+            pi <- pi + 1
+
+        b.switchTo entry
+        init_args = local [ids/ValueId.invalid] ** 48
+        ii = local USize 0
+        while ii < 48.
+            init_args[ii] <- b.binary .add .i64 n (b.iconst .i64 (U64 ii))
+            ii <- ii + 1
+        _ = b.jmp hdr (@init_args)[0 ..< 48]
+
+        b.switchTo hdr
+        c0 = b.iconst .i64 0
+        cond = b.icmp .sgt hdr_ps[0] c0
+        ;; Rotate all 48 values by 1 on the loop back-edge to guarantee a permutation cycle across deep spill slots.
+        rot_args = local [ids/ValueId.invalid] ** 48
+        ri = local USize 0
+        while ri < 48.
+            rot_args[ri] <- hdr_ps[(ri + 1) % 48]
+            ri <- ri + 1
+        _ = b.brIf cond hdr (@rot_args)[0 ..< 48] exit_b (/mem/emptySlice 'Shared ids/ValueId)
+
+        b.switchTo exit_b
+        _ = b.ret hdr_ps[47]
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        dis = co.disasm.slice ()
+        ;; Storing `x17` during a spill-to-spill copy inside a broken cycle must never clobber `x16`.
+        t/expect. not /str/contains dis "str x17, [x16]"
+        t/expect. /str/contains dis "str x17, [x9]"
+
+test aarch64_large_frame_ovf_spill_preserves_res1 = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+
+        fid = mod.addFunc "ovf_deep_spill_kernel" .export .aapcs64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+
+        entry = b.createBlock ()
+        x = b.addBlockParam entry .i64
+        b.switchTo entry
+
+        ;; Create 44 simultaneously live overflow-checked results so `res0` spills beyond -256.
+        vals = local [ids/ValueId.invalid] ** 44
+        ovfs = local [ids/ValueId.invalid] ** 44
+        i = local USize 0
+        while i < 44.
+            k = b.iconst .i64 (U64 (i + 1))
+            pr = b.binaryOvf .usub_ovf .i64 x k
+            vals[i] <- pr.val
+            ovfs[i] <- pr.overflow
+            i <- i + 1
+        acc = local vals[0]
+        j = local USize 1
+        while j < 44.
+            acc <- b.binary .add .i64 acc vals[j]
+            acc <- b.binary .add .i64 acc (b.unary .zext .i64 ovfs[j])
+            j <- j + 1
+        _ = b.ret acc
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        dis = co.disasm.slice ()
+        ;; Storing spilled `res0` (in `x16`) must save/restore `res1` (`x17`) around `str x16, [x17]`.
+        t/expect. /str/contains dis "str x16, [x17]"
+        t/expect. /str/contains dis "stur x17, [x29, #"
+        t/expect. /str/contains dis "ldur x17, [x29, #"

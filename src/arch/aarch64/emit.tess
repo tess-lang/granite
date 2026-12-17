@@ -194,12 +194,15 @@ private emitStoreToBaseOff = fun
                 .i32 => emitA64 text a64/Instruction{ .op = .stur, .rd = abi/wReg src_idx, .rn = base_reg, .imm = off, .addr_mode = .unscaled }
                 _ => emitA64 text a64/Instruction{ .op = .stur, .rd = abi/xReg src_idx, .rn = base_reg, .imm = off, .addr_mode = .unscaled }
     else
+        ;; Prefer `x17` for effective-address computation whenever neither `src_idx` nor `base_reg`
+        ;; uses `x17`, so live `x16` pointers (by-val struct staging, parallel-move cycle breaks)
+        ;; are preserved across large-offset frame stores.
         addr_reg = if is_fp.
             if base_reg == abi/xReg abi/scratch_gpr1. abi/scratch_gpr0 else abi/scratch_gpr1
-        else if src_idx == abi/scratch_gpr0.
-            abi/scratch_gpr1
-        else
+        else if src_idx == abi/scratch_gpr1 or base_reg == abi/xReg abi/scratch_gpr1.
             abi/scratch_gpr0
+        else
+            abi/scratch_gpr1
         emitAddBaseOff text addr_reg base_reg off
         if is_fp.
             emitA64 text a64/Instruction{ .op = .str_fp, .rd = abi/fpForType src_idx ty, .rn = abi/xReg addr_reg, .imm = 0, .addr_mode = .uoff }
@@ -257,6 +260,30 @@ private storeGprFrom = fun
             emitA64 text (a64/Instruction.movReg (abi/xReg loc.reg) (abi/xReg src_idx))
     else when loc.kind == .spill.
         emitStoreToBaseOff text src_idx .i64 .x29 (spillFpOff ectx loc.spill_slot)
+
+private storeOvfPair = fun
+    text: ptr $Rt (sec/ObjSection $R)
+    ectx: ptr $Re (EmitCtx R)
+    alloc: ptr $Ra (vr/AllocResult R)
+    res0: ids/ValueId
+    res1: ids/ValueId
+-> () with [
+    /mem/Read Re
+    /mem/Read Ra
+    /mem/ReadWrite Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    loc0 = alloc.locOf res0
+    need_save = loc0.kind == .spill and (spillFpOff ectx loc0.spill_slot < -256 or spillFpOff ectx loc0.spill_slot > 255)
+    when need_save.
+        ;; Storing `x16` to a deep spill slot uses `x17` for address materialization; preserve `res1`.
+        emitStoreToBaseOff text abi/scratch_gpr1 .i64 .x29 (tmpFpOff ectx 0)
+    storeGprFrom text ectx alloc abi/scratch_gpr0 res0
+    when need_save.
+        emitLoadFromBaseOff text abi/scratch_gpr1 .i64 .x29 (tmpFpOff ectx 0)
+    storeGprFrom text ectx alloc abi/scratch_gpr1 res1
 
 private loadFprTo = fun
     text: ptr $Rt (sec/ObjSection $R)
@@ -321,7 +348,17 @@ private emitMoveLoc = fun
         else if mv.src.kind == .spill and mv.dst.kind == .reg.
             emitLoadFromBaseOff text mv.dst.reg .i64 .x29 (spillFpOff ectx mv.src.spill_slot)
         else when mv.src.kind == .reg and mv.dst.kind == .spill.
-            emitStoreToBaseOff text mv.src.reg .i64 .x29 (spillFpOff ectx mv.dst.spill_slot)
+            off = spillFpOff ectx mv.dst.spill_slot
+            if mv.src.reg == abi/scratch_gpr1 and (off < -256 or off > 255).
+                ;; Spill-to-spill copy inside a broken cycle: `x16` may hold the cycle-break value
+                ;; while `x17` holds the value being stored, so preserve `x9` in `tmpFpOff 0`
+                ;; (always within `[-256, 255]`) for effective-address materialization.
+                emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+                emitAddBaseOff text 9 .x29 off
+                emitA64 text a64/Instruction{ .op = .str, .rd = abi/xReg mv.src.reg, .rn = .x9, .imm = 0, .addr_mode = .uoff }
+                emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+            else
+                emitStoreToBaseOff text mv.src.reg .i64 .x29 off
 
 private emitParallelMoves = fun
     R: Region
@@ -598,8 +635,7 @@ private emitIntBitInst = fun
                     _ => .cc
                 emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr1) ov_cond)
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
-            storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
-            storeGprFrom text ectx alloc abi/scratch_gpr1 ix.res1
+            storeOvfPair text ectx alloc ix.res0 ix.res1
         .smul_ovf | .umul_ovf => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             loadGprTo text ectx alloc ix.b abi/scratch_gpr1
@@ -634,8 +670,7 @@ private emitIntBitInst = fun
                 emitA64 text (a64/Instruction.movReg (abi/xReg abi/scratch_gpr0) (abi/xReg 9))
                 emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
-            storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
-            storeGprFrom text ectx alloc abi/scratch_gpr1 ix.res1
+            storeOvfPair text ectx alloc ix.res0 ix.res1
         .clz => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
@@ -987,8 +1022,8 @@ private emitMemAtomicInst = fun
             emitStoreToBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
             emitStoreToBaseOff text 11 .i64 .x29 (tmpFpOff ectx 2)
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
-            loadGprTo text ectx alloc ix.b 9
             loadGprTo text ectx alloc ix.c abi/scratch_gpr1
+            loadGprTo text ectx alloc ix.b 9
             ld_op : a64/Op = if ix.ty == .i8. .ldaxrb else if ix.ty == .i16. .ldaxrh else .ldaxr
             st_op : a64/Op = if ix.ty == .i8. .stlxrb else if ix.ty == .i16. .stlxrh else .stlxr
             r10 = abi/gpForType 10 ix.ty
