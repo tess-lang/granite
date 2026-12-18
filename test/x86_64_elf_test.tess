@@ -202,3 +202,95 @@ test x86_64_elf64_emit_header_and_determinism = fun () -> () with [
         defer c2.deinit ()
         t/expect. c2.isOk ()
         t/expect. /mem/eql (c1.obj_bytes.slice ()) (c2.obj_bytes.slice ())
+
+test x86_64_staged_reverse_order_matches_compile_module = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        buildSwitchPair = fun R: Region -> m/Module R with [
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            mod = local (m/Module R).init tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .pic }
+            unwind defer mod.deinit ()
+            _ = mod.addDataBytes "ro_tag" .internal .rodata 4 "TAG!" (/mem/emptySlice R m/DataReloc)
+
+            ;; Function 0: switch jump table + calls.
+            f0 = mod.addFunc "sw_fn" .export .sysv_x64
+            fp0 = mod.getFuncPtr f0
+            b0 = local (bld/FuncBuilder R).init fp0
+            b0.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b0.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            e0 = b0.createBlock ()
+            p0 = b0.addBlockParam e0 .i64
+            c0 = b0.createBlock ()
+            c1 = b0.createBlock ()
+            c2 = b0.createBlock ()
+            def_b = b0.createBlock ()
+            b0.switchTo e0
+            tgs = local [c0, c1, c2]
+            jt0 = fp0.addJumpTable def_b (@tgs)[0 ..< 3]
+            _ = b0.brTable p0 jt0
+            b0.switchTo c0
+            _ = b0.ret (b0.iconst .i64 11)
+            b0.switchTo c1
+            _ = b0.ret (b0.iconst .i64 22)
+            b0.switchTo c2
+            _ = b0.ret (b0.iconst .i64 33)
+            b0.switchTo def_b
+            _ = b0.ret (b0.iconst .i64 99)
+
+            ;; Function 1: second switch jump table to verify `.Ljt_*` symbol numbering stability.
+            f1 = mod.addFunc "sw_fn2" .export .sysv_x64
+            fp1 = mod.getFuncPtr f1
+            b1 = local (bld/FuncBuilder R).init fp1
+            b1.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b1.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            e1 = b1.createBlock ()
+            q0 = b1.addBlockParam e1 .i64
+            k0 = b1.createBlock ()
+            k1 = b1.createBlock ()
+            d1 = b1.createBlock ()
+            b1.switchTo e1
+            tgs1 = local [k0, k1]
+            jt1 = fp1.addJumpTable d1 (@tgs1)[0 ..< 2]
+            _ = b1.brTable q0 jt1
+            b1.switchTo k0
+            _ = b1.ret (b1.iconst .i64 100)
+            b1.switchTo k1
+            _ = b1.ret (b1.iconst .i64 200)
+            b1.switchTo d1
+            _ = b1.ret (b1.iconst .i64 300)
+            mod
+
+        opts = comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+        m_seq = local buildSwitchPair 'Shared
+        defer m_seq.deinit ()
+        out_seq = local comp/compileModule 'Shared @m_seq opts
+        defer out_seq.deinit ()
+        t/expect. out_seq.isOk ()
+
+        m_stg = local buildSwitchPair 'Shared
+        defer m_stg.deinit ()
+        pres = local comp/prepareModule 'Shared @m_stg opts
+        defer pres.deinit ()
+        t/expect. pres.isOk ()
+
+        ;; Compile functions in reverse order (1 then 0), then merge in 0..1 order.
+        cf1 = comp/compileFuncAt 'Shared 'Shared @m_stg @pres.prep (ids/FuncId.fromUSize 1) opts
+        cf0 = comp/compileFuncAt 'Shared 'Shared @m_stg @pres.prep (ids/FuncId.fromUSize 0) opts
+        cfs = local (/mem/ArrayList 'Shared (comp/CompiledFunc 'Shared)).empty
+        defer do
+            ci = local USize 0
+            while ci < cfs.len ().
+                (cfs.slice ())[ci].deinit ()
+                ci <- ci + 1
+            cfs.deinit ()
+        cfs.append cf0
+        cfs.append cf1
+        out_stg = local comp/finishModule 'Shared @m_stg @pres.prep (cfs.slice ()) opts
+        defer out_stg.deinit ()
+        t/expect. out_stg.isOk ()
+        t/expect. /mem/eql (out_seq.obj_bytes.slice ()) (out_stg.obj_bytes.slice ())

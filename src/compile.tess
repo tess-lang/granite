@@ -3,25 +3,49 @@
 ;;; produces on-demand disassembly and 1.3 debug location ranges.
 
 tgt = ~/target
+ids = ~/ir/ids
 m = ~/ir/module
 ver = ~/ir/verify
 pipe = ~/opt/pipeline
 vr = ~/regalloc/vreg
 sec = ~/obj/section
+cf_mod = ~/obj/compiled_func
+eh = ~/obj/eh_frame
 elf = ~/obj/elf
 macho = ~/obj/macho
 coff = ~/obj/coff
+abi_w64 = ~/arch/x86_64/abi_win64
 x86_emit = ~/arch/x86_64/emit
 a64_emit = ~/arch/aarch64/emit
 
-;;; Options controlling `compileModule`.
+;;; Re-exported staged compilation types for external/parallel drivers.
+public PreparedObj = cf_mod/PreparedObj
+public CompiledFunc = cf_mod/CompiledFunc
+
+;;; Options controlling `compileModule` and staged compilation entry points.
 public CompileOptions = struct {
     .opt_level: pipe/OptLevel = .basic
     .verify_ir: Bool = true
     .emit_disasm: Bool = false
 }
 
-;;; Output returned by `compileModule`, living purely in caller region `R`.
+;;; Output returned by `prepareModule`, holding header verification status and prepared `ObjFile` state.
+public PrepareResult = fun R: Region -> Type.
+    newtype struct {
+        .verify_res: ver/VerifyResult = ver/VerifyResult{}
+        .prep: cf_mod/PreparedObj R = (cf_mod/PreparedObj R).init tgt/Target{}
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.prep.deinit ()
+
+        isOk = fun self: ptr $R2 Self -> Bool with [/mem/Read R2].
+            ver/isOk self.verify_res
+
+;;; Output returned by `compileModule` / `finishModule`, living purely in caller region `R`.
 public CompileOutput = fun R: Region -> Type.
     newtype struct {
         .obj_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
@@ -42,6 +66,123 @@ public CompileOutput = fun R: Region -> Type.
 
         isOk = fun self: ptr $R2 Self -> Bool with [/mem/Read R2].
             ver/isOk self.verify_res and self.obj_bytes.len () > 0
+
+;;; Stage 1 of staged compilation: verifies module headers (when enabled), registers all module
+;;; symbols, and emits static data sections into `PrepareResult.prep`.
+public prepareModule = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    opts: CompileOptions
+-> PrepareResult R with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    res = local (PrepareResult R){
+        .verify_res = ver/VerifyResult{}
+        .prep = (cf_mod/PreparedObj R).init mod.target
+    }
+    unwind defer res.deinit ()
+
+    when opts.verify_ir.
+        hdr_res = ver/verifyModuleHeader mod
+        res.verify_res <- hdr_res
+        unless ver/isOk hdr_res.
+            return res
+
+    match mod.target.arch.
+        .x86_64 => x86_emit/prepareIntoObj R mod @res.prep.obj @res.prep.sym_to_obj @res.prep.text_idx @res.prep.rodata_idx @res.prep.tls_index_sym
+        .aarch64 => a64_emit/prepareIntoObj R mod @res.prep.obj @res.prep.sym_to_obj @res.prep.text_idx @res.prep.rodata_idx
+
+    res
+
+;;; Stage 2 of staged compilation: verifies, optimizes, register-allocates, and encodes function `fid`
+;;; independently with zero mutation of shared `PreparedObj` state.
+;;; Temporary scratch lives in `Rs` (caller may bind a per-worker `SlabArena`); output lives in `R`.
+public compileFuncAt = fun
+    R: Region
+    Rs: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    prep: ptr $Rp (cf_mod/PreparedObj $Rprep)
+    fid: ids/FuncId
+    opts: CompileOptions
+-> cf_mod/CompiledFunc R with [
+    /mem/Read Rmod
+    /mem/Read Rp
+    /mem/Read Rprep
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Rs
+    /mem/Alloc Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    sym_sl = prep.sym_to_obj.slice ()
+    match mod.target.arch.
+        .x86_64 => x86_emit/compileFuncWithPipeline R Rs mod sym_sl prep.tls_index_sym fid opts.verify_ir opts.opt_level
+        .aarch64 => a64_emit/compileFuncWithPipeline R Rs mod sym_sl fid opts.verify_ir opts.opt_level
+
+;;; Stage 3 of staged compilation: checks verification results and merges `compiled[0..nf-1]` into
+;;; `prep.obj` in deterministic function-ID order, then emits unwind tables and the object container.
+public finishModule = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    prep: ptr $Rp (cf_mod/PreparedObj R)
+    compiled: ptr $Rc slice (cf_mod/CompiledFunc R)
+    opts: CompileOptions
+-> CompileOutput R with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/Read Rc
+    /mem/ReadWrite Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (CompileOutput R).empty
+    unwind defer out.deinit ()
+
+    ;; Report the lowest-indexed verification error deterministically if any function failed.
+    vi = local USize 0
+    while vi < compiled.len.
+        unless ver/isOk compiled[vi].verify_res.
+            out.verify_res <- compiled[vi].verify_res
+            return out
+        vi <- vi + 1
+
+    cfis = local (/mem/ArrayList R eh/FuncCfi).empty
+    defer cfis.deinit ()
+    cfis.ensureCapacity compiled.len
+    sehs = local (/mem/ArrayList R abi_w64/Win64SehFunc).empty
+    defer sehs.deinit ()
+
+    match mod.target.arch.
+        .x86_64 => do
+            i = local USize 0
+            while i < compiled.len.
+                x86_emit/mergeCompiledFunc R @prep.obj prep.text_idx prep.rodata_idx (@compiled[i]) @cfis @sehs @out.debug_ranges
+                i <- i + 1
+            x86_emit/finalizeUnwind @prep.obj (cfis.slice ()) (sehs.slice ())
+            when opts.emit_disasm.
+                x86_emit/disassembleObj @prep.obj @out.disasm
+        .aarch64 => do
+            i = local USize 0
+            while i < compiled.len.
+                a64_emit/mergeCompiledFunc R @prep.obj @prep.text_idx @prep.text_chunk_idx prep.rodata_idx (@compiled[i]) @cfis @out.debug_ranges
+                i <- i + 1
+            a64_emit/finalizeUnwind @prep.obj (cfis.slice ())
+            when opts.emit_disasm.
+                a64_emit/disassembleObj @prep.obj @out.disasm
+
+    match tgt/objFormat mod.target.
+        .elf => elf/emitElf64 R @prep.obj @out.obj_bytes
+        .macho => macho/emitMachO64 R @prep.obj @out.obj_bytes
+        .coff => coff/emitCoff64 R @prep.obj @out.obj_bytes
+
+    out
 
 ;;; Compiles `mod` in-place (running optional verification and optimization passes) into a native
 ;;; relocatable object file (`.o`) in caller region `R`. 100% freestanding (`native` and `wasm32`).

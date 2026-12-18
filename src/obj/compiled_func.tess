@@ -1,0 +1,103 @@
+;;; Target-neutral staged per-function native compilation state (`PreparedObj`, `CompiledFunc`).
+;;;
+;;; Enables pure, freestanding per-function compilation with zero mutation of shared `ObjFile`
+;;; sections, followed by deterministic `0..nf-1` merging into the final relocatable object file.
+
+tgt = ~/target
+ver = ~/ir/verify
+vr = ~/regalloc/vreg
+sec = ~/obj/section
+eh = ~/obj/eh_frame
+abi_w64 = ~/arch/x86_64/abi_win64
+
+;;; Jump table emitted locally during per-function codegen and placed into `.rodata` on merge.
+public LocalJumpTable = struct {
+    ;;; Per-function jump table index matching `.Ljt_<func_sym_idx>_<jt_idx>` / `l_jt_<func_sym_idx>_<jt_idx>`.
+    .jt_idx: U32 = 0
+    ;;; Starting index in `CompiledFunc.jt_x86_addends` (or 4-byte entry index in `jt_a64_bytes`).
+    .entries_start: U32 = 0
+    ;;; Number of 4-byte jump-table entries.
+    .entries_len: U32 = 0
+}
+
+;;; Records a `.text` relocation whose `.sym_idx` targets a function-local jump table.
+public LocalJtTextReloc = struct {
+    ;;; Index into `CompiledFunc.text_relocs` to patch with the merged `.rodata` jump-table symbol.
+    .text_reloc_idx: U32 = 0
+    ;;; Jump table index into `CompiledFunc.jt_tables`.
+    .jt_idx: U32 = 0
+}
+
+;;; Shared object file state prepared once before per-function compilation.
+public PreparedObj = fun R: Region -> Type.
+    newtype struct {
+        ;;; Relocatable object container with symbols and static data sections already emitted.
+        .obj: sec/ObjFile R = (sec/ObjFile R).init tgt/Target{}
+        ;;; Active `.text` section index (may split into 32 MiB chunks on ELF AArch64 during merge).
+        .text_idx: U32 = 0
+        ;;; Current ELF AArch64 `.text.<N>` chunk counter.
+        .text_chunk_idx: U32 = 0
+        ;;; `.rodata` section index used for per-function switch jump tables.
+        .rodata_idx: U32 = 0
+        ;;; Mapping from SSA `SymId` index to `ObjFile.syms` index.
+        .sym_to_obj: /mem/ArrayList R U32 = (/mem/ArrayList R U32).empty
+        ;;; Win64 `_tls_index` symbol index (`0xFFFFFFFF` when unused).
+        .tls_index_sym: U32 = 0xFFFFFFFF
+    } with
+        ;;; Constructs an empty `PreparedObj` for `target`.
+        init = fun target: tgt/Target -> Self.
+            Self{ .obj = (sec/ObjFile R).init target }
+
+        ;;; Releases all owned sections, symbol maps, and buffers.
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.obj.deinit ()
+            self.sym_to_obj.deinit ()
+
+;;; Self-contained machine code, relocations, jump tables, and unwind metadata for one SSA function.
+public CompiledFunc = fun R: Region -> Type.
+    newtype struct {
+        ;;; Verification result for this function (`.ok` on success).
+        .verify_res: ver/VerifyResult = ver/VerifyResult{}
+        ;;; Object symbol index of the compiled function.
+        .func_sym_idx: U32 = 0
+        ;;; Function machine-code bytes starting at local offset 0 (intra-function branches resolved).
+        .text_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Relocations inside `.text_bytes` with offsets relative to function start (0).
+        .text_relocs: /mem/ArrayList R sec/ObjReloc = (/mem/ArrayList R sec/ObjReloc).empty
+        ;;; Function-local switch jump tables to append to `.rodata` during merge.
+        .jt_tables: /mem/ArrayList R LocalJumpTable = (/mem/ArrayList R LocalJumpTable).empty
+        ;;; `.text_relocs` entries referencing local jump tables by index.
+        .jt_text_relocs: /mem/ArrayList R LocalJtTextReloc = (/mem/ArrayList R LocalJtTextReloc).empty
+        ;;; `x86_64` per-entry target offsets relative to function start for `.rodata` `.pc32` relocs.
+        .jt_x86_addends: /mem/ArrayList R I64 = (/mem/ArrayList R I64).empty
+        ;;; `aarch64` pre-patched little-endian `I32` jump-table entry bytes (zero `.rodata` relocs).
+        .jt_a64_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; DWARF `.eh_frame` CFI metadata for this function.
+        .cfi: eh/FuncCfi = eh/FuncCfi{}
+        ;;; Whether `seh` holds valid Win64 COFF SEH metadata.
+        .has_seh: Bool = false
+        ;;; Win64 SEH `.pdata`/`.xdata` metadata for this function.
+        .seh: abi_w64/Win64SehFunc = abi_w64/Win64SehFunc{}
+        ;;; Function-relative debug variable location ranges.
+        .debug_ranges: /mem/ArrayList R vr/DebugRange = (/mem/ArrayList R vr/DebugRange).empty
+    } with
+        ;;; Constructs an empty `CompiledFunc`.
+        empty = Self{}
+
+        ;;; Releases all owned buffers.
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.text_bytes.deinit ()
+            self.text_relocs.deinit ()
+            self.jt_tables.deinit ()
+            self.jt_text_relocs.deinit ()
+            self.jt_x86_addends.deinit ()
+            self.jt_a64_bytes.deinit ()
+            self.debug_ranges.deinit ()
