@@ -184,7 +184,7 @@ public runMem2RegWithCfg = fun
                 when sdb_sl[s_idx] != blk_gen.
                     sdb_sl[s_idx] <- blk_gen
                     (def_blocks.getPtr s_idx catch unreachable).append bid
-            else
+            else when not op/isDebugMetaOp ix.op.
                 disqualifySlotVal sp_sl vts_sl nv ix.a
                 disqualifySlotVal sp_sl vts_sl nv ix.b
                 disqualifySlotVal sp_sl vts_sl nv ix.c
@@ -453,6 +453,31 @@ public runMem2RegWithCfg = fun
         vr0 <- vr0 + 1
     vr_sl = val_remap.slice ()
 
+    ;; Map promoted slots to debug variable IDs when `.dbg_declare` annotations exist.
+    has_dbg_vars = f.debug_vars.len () > 0
+    prom_dbg_var = local (/mem/ArrayList R U32).empty
+    defer prom_dbg_var.deinit ()
+    when has_dbg_vars.
+        prom_dbg_var.resizeFill n_prom 0xFFFFFFFF
+        pdv_init = prom_dbg_var.slice ()
+        ri_d = local USize 0
+        while ri_d < rpo.len.
+            cur_d = local f.blocks[rpo[ri_d].toUSize ()].first
+            while cur_d.isValid ().
+                ix_d = f.getInst cur_d
+                nxt_d = ix_d.next
+                when ix_d.op == .dbg_declare.
+                    slot_raw = /instr/castWrap U32 (ix_d.aux_u64 band 0xFFFFFFFF)
+                    byte_off = /instr/castWrap U32 (ix_d.aux_u64 bshr 32)
+                    when byte_off == 0 and USize slot_raw < ns.
+                        pr = stp_sl[USize slot_raw]
+                        when pr != 0xFFFFFFFF.
+                            pdv_init[USize pr] <- ix_d.aux_u32
+                            f.removeInst cur_d
+                cur_d <- nxt_d
+            ri_d <- ri_d + 1
+    pdv_sl = prom_dbg_var.slice ()
+
     undo = local (/mem/ArrayList R UndoEntry).empty
     defer undo.deinit ()
     arg_buf = local (/mem/ArrayList R ids/ValueId).empty
@@ -472,12 +497,23 @@ public runMem2RegWithCfg = fun
 
             ;; Bind sparse block-parameter phis at entry of `bid`.
             bphis = block_phis[bidx].slice ()
+            first_inst = f.blocks[bidx].first
             bpi = local USize 0
             while bpi < bphis.len.
                 pe = bphis[bpi]
                 pui = USize pe.prom_idx
                 undo.append UndoEntry{ .prom_idx = pe.prom_idx, .prev = cv_sl[pui] }
                 cv_sl[pui] <- pe.val
+                when has_dbg_vars and first_inst.isValid ().
+                    dvid = pdv_sl[pui]
+                    when dvid != 0xFFFFFFFF.
+                        dv_ix = f.allocInst m/Inst{
+                            .op = .dbg_value
+                            .a = pe.val
+                            .aux_u32 = dvid
+                            .loc = (f.getInst first_inst).loc
+                        }
+                        f.insertInstBefore first_inst dv_ix
                 bpi <- bpi + 1
 
             ;; Walk instructions: record load remaps, update reaching defs on stores, remove both.
@@ -513,6 +549,16 @@ public runMem2RegWithCfg = fun
                             pui = USize p_raw
                             undo.append UndoEntry{ .prom_idx = p_raw, .prev = cv_sl[pui] }
                             cv_sl[pui] <- ix.b
+                            when has_dbg_vars.
+                                dvid = pdv_sl[pui]
+                                when dvid != 0xFFFFFFFF.
+                                    dv_ix = f.allocInst m/Inst{
+                                        .op = .dbg_value
+                                        .a = ix.b
+                                        .aux_u32 = dvid
+                                        .loc = ix.loc
+                                    }
+                                    f.insertInstBefore cur dv_ix
                             f.removeInst cur
                 cur <- nxt
 

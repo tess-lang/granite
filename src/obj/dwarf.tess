@@ -1,0 +1,657 @@
+;;; Pure-Tess freestanding DWARF v4 debug information emitter for ELF64 and Mach-O 64.
+;;;
+;;; Emits `.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`, `.debug_ranges`, and
+;;; (in `.full` mode) `.debug_loc` directly from `CompiledFunc` `PcLoc` and `VarLocRange` tables.
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+vr = ~/regalloc/vreg
+sec = ~/obj/section
+cf_mod = ~/obj/compiled_func
+abi_x64 = ~/arch/x86_64/abi_sysv
+
+;; DWARF tags
+private DW_TAG_array_type : U64 = 0x01
+private DW_TAG_enumeration_type : U64 = 0x04
+private DW_TAG_formal_parameter : U64 = 0x05
+private DW_TAG_member : U64 = 0x0D
+private DW_TAG_pointer_type : U64 = 0x0F
+private DW_TAG_compile_unit : U64 = 0x11
+private DW_TAG_structure_type : U64 = 0x13
+private DW_TAG_subrange_type : U64 = 0x21
+private DW_TAG_base_type : U64 = 0x24
+private DW_TAG_enumerator : U64 = 0x28
+private DW_TAG_subprogram : U64 = 0x2E
+private DW_TAG_variable : U64 = 0x34
+
+;; DWARF attributes
+private DW_AT_location : U64 = 0x02
+private DW_AT_name : U64 = 0x03
+private DW_AT_byte_size : U64 = 0x0B
+private DW_AT_stmt_list : U64 = 0x10
+private DW_AT_low_pc : U64 = 0x11
+private DW_AT_high_pc : U64 = 0x12
+private DW_AT_language : U64 = 0x13
+private DW_AT_comp_dir : U64 = 0x1B
+private DW_AT_const_value : U64 = 0x1C
+private DW_AT_producer : U64 = 0x25
+private DW_AT_upper_bound : U64 = 0x2F
+private DW_AT_data_member_location : U64 = 0x38
+private DW_AT_decl_file : U64 = 0x3A
+private DW_AT_decl_line : U64 = 0x3B
+private DW_AT_encoding : U64 = 0x3E
+private DW_AT_external : U64 = 0x3F
+private DW_AT_frame_base : U64 = 0x40
+private DW_AT_type : U64 = 0x49
+private DW_AT_ranges : U64 = 0x55
+private DW_AT_linkage_name : U64 = 0x6E
+
+;; DWARF forms
+private DW_FORM_addr : U64 = 0x01
+private DW_FORM_data2 : U64 = 0x05
+private DW_FORM_data4 : U64 = 0x06
+private DW_FORM_data1 : U64 = 0x0B
+private DW_FORM_sdata : U64 = 0x0D
+private DW_FORM_strp : U64 = 0x0E
+private DW_FORM_ref4 : U64 = 0x13
+private DW_FORM_sec_offset : U64 = 0x17
+private DW_FORM_exprloc : U64 = 0x18
+
+;; DWARF base-type encodings & expression ops
+private DW_ATE_boolean : U8 = 0x02
+private DW_ATE_float : U8 = 0x04
+private DW_ATE_signed : U8 = 0x05
+private DW_ATE_unsigned : U8 = 0x07
+
+private DW_OP_reg0 : U8 = 0x50
+private DW_OP_regx : U8 = 0x90
+private DW_OP_fbreg : U8 = 0x91
+
+private DW_LANG_C11 : U16 = 0x001D
+
+private appendUleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        while true.
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            if v != 0.
+                out.append (b bor 0x80)
+            else
+                out.append b
+                break
+
+private appendSleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: I64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        while true.
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            done = (v == 0 and b band 0x40 == 0) or (v == -1 and b band 0x40 != 0)
+            if done.
+                out.append b
+                break
+            else
+                out.append (b bor 0x80)
+
+private pushAbbrevEntry = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    code: U64
+    tag: U64
+    has_children: Bool
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    appendUleb128 out code
+    appendUleb128 out tag
+    out.append (if has_children. U8 1 else U8 0)
+
+private pushAttr = fun out: ptr $Ro (/mem/ArrayList $R U8), attr: U64, form: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        appendUleb128 out attr
+        appendUleb128 out form
+
+private endAbbrevEntry = fun out: ptr $Ro (/mem/ArrayList $R U8) -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append 0
+        out.append 0
+
+private addDebugStr = fun
+    strtab: ptr $Rs (/mem/ArrayList $R U8)
+    s: ptr $Rsrc slice U8
+-> U32 with [/mem/Read Rsrc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    off = /instr/castWrap U32 (strtab.len ())
+    strtab.appendSlice s
+    strtab.append 0
+    off
+
+private pushSecOff32 = fun
+    s: ptr $Rs (sec/ObjSection $R)
+    is_elf: Bool
+    target_sym: U32
+    off: U32
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    if is_elf.
+        pos = U64 (s.bytes.len ())
+        sec/pushU32 @s.bytes 0
+        s.relocs.append sec/ObjReloc{
+            .offset = pos
+            .sym_idx = target_sym
+            .addend = I64 off
+            .kind = .abs32
+        }
+    else
+        sec/pushU32 @s.bytes off
+
+private pushAddr64Reloc = fun
+    s: ptr $Rs (sec/ObjSection $R)
+    target_sym: U32
+    addend: I64
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    pos = U64 (s.bytes.len ())
+    sec/pushU64 @s.bytes 0
+    s.relocs.append sec/ObjReloc{
+        .offset = pos
+        .sym_idx = target_sym
+        .addend = addend
+        .kind = .abs64
+    }
+
+private dwarfRegForLoc = fun arch: tgt/Arch, loc: vr/Loc -> U64.
+    if arch == .x86_64.
+        if loc.cls == .gpr. U64 (abi_x64/dwarfRegNum loc.reg)
+        else U64 (17 + loc.reg)
+    else
+        if loc.cls == .gpr. U64 loc.reg
+        else U64 (64 + loc.reg)
+
+private encodeVarLocExpr = fun
+    arch: tgt/Arch
+    vlr: cf_mod/VarLocRange
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.clear ()
+    if vlr.is_slot.
+        out.append DW_OP_fbreg
+        appendSleb128 out (I64 vlr.fp_off)
+    else when vlr.loc.kind == .reg.
+        dreg = dwarfRegForLoc arch vlr.loc
+        if dreg < 32.
+            out.append (DW_OP_reg0 + /instr/castWrap U8 dreg)
+        else
+            out.append DW_OP_regx
+            appendUleb128 out dreg
+
+;;; Emits DWARF v4 debug sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`,
+;;; `.debug_ranges`, and in `.full` mode `.debug_loc`) into `obj`.
+public emitDwarf4 = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    obj: ptr $Ro (sec/ObjFile R)
+    compiled: ptr $Rc slice (cf_mod/CompiledFunc R)
+    level: tgt/DebugInfoLevel
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/Read Rc
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when level == .none. return
+    is_elf = tgt/objFormat mod.target == .elf
+    is_full = level == .full
+    arch = mod.target.arch
+    nf = compiled.len
+    nfiles = mod.source_files.len ()
+    min_inst_len : U8 = if arch == .aarch64. 4 else 1
+
+    ;; Create DWARF sections and section-start anchor symbols for ELF `.abs32` cross-section relocs.
+    abbrev_idx = obj.getOrCreateSection ".debug_abbrev" .debug 1
+    info_idx = obj.getOrCreateSection ".debug_info" .debug 1
+    line_idx = obj.getOrCreateSection ".debug_line" .debug 1
+    str_idx = obj.getOrCreateSection ".debug_str" .debug 1
+    ranges_idx = obj.getOrCreateSection ".debug_ranges" .debug 1
+    loc_idx = if is_full. obj.getOrCreateSection ".debug_loc" .debug 1 else U32 0xFFFFFFFF
+
+    abbrev_sym = obj.getOrAddSym ".Ldebug_abbrev0" .data .internal false
+    obj.defineSym abbrev_sym abbrev_idx 0 0
+    line_sym = obj.getOrAddSym ".Ldebug_line0" .data .internal false
+    obj.defineSym line_sym line_idx 0 0
+    str_sym = obj.getOrAddSym ".Ldebug_str0" .data .internal false
+    obj.defineSym str_sym str_idx 0 0
+    ranges_sym = obj.getOrAddSym ".Ldebug_ranges0" .data .internal false
+    obj.defineSym ranges_sym ranges_idx 0 0
+    loc_sym = if is_full. do
+        ls = obj.getOrAddSym ".Ldebug_loc0" .data .internal false
+        obj.defineSym ls loc_idx 0 0
+        ls
+    else U32 0xFFFFFFFF
+
+    ;; Build `.debug_str` deduplicated pool.
+    dstr = local (/mem/ArrayList R U8).empty
+    defer dstr.deinit ()
+    dstr.append 0
+    str_cache = local (/mem/HashMap R U32 U32).empty
+    defer str_cache.deinit ()
+
+    prod_off = addDebugStr @dstr "tess 0.2.0"
+    cu_name_off = if nfiles > 0. addDebugStr @dstr (mod.getStr mod.source_files[0]) else addDebugStr @dstr "<module>"
+    comp_dir_off = if mod.comp_dir.isValid (). addDebugStr @dstr (mod.getStr mod.comp_dir) else addDebugStr @dstr "."
+
+    ;; Emit `.debug_abbrev`.
+    ab_sec = obj.getSectionPtr abbrev_idx
+    ;; 1: DW_TAG_compile_unit (with children)
+    pushAbbrevEntry @ab_sec.bytes 1 DW_TAG_compile_unit true
+    pushAttr @ab_sec.bytes DW_AT_producer DW_FORM_strp
+    pushAttr @ab_sec.bytes DW_AT_language DW_FORM_data2
+    pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+    pushAttr @ab_sec.bytes DW_AT_comp_dir DW_FORM_strp
+    pushAttr @ab_sec.bytes DW_AT_stmt_list DW_FORM_sec_offset
+    pushAttr @ab_sec.bytes DW_AT_low_pc DW_FORM_addr
+    pushAttr @ab_sec.bytes DW_AT_ranges DW_FORM_sec_offset
+    endAbbrevEntry @ab_sec.bytes
+
+    ;; 2: DW_TAG_subprogram (no children)
+    pushAbbrevEntry @ab_sec.bytes 2 DW_TAG_subprogram false
+    pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+    pushAttr @ab_sec.bytes DW_AT_decl_file DW_FORM_data4
+    pushAttr @ab_sec.bytes DW_AT_decl_line DW_FORM_data4
+    pushAttr @ab_sec.bytes DW_AT_low_pc DW_FORM_addr
+    pushAttr @ab_sec.bytes DW_AT_high_pc DW_FORM_data4
+    pushAttr @ab_sec.bytes DW_AT_frame_base DW_FORM_exprloc
+    pushAttr @ab_sec.bytes DW_AT_external DW_FORM_data1
+    endAbbrevEntry @ab_sec.bytes
+
+    ;; 3: DW_TAG_subprogram (with children)
+    pushAbbrevEntry @ab_sec.bytes 3 DW_TAG_subprogram true
+    pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+    pushAttr @ab_sec.bytes DW_AT_decl_file DW_FORM_data4
+    pushAttr @ab_sec.bytes DW_AT_decl_line DW_FORM_data4
+    pushAttr @ab_sec.bytes DW_AT_low_pc DW_FORM_addr
+    pushAttr @ab_sec.bytes DW_AT_high_pc DW_FORM_data4
+    pushAttr @ab_sec.bytes DW_AT_frame_base DW_FORM_exprloc
+    pushAttr @ab_sec.bytes DW_AT_external DW_FORM_data1
+    endAbbrevEntry @ab_sec.bytes
+
+    when is_full.
+        ;; 4: DW_TAG_base_type
+        pushAbbrevEntry @ab_sec.bytes 4 DW_TAG_base_type false
+        pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+        pushAttr @ab_sec.bytes DW_AT_encoding DW_FORM_data1
+        pushAttr @ab_sec.bytes DW_AT_byte_size DW_FORM_data1
+        endAbbrevEntry @ab_sec.bytes
+
+        ;; 5: DW_TAG_pointer_type (void*)
+        pushAbbrevEntry @ab_sec.bytes 5 DW_TAG_pointer_type false
+        pushAttr @ab_sec.bytes DW_AT_byte_size DW_FORM_data1
+        endAbbrevEntry @ab_sec.bytes
+
+        ;; 6: DW_TAG_formal_parameter (inline exprloc)
+        pushAbbrevEntry @ab_sec.bytes 6 DW_TAG_formal_parameter false
+        pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+        pushAttr @ab_sec.bytes DW_AT_decl_file DW_FORM_data4
+        pushAttr @ab_sec.bytes DW_AT_decl_line DW_FORM_data4
+        pushAttr @ab_sec.bytes DW_AT_type DW_FORM_ref4
+        pushAttr @ab_sec.bytes DW_AT_location DW_FORM_exprloc
+        endAbbrevEntry @ab_sec.bytes
+
+        ;; 7: DW_TAG_variable (inline exprloc)
+        pushAbbrevEntry @ab_sec.bytes 7 DW_TAG_variable false
+        pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+        pushAttr @ab_sec.bytes DW_AT_decl_file DW_FORM_data4
+        pushAttr @ab_sec.bytes DW_AT_decl_line DW_FORM_data4
+        pushAttr @ab_sec.bytes DW_AT_type DW_FORM_ref4
+        pushAttr @ab_sec.bytes DW_AT_location DW_FORM_exprloc
+        endAbbrevEntry @ab_sec.bytes
+
+        ;; 8: DW_TAG_formal_parameter (loclist sec_offset)
+        pushAbbrevEntry @ab_sec.bytes 8 DW_TAG_formal_parameter false
+        pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+        pushAttr @ab_sec.bytes DW_AT_decl_file DW_FORM_data4
+        pushAttr @ab_sec.bytes DW_AT_decl_line DW_FORM_data4
+        pushAttr @ab_sec.bytes DW_AT_type DW_FORM_ref4
+        pushAttr @ab_sec.bytes DW_AT_location DW_FORM_sec_offset
+        endAbbrevEntry @ab_sec.bytes
+
+        ;; 9: DW_TAG_variable (loclist sec_offset)
+        pushAbbrevEntry @ab_sec.bytes 9 DW_TAG_variable false
+        pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+        pushAttr @ab_sec.bytes DW_AT_decl_file DW_FORM_data4
+        pushAttr @ab_sec.bytes DW_AT_decl_line DW_FORM_data4
+        pushAttr @ab_sec.bytes DW_AT_type DW_FORM_ref4
+        pushAttr @ab_sec.bytes DW_AT_location DW_FORM_sec_offset
+        endAbbrevEntry @ab_sec.bytes
+
+        ;; 10: DW_TAG_structure_type / 11: DW_TAG_member / 12-13: enum / 14-15: array
+        pushAbbrevEntry @ab_sec.bytes 10 DW_TAG_structure_type true
+        pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+        pushAttr @ab_sec.bytes DW_AT_byte_size DW_FORM_data4
+        endAbbrevEntry @ab_sec.bytes
+
+        pushAbbrevEntry @ab_sec.bytes 11 DW_TAG_member false
+        pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+        pushAttr @ab_sec.bytes DW_AT_type DW_FORM_ref4
+        pushAttr @ab_sec.bytes DW_AT_data_member_location DW_FORM_data4
+        endAbbrevEntry @ab_sec.bytes
+
+        pushAbbrevEntry @ab_sec.bytes 12 DW_TAG_enumeration_type true
+        pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+        pushAttr @ab_sec.bytes DW_AT_byte_size DW_FORM_data1
+        pushAttr @ab_sec.bytes DW_AT_encoding DW_FORM_data1
+        endAbbrevEntry @ab_sec.bytes
+
+        pushAbbrevEntry @ab_sec.bytes 13 DW_TAG_enumerator false
+        pushAttr @ab_sec.bytes DW_AT_name DW_FORM_strp
+        pushAttr @ab_sec.bytes DW_AT_const_value DW_FORM_sdata
+        endAbbrevEntry @ab_sec.bytes
+
+        pushAbbrevEntry @ab_sec.bytes 14 DW_TAG_array_type true
+        pushAttr @ab_sec.bytes DW_AT_type DW_FORM_ref4
+        endAbbrevEntry @ab_sec.bytes
+
+        pushAbbrevEntry @ab_sec.bytes 15 DW_TAG_subrange_type false
+        pushAttr @ab_sec.bytes DW_AT_upper_bound DW_FORM_data4
+        endAbbrevEntry @ab_sec.bytes
+
+    ab_sec.bytes.append 0
+
+    ;; Emit `.debug_ranges` covering every non-empty compiled function.
+    rng_sec = obj.getSectionPtr ranges_idx
+    ci_r = local USize 0
+    while ci_r < nf.
+        cf_r = @compiled[ci_r]
+        fsz_r = U64 (cf_r.text_bytes.len ())
+        when fsz_r > 0.
+            pushAddr64Reloc rng_sec cf_r.func_sym_idx 0
+            pushAddr64Reloc rng_sec cf_r.func_sym_idx (/instr/castWrap I64 fsz_r)
+        ci_r <- ci_r + 1
+    sec/pushU64 @rng_sec.bytes 0
+    sec/pushU64 @rng_sec.bytes 0
+
+    ;; Emit `.debug_line` (DWARF v4 line number program).
+    ln_sec = obj.getSectionPtr line_idx
+    sec/pushU32 @ln_sec.bytes 0
+    sec/pushU16 @ln_sec.bytes 4
+    hdr_len_pos = ln_sec.bytes.len ()
+    sec/pushU32 @ln_sec.bytes 0
+    hdr_body_start = ln_sec.bytes.len ()
+    ln_sec.bytes.append min_inst_len
+    ln_sec.bytes.append 1
+    ln_sec.bytes.append 1
+    ln_sec.bytes.append (/refl/bitCast U8 (I8 -5))
+    ln_sec.bytes.append 14
+    ln_sec.bytes.append 13
+    ;; Standard opcode lengths for opcodes 1..12
+    std_lens = local (array 12 U8) [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+    ln_sec.bytes.appendSlice (@std_lens)[0 ..< 12]
+    ;; Include directories (empty)
+    ln_sec.bytes.append 0
+    ;; File names (1-based)
+    max_file_1b = local U32 1
+    if nfiles > 0.
+        max_file_1b <- /instr/castWrap U32 nfiles
+        fi_l = local USize 0
+        while fi_l < nfiles.
+            ln_sec.bytes.appendSlice (mod.getStr mod.source_files[fi_l])
+            ln_sec.bytes.append 0
+            ln_sec.bytes.append 0
+            ln_sec.bytes.append 0
+            ln_sec.bytes.append 0
+            fi_l <- fi_l + 1
+    else
+        ln_sec.bytes.appendSlice "<unknown>"
+        ln_sec.bytes.append 0
+        ln_sec.bytes.append 0
+        ln_sec.bytes.append 0
+        ln_sec.bytes.append 0
+    ln_sec.bytes.append 0
+    hdr_len = /instr/castWrap U32 (ln_sec.bytes.len () - hdr_body_start)
+    sec/patchU32 (ln_sec.bytes.slice ()) hdr_len_pos hdr_len
+
+    min_step = U32 min_inst_len
+    ci_l = local USize 0
+    while ci_l < nf.
+        cf_l = @compiled[ci_l]
+        fsz = /instr/castWrap U32 (cf_l.text_bytes.len ())
+        f_l = @mod.funcs[USize cf_l.func_idx]
+        pls = cf_l.pc_locs.slice ()
+        has_decl = op/hasSourceLoc f_l.decl_loc
+        when fsz > 0 and (pls.len > 0 or has_decl).
+            ;; DW_LNE_set_address (extended op 2, len 9)
+            ln_sec.bytes.append 0
+            ln_sec.bytes.append 9
+            ln_sec.bytes.append 2
+            pushAddr64Reloc ln_sec cf_l.func_sym_idx 0
+
+            cur_pc = local U32 0
+            cur_file = local U32 1
+            cur_line = local I64 1
+            cur_col = local U32 0
+
+            if pls.len > 0.
+                pi = local USize 0
+                while pi < pls.len.
+                    pl = pls[pi]
+                    f1 = if pl.loc.file_id < max_file_1b. pl.loc.file_id + 1 else U32 1
+                    when f1 != cur_file.
+                        ln_sec.bytes.append 4
+                        appendUleb128 @ln_sec.bytes (U64 f1)
+                        cur_file <- f1
+                    col32 = U32 pl.loc.col
+                    when col32 != cur_col.
+                        ln_sec.bytes.append 5
+                        appendUleb128 @ln_sec.bytes (U64 col32)
+                        cur_col <- col32
+                    nl = I64 pl.loc.line
+                    when nl != cur_line.
+                        ln_sec.bytes.append 3
+                        appendSleb128 @ln_sec.bytes (nl - cur_line)
+                        cur_line <- nl
+                    when pl.pc_off > cur_pc.
+                        steps = (pl.pc_off - cur_pc) / min_step
+                        when steps > 0.
+                            ln_sec.bytes.append 2
+                            appendUleb128 @ln_sec.bytes (U64 steps)
+                            cur_pc <- cur_pc + steps * min_step
+                    ;; DW_LNS_copy
+                    ln_sec.bytes.append 1
+                    pi <- pi + 1
+            else
+                f1 = if f_l.decl_loc.file_id < max_file_1b. f_l.decl_loc.file_id + 1 else U32 1
+                when f1 != cur_file.
+                    ln_sec.bytes.append 4
+                    appendUleb128 @ln_sec.bytes (U64 f1)
+                when f_l.decl_loc.col > 0.
+                    ln_sec.bytes.append 5
+                    appendUleb128 @ln_sec.bytes (U64 f_l.decl_loc.col)
+                nl = I64 f_l.decl_loc.line
+                when nl != cur_line.
+                    ln_sec.bytes.append 3
+                    appendSleb128 @ln_sec.bytes (nl - cur_line)
+                ln_sec.bytes.append 1
+
+            when fsz > cur_pc.
+                rem_steps = (fsz - cur_pc) / min_step
+                when rem_steps > 0.
+                    ln_sec.bytes.append 2
+                    appendUleb128 @ln_sec.bytes (U64 rem_steps)
+            ;; DW_LNE_end_sequence (extended op 1, len 1)
+            ln_sec.bytes.append 0
+            ln_sec.bytes.append 1
+            ln_sec.bytes.append 1
+        ci_l <- ci_l + 1
+
+    ln_unit_len = /instr/castWrap U32 (ln_sec.bytes.len () - 4)
+    sec/patchU32 (ln_sec.bytes.slice ()) 0 ln_unit_len
+
+    ;; Emit `.debug_info` (and `.debug_loc` when `.full`).
+    info_sec = obj.getSectionPtr info_idx
+    sec/pushU32 @info_sec.bytes 0
+    sec/pushU16 @info_sec.bytes 4
+    pushSecOff32 info_sec is_elf abbrev_sym 0
+    info_sec.bytes.append 8
+
+    ;; Root DW_TAG_compile_unit (abbrev 1)
+    appendUleb128 @info_sec.bytes 1
+    pushSecOff32 info_sec is_elf str_sym prod_off
+    sec/pushU16 @info_sec.bytes DW_LANG_C11
+    pushSecOff32 info_sec is_elf str_sym cu_name_off
+    pushSecOff32 info_sec is_elf str_sym comp_dir_off
+    pushSecOff32 info_sec is_elf line_sym 0
+    sec/pushU64 @info_sec.bytes 0
+    pushSecOff32 info_sec is_elf ranges_sym 0
+
+    ;; Emit primitive SSA scalar type DIEs in `.full` mode (indexed by `U8 tgt/Type`, 0..8).
+    ssa_type_die = local [U32 0] ** 9
+    when is_full.
+        emitBaseTy = fun
+            info_s: ptr $Ri (sec/ObjSection R)
+            str_b: ptr $Rs (/mem/ArrayList R U8)
+            name: ptr 'Constant slice U8
+            enc: U8
+            sz: U8
+        -> U32 with [
+            /mem/ReadWrite Ri
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            die_off = /instr/castWrap U32 (info_s.bytes.len ())
+            noff = addDebugStr str_b name
+            appendUleb128 @info_s.bytes 4
+            pushSecOff32 info_s is_elf str_sym noff
+            info_s.bytes.append enc
+            info_s.bytes.append sz
+            die_off
+
+        ssa_type_die[1] <- emitBaseTy info_sec @dstr "I8" DW_ATE_signed 1
+        ssa_type_die[2] <- emitBaseTy info_sec @dstr "I16" DW_ATE_signed 2
+        ssa_type_die[3] <- emitBaseTy info_sec @dstr "I32" DW_ATE_signed 4
+        ssa_type_die[4] <- emitBaseTy info_sec @dstr "I64" DW_ATE_signed 8
+        ssa_type_die[5] <- emitBaseTy info_sec @dstr "F32" DW_ATE_float 4
+        ssa_type_die[6] <- emitBaseTy info_sec @dstr "F64" DW_ATE_float 8
+        ;; Pointer type DIE (abbrev 5)
+        ptr_die = /instr/castWrap U32 (info_sec.bytes.len ())
+        appendUleb128 @info_sec.bytes 5
+        info_sec.bytes.append 8
+        ssa_type_die[7] <- ptr_die
+        ssa_type_die[8] <- emitBaseTy info_sec @dstr "V128" DW_ATE_unsigned 16
+        ssa_type_die[0] <- ssa_type_die[4]
+
+    fp_reg_op : U8 = if arch == .aarch64. DW_OP_reg0 + 29 else DW_OP_reg0 + 6
+    expr_buf = local (/mem/ArrayList R U8).empty
+    defer expr_buf.deinit ()
+
+    ;; Emit one DW_TAG_subprogram per compiled function.
+    ci_i = local USize 0
+    while ci_i < nf.
+        cf_i = @compiled[ci_i]
+        fsz_i = /instr/castWrap U32 (cf_i.text_bytes.len ())
+        when fsz_i > 0.
+            f_i = @mod.funcs[USize cf_i.func_idx]
+            sym_m = mod.symbols[f_i.sym.toUSize ()]
+            disp_sid = if f_i.display_name.isValid (). f_i.display_name else sym_m.name
+            d_raw = disp_sid.raw ()
+            disp_off = match str_cache.get d_raw.
+                val h => h
+                null => do
+                    o = addDebugStr @dstr (mod.getStr disp_sid)
+                    str_cache.put d_raw o
+                    o
+            dvars = f_i.debug_vars.slice ()
+            vlocs = cf_i.var_locs.slice ()
+            has_kids = is_full and dvars.len > 0 and vlocs.len > 0
+
+            appendUleb128 @info_sec.bytes (if has_kids. 3 else 2)
+            pushSecOff32 info_sec is_elf str_sym disp_off
+            df1 = if f_i.decl_loc.file_id < max_file_1b. f_i.decl_loc.file_id + 1 else U32 1
+            sec/pushU32 @info_sec.bytes df1
+            sec/pushU32 @info_sec.bytes f_i.decl_loc.line
+            pushAddr64Reloc info_sec cf_i.func_sym_idx 0
+            sec/pushU32 @info_sec.bytes fsz_i
+            ;; DW_AT_frame_base exprloc: 1-byte register op (`DW_OP_reg6` RBP / `DW_OP_reg29` X29)
+            appendUleb128 @info_sec.bytes 1
+            info_sec.bytes.append fp_reg_op
+            info_sec.bytes.append (if sym_m.linkage == .export. U8 1 else U8 0)
+
+            when has_kids.
+                vi = local USize 0
+                while vi < dvars.len.
+                    dv = dvars[vi]
+                    vid = ids/VarId.fromUSize vi
+                    ;; Count how many VarLocRanges belong to `vid`.
+                    cnt = local USize 0
+                    first_idx = local USize 0
+                    vli = local USize 0
+                    while vli < vlocs.len.
+                        when vlocs[vli].var_id == vid.
+                            when cnt == 0. first_idx <- vli
+                            cnt <- cnt + 1
+                        vli <- vli + 1
+                    when cnt > 0 and dv.name.isValid ().
+                        vn_raw = dv.name.raw ()
+                        vname_off = match str_cache.get vn_raw.
+                            val h => h
+                            null => do
+                                o = addDebugStr @dstr (mod.getStr dv.name)
+                                str_cache.put vn_raw o
+                                o
+                        vf1 = if dv.decl_loc.file_id < max_file_1b. dv.decl_loc.file_id + 1 else df1
+                        vl1 = if dv.decl_loc.line > 0. dv.decl_loc.line else f_i.decl_loc.line
+                        ty_die = ssa_type_die[USize (U8 dv.ty)]
+
+                        if cnt == 1.
+                            encodeVarLocExpr arch vlocs[first_idx] @expr_buf
+                            when expr_buf.len () > 0.
+                                appendUleb128 @info_sec.bytes (if dv.is_param. 6 else 7)
+                                pushSecOff32 info_sec is_elf str_sym vname_off
+                                sec/pushU32 @info_sec.bytes vf1
+                                sec/pushU32 @info_sec.bytes vl1
+                                sec/pushU32 @info_sec.bytes ty_die
+                                appendUleb128 @info_sec.bytes (U64 (expr_buf.len ()))
+                                info_sec.bytes.appendSlice (expr_buf.slice ())
+                        else
+                            ;; Emit multi-range location list into `.debug_loc` using base-address selection.
+                            loc_s = obj.getSectionPtr loc_idx
+                            loc_off = /instr/castWrap U32 (loc_s.bytes.len ())
+                            sec/pushU64 @loc_s.bytes 0xFFFFFFFFFFFFFFFF
+                            pushAddr64Reloc loc_s cf_i.func_sym_idx 0
+                            vli2 = local USize 0
+                            while vli2 < vlocs.len.
+                                when vlocs[vli2].var_id == vid.
+                                    vr_e = vlocs[vli2]
+                                    when vr_e.end_off > vr_e.start_off.
+                                        encodeVarLocExpr arch vr_e @expr_buf
+                                        when expr_buf.len () > 0.
+                                            sec/pushU64 @loc_s.bytes (U64 vr_e.start_off)
+                                            sec/pushU64 @loc_s.bytes (U64 vr_e.end_off)
+                                            sec/pushU16 @loc_s.bytes (/instr/castWrap U16 (expr_buf.len ()))
+                                            loc_s.bytes.appendSlice (expr_buf.slice ())
+                                vli2 <- vli2 + 1
+                            sec/pushU64 @loc_s.bytes 0
+                            sec/pushU64 @loc_s.bytes 0
+
+                            info_s2 = obj.getSectionPtr info_idx
+                            appendUleb128 @info_s2.bytes (if dv.is_param. 8 else 9)
+                            pushSecOff32 info_s2 is_elf str_sym vname_off
+                            sec/pushU32 @info_s2.bytes vf1
+                            sec/pushU32 @info_s2.bytes vl1
+                            sec/pushU32 @info_s2.bytes ty_die
+                            pushSecOff32 info_s2 is_elf loc_sym loc_off
+                    vi <- vi + 1
+                ;; End subprogram children
+                (obj.getSectionPtr info_idx).bytes.append 0
+        ci_i <- ci_i + 1
+
+    ;; End compile unit children and patch unit_length.
+    info_fin = obj.getSectionPtr info_idx
+    info_fin.bytes.append 0
+    cu_len = /instr/castWrap U32 (info_fin.bytes.len () - 4)
+    sec/patchU32 (info_fin.bytes.slice ()) 0 cu_len
+
+    ;; Commit `.debug_str` bytes.
+    str_sec = obj.getSectionPtr str_idx
+    str_sec.bytes.appendSlice (dstr.slice ())

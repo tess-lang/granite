@@ -26,6 +26,7 @@ private S_THREAD_LOCAL_REGULAR : U32 = 0x11
 private S_THREAD_LOCAL_ZEROFILL : U32 = 0x12
 private S_ATTR_PURE_INSTRUCTIONS : U32 = 0x80000000
 private S_ATTR_SOME_INSTRUCTIONS : U32 = 0x00000400
+private S_ATTR_DEBUG : U32 = 0x02000000
 
 private N_UNDF : U8 = 0x00
 private N_SECT : U8 = 0x0E
@@ -65,11 +66,20 @@ private log2Align = fun al: U32 -> U32.
 private machoSegName = fun kind: sec/SectionKind -> ptr 'Constant slice U8.
     match kind.
         .text | .rodata | .eh_frame | .custom_ro => "__TEXT"
+        .debug => "__DWARF"
         _ => "__DATA"
 
 private machoSectName = fun kind: sec/SectionKind, name: ptr $Rn slice U8 -> ptr 'Constant slice U8
     with [/mem/Read Rn].
         when /str/eql name ".data.rel.ro". return "__const"
+        when kind == .debug.
+            if /str/eql name ".debug_info". return "__debug_info"
+            else if /str/eql name ".debug_abbrev". return "__debug_abbrev"
+            else if /str/eql name ".debug_line". return "__debug_line"
+            else if /str/eql name ".debug_str". return "__debug_str"
+            else if /str/eql name ".debug_loc". return "__debug_loc"
+            else if /str/eql name ".debug_ranges". return "__debug_ranges"
+            else return "__tess_dbg"
         match kind.
             .text => "__text"
             .rodata => "__const"
@@ -87,6 +97,7 @@ private machoSecFlags = fun kind: sec/SectionKind -> U32.
         .bss => S_ZEROFILL
         .tdata => S_THREAD_LOCAL_REGULAR
         .tbss => S_THREAD_LOCAL_ZEROFILL
+        .debug => S_REGULAR bor S_ATTR_DEBUG
         _ => S_REGULAR
 
 private addMachoStr = fun tab: ptr $Rt (/mem/ArrayList $R U8), s: ptr $Rs slice U8, add_underscore: Bool -> U32
@@ -133,7 +144,7 @@ private appendMachoReloc = fun
             count <- count + 1
 
         rtype : U32 = match rel.kind.
-            .abs64 => 0
+            .abs64 | .abs32 => 0
             .arm64_call26 | .arm64_jump26 => 2
             .arm64_adr_prel_pg_hi21 => 3
             .arm64_add_abs_lo12_nc => 4
@@ -151,13 +162,13 @@ private appendMachoReloc = fun
         count <- count + 1
     else
         rtype : U32 = match rel.kind.
-            .abs64 => 0
+            .abs64 | .abs32 => 0
             .pc32 => 1
             .plt32 => 2
             .gotpcrel => 3
             .gottpoff => 9
             _ => 0
-        pcrel : U32 = if rel.kind == .abs64. 0 else 1
+        pcrel : U32 = if rel.kind == .abs64 or rel.kind == .abs32. 0 else 1
         len_log2 : U32 = if rel.kind == .abs64. 3 else 2
         sec/pushU32 out (/instr/castWrap U32 rel.offset)
         sec/pushU32 out (encodeRelocWord macho_sym pcrel len_log2 1 rtype)
@@ -257,6 +268,13 @@ public emitMachO64 = fun
                         while bi < 8.
                             out_sl[patch_pos + bi] <- /instr/castWrap U8 ((patched bshr (bi * 8)) band 0xFF)
                             bi <- bi + 1
+                when sr.kind == .abs32 and sr.addend != 0.
+                    patch_pos = foff + /instr/castWrap USize sr.offset
+                    when patch_pos + 4 <= out.len ().
+                        out_sl = out.slice ()
+                        existing = U32 out_sl[patch_pos] bor (U32 out_sl[patch_pos + 1] bshl 8) bor (U32 out_sl[patch_pos + 2] bshl 16) bor (U32 out_sl[patch_pos + 3] bshl 24)
+                        patched = /instr/addWrap U32 existing (/instr/castWrap U32 (/refl/bitCast U64 sr.addend))
+                        sec/patchU32 out_sl patch_pos patched
                 sri <- sri + 1
         si1 <- si1 + 1
     seg_filesize = U64 (out.len () - seg_fileoff)

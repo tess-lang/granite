@@ -92,6 +92,8 @@ private runTestTarget = fun
     defer arm_t.deinit ()
     win_t = local ctx.path "test/win64_coff_test.tess"
     defer win_t.deinit ()
+    dbg_t = local ctx.path "test/debug_info_test.tess"
+    defer dbg_t.deinit ()
 
     cmd = local ctx.tessCmd ()
     defer cmd.deinit ()
@@ -106,6 +108,7 @@ private runTestTarget = fun
     cmd.arg (x86_t.slice ())
     cmd.arg (arm_t.slice ())
     cmd.arg (win_t.slice ())
+    cmd.arg (dbg_t.slice ())
     cmd.setCwd (ctx.rootDir ())
     ctx.runChecked @cmd "SSA unit tests failed"
 

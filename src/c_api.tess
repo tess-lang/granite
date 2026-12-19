@@ -75,6 +75,9 @@ public SsaFrameNoteKind = newtype op/FrameNoteKind
 ;;; Mid-end optimization pipeline level.
 public SsaOptLevel = newtype pipe/OptLevel
 
+;;; Native debug-info verbosity level (`.none`, `.line`, `.full`).
+public SsaDebugInfoLevel = newtype tgt/DebugInfoLevel
+
 ;;; Structural and SSA verification error code.
 public SsaVerifyError = newtype ver/VerifyError
 
@@ -322,16 +325,18 @@ public ssa_module_optimize = external "c"/"ssa_module_optimize"
             true
         res orelse false
 
-;;; Compiles `mod` into a native relocatable object file (`.o`/`.obj`) returned in an owned `SsaBuffer*`.
+;;; Compiles `mod` into a native relocatable object file (`.o`/`.obj`) returned in an owned `SsaBuffer*`,
+;;; emitting DWARF v4 (ELF64/Mach-O) or CodeView (COFF) debug info according to `debug_level`.
 ;;; Returns NULL if verification or compilation fails.
-public ssa_module_compile_object = external "c"/"ssa_module_compile_object"
-    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel -> opt ptr 'C SsaBuffer
+public ssa_module_compile_object_ex = external "c"/"ssa_module_compile_object_ex"
+    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel, debug_level: SsaDebugInfoLevel -> opt ptr 'C SsaBuffer
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return null
         mp = castMod raw
         lv = pipe/OptLevel level
+        dl = tgt/DebugInfoLevel debug_level
         res = runCAlloc. fun ().
-            co = local comp/compileModule 'C mp comp/CompileOptions{ .opt_level = lv, .verify_ir = true, .emit_disasm = false }
+            co = local comp/compileModule 'C mp comp/CompileOptions{ .opt_level = lv, .verify_ir = true, .emit_disasm = false, .debug_info = dl }
             defer co.deinit ()
             unless co.isOk (). return null
             p = /mem/create 'C OwnedBuf
@@ -344,6 +349,13 @@ public ssa_module_compile_object = external "c"/"ssa_module_compile_object"
         if res is val bp_opt, bp_opt is val bp.
             /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuffer) bp)
         else null
+
+;;; Compiles `mod` into a native relocatable object file (`.o`/`.obj`) returned in an owned `SsaBuffer*`.
+;;; Returns NULL if verification or compilation fails.
+public ssa_module_compile_object = external "c"/"ssa_module_compile_object"
+    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel -> opt ptr 'C SsaBuffer
+    with [/mem/ReadWrite 'C, /host/Interop].
+        ssa_module_compile_object_ex mod level (SsaDebugInfoLevel .none)
 
 ;;; Compiles `mod` and returns Intel/AArch64 disassembly text in an owned `SsaBuffer*`, or NULL on error.
 public ssa_module_disasm = external "c"/"ssa_module_disasm"
@@ -522,6 +534,97 @@ public ssa_builder_set_loc = external "c"/"ssa_builder_set_loc"
         when builder is val raw.
             bp = castBld raw
             bp.setLoc (toSourceLoc loc)
+
+;;; Clears the active source location on `builder`.
+public ssa_builder_clear_loc = external "c"/"ssa_builder_clear_loc"
+    fun builder: opt ptr 'C SsaBuilder -> () with [/mem/ReadWrite 'C].
+        when builder is val raw.
+            bp = castBld raw
+            bp.clearLoc ()
+
+;;; Sets the source-level declaration location on the function built by `builder`.
+public ssa_builder_set_decl_loc = external "c"/"ssa_builder_set_decl_loc"
+    fun builder: opt ptr 'C SsaBuilder, loc: SsaSourceLoc -> () with [/mem/ReadWrite 'C].
+        when builder is val raw.
+            bp = castBld raw
+            bp.setDeclLoc (toSourceLoc loc)
+
+;;; Sets the human-readable display name on the function built by `builder`.
+public ssa_builder_set_display_name = external "c"/"ssa_builder_set_display_name"
+    fun mod: opt ptr 'C SsaModule, builder: opt ptr 'C SsaBuilder, name: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> Bool
+    with [/mem/ReadWrite 'C, /mem/Read 'CIn, /host/Interop].
+        m_raw = mod orelse return false
+        b_raw = builder orelse return false
+        nm = cstrSliceIn name
+        when nm.len == 0. return false
+        mp = castMod m_raw
+        bp = castBld b_raw
+        res = runCAlloc. fun ().
+            bp.setDisplayName (mp.intern nm)
+            true
+        res orelse false
+
+;;; Registers a source-level debug variable on `builder` and returns its `VarId` (or `0xFFFFFFFF` on error).
+public ssa_builder_add_debug_var = external "c"/"ssa_builder_add_debug_var"
+    fun
+        mod: opt ptr 'C SsaModule
+        builder: opt ptr 'C SsaBuilder
+        name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
+        ty: SsaType
+        decl_loc: SsaSourceLoc
+        is_param: Bool
+        param_index: U16
+    -> U32
+    with [/mem/ReadWrite 'C, /mem/Read 'CIn, /host/Interop].
+        m_raw = mod orelse return 0xFFFFFFFF
+        b_raw = builder orelse return 0xFFFFFFFF
+        nm = cstrSliceIn name
+        when nm.len == 0. return 0xFFFFFFFF
+        mp = castMod m_raw
+        bp = castBld b_raw
+        res = runCAlloc. fun ().
+            vid = bp.addDebugVar m/DebugVar{
+                .name = mp.intern nm
+                .ty = tgt/Type ty
+                .decl_loc = toSourceLoc decl_loc
+                .is_param = is_param
+                .param_index = param_index
+            }
+            vid.raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a `.dbg_value` pseudo-instruction binding `var_id` to SSA value `val_id`.
+public ssa_build_dbg_value = external "c"/"ssa_build_dbg_value"
+    fun builder: opt ptr 'C SsaBuilder, var_id: U32, val_id: U32 -> Bool
+    with [/mem/ReadWrite 'C, /host/Interop].
+        b_raw = builder orelse return false
+        bp = castBld b_raw
+        res = runCAlloc. fun ().
+            _ = bp.dbgValue (ids/VarId.fromRaw var_id) (ids/ValueId.fromRaw val_id)
+            true
+        res orelse false
+
+;;; Emits a `.dbg_declare` pseudo-instruction binding `var_id` to stack slot `slot_id` + `byte_off`.
+public ssa_build_dbg_declare = external "c"/"ssa_build_dbg_declare"
+    fun builder: opt ptr 'C SsaBuilder, var_id: U32, slot_id: U32, byte_off: U32 -> Bool
+    with [/mem/ReadWrite 'C, /host/Interop].
+        b_raw = builder orelse return false
+        bp = castBld b_raw
+        res = runCAlloc. fun ().
+            _ = bp.dbgDeclare (ids/VarId.fromRaw var_id) (ids/SlotId.fromRaw slot_id) byte_off
+            true
+        res orelse false
+
+;;; Emits a `.frame_note` continuation/effect metadata annotation at the current insertion point.
+public ssa_build_frame_note = external "c"/"ssa_build_frame_note"
+    fun builder: opt ptr 'C SsaBuilder, kind: SsaFrameNoteKind, tag: U64 -> Bool
+    with [/mem/ReadWrite 'C, /host/Interop].
+        b_raw = builder orelse return false
+        bp = castBld b_raw
+        res = runCAlloc. fun ().
+            _ = bp.frameNote (op/FrameNoteKind kind) tag (/mem/emptySlice 'Constant ids/ValueId)
+            true
+        res orelse false
 
 ;;; Appends an ABI parameter descriptor to the function signature.
 public ssa_builder_add_abi_param = external "c"/"ssa_builder_add_abi_param"

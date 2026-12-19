@@ -26,10 +26,80 @@ public StackSlot = struct {
     .no_escape: Bool = false
 }
 
-;;; Source-level debug variable metadata (1.3 DWARF/CodeView hook).
+;;; Kind of source-level debug type descriptor emitted into DWARF, CodeView, and `.tess_dbg`.
+public DebugTypeKind = enum [/attr/backing U8] {
+    .void_ty = 0
+    .bool_ty = 1
+    .signed_int = 2
+    .unsigned_int = 3
+    .float_ty = 4
+    .ptr_ty = 5
+    .slice_ty = 6
+    .struct_ty = 7
+    .enum_ty = 8
+    .union_ty = 9
+    .opt_ty = 10
+    .array_ty = 11
+}
+
+;;; Field entry belonging to a `DebugType` struct descriptor.
+public DebugTypeField = struct {
+    .name: ids/StrId = ids/StrId.invalid
+    .type_id: U32 = 0xFFFFFFFF
+    .byte_offset: U32 = 0
+}
+
+;;; Variant entry belonging to a `DebugType` enum or tagged union descriptor.
+public DebugTypeVariant = struct {
+    .name: ids/StrId = ids/StrId.invalid
+    .tag_val: I64 = 0
+    .payload_type_id: U32 = 0xFFFFFFFF
+    .payload_offset: U32 = 0
+}
+
+;;; Source-level debug type descriptor stored in `Module.debug_types`.
+public DebugType = struct {
+    .kind: DebugTypeKind = .void_ty
+    .name: ids/StrId = ids/StrId.invalid
+    .byte_size: U32 = 0
+    .align: U32 = 1
+    .elem_type_id: U32 = 0xFFFFFFFF
+    .array_len: U32 = 0
+    .members_start: U32 = 0
+    .members_len: U32 = 0
+    .tag_byte_offset: U32 = 0
+    .tag_byte_size: U8 = 0
+    .niche_null_val: U64 = 0
+    .has_niche: Bool = false
+}
+
+;;; Capability region entry recorded on a function for debugger inspection.
+public FuncRegionCap = struct {
+    .name: ids/StrId = ids/StrId.invalid
+    .access_mask: U8 = 0
+}
+
+;;; Evidence-slot effect operation descriptor stored in `Module.debug_ev_ops`.
+public DebugEvOp = struct {
+    .ev_slot: U32 = 0
+    .effect_name: ids/StrId = ids/StrId.invalid
+    .op_name: ids/StrId = ids/StrId.invalid
+    .style: U8 = 0
+}
+
+;;; Effect tag descriptor stored in `Module.debug_eff_tags`.
+public DebugEffTag = struct {
+    .tag_id: U32 = 0
+    .name: ids/StrId = ids/StrId.invalid
+    .payload_type_id: U32 = 0xFFFFFFFF
+    .is_resumptive: Bool = false
+}
+
+;;; Source-level debug variable metadata for DWARF, CodeView, and `.tess_dbg`.
 public DebugVar = struct {
     .name: ids/StrId = ids/StrId.invalid
     .ty: tgt/Type = .void_ty
+    .type_id: U32 = 0xFFFFFFFF
     .decl_loc: op/SourceLoc = op/SourceLoc{}
     .is_param: Bool = false
     .param_index: U16 = 0
@@ -98,6 +168,9 @@ public Function = fun R: Region -> Type.
         .jump_tables: /mem/ArrayList R JumpTable = (/mem/ArrayList R JumpTable).empty
         .jt_targets: /mem/ArrayList R ids/BlockId = (/mem/ArrayList R ids/BlockId).empty
         .debug_vars: /mem/ArrayList R DebugVar = (/mem/ArrayList R DebugVar).empty
+        .display_name: ids/StrId = ids/StrId.invalid
+        .decl_loc: op/SourceLoc = op/SourceLoc{}
+        .region_caps: /mem/ArrayList R FuncRegionCap = (/mem/ArrayList R FuncRegionCap).empty
         .entry: ids/BlockId = ids/BlockId.invalid
     } with
         init = fun sym: ids/SymId, cc: tgt/CallConv -> Self.
@@ -125,6 +198,7 @@ public Function = fun R: Region -> Type.
             self.jump_tables.deinit ()
             self.jt_targets.deinit ()
             self.debug_vars.deinit ()
+            self.region_caps.deinit ()
 
         blockCount = fun self: ptr $R2 Self -> USize with [/mem/Read R2].
             self.blocks.len ()
@@ -455,6 +529,15 @@ public Module = fun R: Region -> Type.
         .call_sigs: /mem/ArrayList R CallSig = (/mem/ArrayList R CallSig).empty
         .call_sig_params: /mem/ArrayList R tgt/AbiParam = (/mem/ArrayList R tgt/AbiParam).empty
         .source_files: /mem/ArrayList R ids/StrId = (/mem/ArrayList R ids/StrId).empty
+        .comp_dir: ids/StrId = ids/StrId.invalid
+        .debug_types: /mem/ArrayList R DebugType = (/mem/ArrayList R DebugType).empty
+        .debug_type_fields: /mem/ArrayList R DebugTypeField = (/mem/ArrayList R DebugTypeField).empty
+        .debug_type_variants: /mem/ArrayList R DebugTypeVariant = (/mem/ArrayList R DebugTypeVariant).empty
+        .debug_ev_ops: /mem/ArrayList R DebugEvOp = (/mem/ArrayList R DebugEvOp).empty
+        .debug_eff_tags: /mem/ArrayList R DebugEffTag = (/mem/ArrayList R DebugEffTag).empty
+        .emit_trace_table: Bool = false
+        .emit_tess_dbg: Bool = false
+        .sym_prefix: ids/StrId = ids/StrId.invalid
     } with
         init = fun target: tgt/Target -> Self.
             Self{ .target = target }
@@ -481,6 +564,11 @@ public Module = fun R: Region -> Type.
             self.call_sigs.deinit ()
             self.call_sig_params.deinit ()
             self.source_files.deinit ()
+            self.debug_types.deinit ()
+            self.debug_type_fields.deinit ()
+            self.debug_type_variants.deinit ()
+            self.debug_ev_ops.deinit ()
+            self.debug_eff_tags.deinit ()
 
         intern = fun self: ptr $R2 Self, s: ptr $Rs slice U8 -> ids/StrId
             with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
@@ -548,6 +636,65 @@ public Module = fun R: Region -> Type.
                 fid = ids/FileId.fromUSize (self.source_files.len ())
                 self.source_files.append sid
                 fid
+
+        setCompDir = fun self: ptr $R2 Self, dir: ptr $Rd slice U8 -> ()
+            with [/mem/Read Rd, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.comp_dir <- self.intern dir
+
+        setSymPrefix = fun self: ptr $R2 Self, prefix: ptr $Rp slice U8 -> ()
+            with [/mem/Read Rp, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.sym_prefix <- self.intern prefix
+
+        addDebugType = fun self: ptr $R2 Self, dt: DebugType -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                id = /instr/castWrap U32 (self.debug_types.len ())
+                self.debug_types.append dt
+                id
+
+        addDebugStructType = fun self: ptr $R2 Self, name: ids/StrId, byte_size: U32, align: U32, fields: ptr $Rf slice DebugTypeField -> U32
+            with [/mem/Read Rf, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                start = /instr/castWrap U32 (self.debug_type_fields.len ())
+                self.debug_type_fields.appendSlice fields
+                self.addDebugType DebugType{
+                    .kind = .struct_ty
+                    .name = name
+                    .byte_size = byte_size
+                    .align = align
+                    .members_start = start
+                    .members_len = /instr/castWrap U32 fields.len
+                }
+
+        addDebugEnumOrUnionType = fun
+            self: ptr $R2 Self
+            kind: DebugTypeKind
+            name: ids/StrId
+            byte_size: U32
+            align: U32
+            tag_byte_offset: U32
+            tag_byte_size: U8
+            variants: ptr $Rv slice DebugTypeVariant
+        -> U32
+            with [/mem/Read Rv, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                start = /instr/castWrap U32 (self.debug_type_variants.len ())
+                self.debug_type_variants.appendSlice variants
+                self.addDebugType DebugType{
+                    .kind = kind
+                    .name = name
+                    .byte_size = byte_size
+                    .align = align
+                    .members_start = start
+                    .members_len = /instr/castWrap U32 variants.len
+                    .tag_byte_offset = tag_byte_offset
+                    .tag_byte_size = tag_byte_size
+                }
+
+        addDebugEvOp = fun self: ptr $R2 Self, ev: DebugEvOp -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.debug_ev_ops.append ev
+
+        addDebugEffTag = fun self: ptr $R2 Self, et: DebugEffTag -> ()
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.debug_eff_tags.append et
 
         addAggLayout = fun self: ptr $R2 Self, size: U32, align: U32, fields: ptr $Rf slice tgt/AggField -> ids/AggId
             with [/mem/Read Rf, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].

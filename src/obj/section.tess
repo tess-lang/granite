@@ -16,6 +16,7 @@ public SectionKind = enum [/attr/backing U8] {
     .xdata = 8
     .custom_ro = 9
     .custom_rw = 10
+    .debug = 11
 }
 
 ;;; Target-neutral object relocation kind mapped to ELF64 / Mach-O / COFF codes during emission.
@@ -39,6 +40,8 @@ public ObjRelocKind = enum [/attr/backing U8] {
     .coff_rel32 = 14
     .coff_addr32nb = 15
     .coff_secrel = 16
+    .abs32 = 17
+    .coff_section = 18
 }
 
 ;;; Object relocation referencing an `ObjSym` by index inside `ObjFile.syms`.

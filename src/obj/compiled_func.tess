@@ -4,11 +4,36 @@
 ;;; sections, followed by deterministic `0..nf-1` merging into the final relocatable object file.
 
 tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
 ver = ~/ir/verify
 vr = ~/regalloc/vreg
 sec = ~/obj/section
 eh = ~/obj/eh_frame
 abi_w64 = ~/arch/x86_64/abi_win64
+
+;;; Run-length deduplicated machine-code PC offset to source location mapping within one function.
+public PcLoc = struct {
+    .pc_off: U32 = 0
+    .loc: op/SourceLoc = op/SourceLoc{}
+}
+
+;;; Resolved variable location interval relative to the enclosing function start.
+public VarLocRange = struct {
+    .var_id: ids/VarId = ids/VarId.invalid
+    .start_off: U32 = 0
+    .end_off: U32 = 0
+    .loc: vr/Loc = vr/Loc{}
+    .fp_off: I32 = 0
+    .is_slot: Bool = false
+}
+
+;;; Resolved frame annotation record (`cont_entry`, `cont_suspend`, `effect_handler`, `ev_slot_bind`).
+public FrameNoteRecord = struct {
+    .pc_off: U32 = 0
+    .kind: op/FrameNoteKind = .safepoint
+    .tag: U64 = 0
+}
 
 ;;; Jump table emitted locally during per-function codegen and placed into `.rodata` on merge.
 public LocalJumpTable = struct {
@@ -62,8 +87,20 @@ public CompiledFunc = fun R: Region -> Type.
     newtype struct {
         ;;; Verification result for this function (`.ok` on success).
         .verify_res: ver/VerifyResult = ver/VerifyResult{}
+        ;;; SSA `FuncId` index in `Module.funcs`.
+        .func_idx: U32 = 0
         ;;; Object symbol index of the compiled function.
         .func_sym_idx: U32 = 0
+        ;;; Target section index populated during `mergeCompiledFunc`.
+        .merged_sec_idx: U32 = 0
+        ;;; Byte offset inside `merged_sec_idx` populated during `mergeCompiledFunc`.
+        .merged_sec_off: U64 = 0
+        ;;; Byte length of the function prologue (after FP setup and frame allocation).
+        .prolog_end: U32 = 0
+        ;;; Frame allocation size in bytes.
+        .frame_size: U32 = 0
+        ;;; Byte offset below FP where spill slots begin.
+        .spill_base: U32 = 0
         ;;; Function machine-code bytes starting at local offset 0 (intra-function branches resolved).
         .text_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
         ;;; Relocations inside `.text_bytes` with offsets relative to function start (0).
@@ -84,6 +121,12 @@ public CompiledFunc = fun R: Region -> Type.
         .seh: abi_w64/Win64SehFunc = abi_w64/Win64SehFunc{}
         ;;; Function-relative debug variable location ranges.
         .debug_ranges: /mem/ArrayList R vr/DebugRange = (/mem/ArrayList R vr/DebugRange).empty
+        ;;; Run-length deduplicated function-relative PC-to-source-location records.
+        .pc_locs: /mem/ArrayList R PcLoc = (/mem/ArrayList R PcLoc).empty
+        ;;; Resolved variable location intervals (register or FP-relative stack offset).
+        .var_locs: /mem/ArrayList R VarLocRange = (/mem/ArrayList R VarLocRange).empty
+        ;;; Function-relative continuation and effect frame-note records.
+        .frame_notes: /mem/ArrayList R FrameNoteRecord = (/mem/ArrayList R FrameNoteRecord).empty
     } with
         ;;; Constructs an empty `CompiledFunc`.
         empty = Self{}
@@ -101,3 +144,6 @@ public CompiledFunc = fun R: Region -> Type.
             self.jt_x86_addends.deinit ()
             self.jt_a64_bytes.deinit ()
             self.debug_ranges.deinit ()
+            self.pc_locs.deinit ()
+            self.var_locs.deinit ()
+            self.frame_notes.deinit ()

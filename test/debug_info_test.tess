@@ -1,0 +1,190 @@
+;;; Freestanding unit tests for DWARF v4 (ELF64 & Mach-O 64), CodeView C13 (COFF/PE64),
+;;; `.tess_trace` (`TTRC` v1), and `.tess_dbg` (`TDBG` v1) debug section emission.
+
+t = /testing
+tgt = ~/target
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile
+ids = ~/ir/ids
+
+private test_heap = shared (array 2097152 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        t/expect. fl.initSlice test_heap[0 ..< 2097152]
+        fl.run body
+
+private containsBytes = fun hay: ptr $Rh slice U8, needle: ptr $Rn slice U8 -> Bool
+    with [/mem/Read Rh, /mem/Read Rn].
+        when needle.len == 0. return true
+        when needle.len > hay.len. return false
+        i = local USize 0
+        lim = hay.len - needle.len
+        while i <= lim.
+            ok = local true
+            j = local USize 0
+            while j < needle.len.
+                when hay[i + j] != needle[j].
+                    ok <- false
+                    break
+                j <- j + 1
+            when ok. return true
+            i <- i + 1
+        false
+
+private buildSampleDebugMod = fun targ: tgt/Target, cc: tgt/CallConv -> m/Module 'Shared
+    with [/mem/ReadWrite 'Shared, /mem/Alloc 'Shared, /ctrl/Err].
+        md = local (m/Module 'Shared).init targ
+        unwind defer md.deinit ()
+        md.setCompDir "/tmp/tess_dbg_test"
+        md.emit_trace_table <- true
+        md.emit_tess_dbg <- true
+        md.addDebugEffTag m/DebugEffTag{
+            .tag_id = 1
+            .name = md.intern "/ctrl/Error"
+            .payload_type_id = 0
+            .is_resumptive = false
+        }
+        md.addDebugEvOp m/DebugEvOp{
+            .ev_slot = 0
+            .effect_name = md.intern "/io/Out"
+            .op_name = md.intern "writeChunk"
+            .style = 0
+        }
+        fid = md.addSourceFile "sample.tess"
+        fn_id = md.addFunc "sample_add" .export cc
+        fp = md.getFuncPtr fn_id
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+        b.setDisplayName (md.intern "sampleAdd")
+        b.setDeclLoc op/SourceLoc{ .file_id = fid.raw (), .line = 10, .col = 1 }
+        b.addRegionCap m/FuncRegionCap{ .name = md.intern "Heap", .access_mask = 3 }
+        entry = b.createBlock ()
+        a = b.addBlockParam entry .i64
+        x = b.addBlockParam entry .i64
+        b.switchTo entry
+        va = b.addDebugVar m/DebugVar{
+            .name = md.intern "a"
+            .ty = .i64
+            .decl_loc = op/SourceLoc{ .file_id = fid.raw (), .line = 10, .col = 12 }
+            .is_param = true
+            .param_index = 0
+        }
+        vx = b.addDebugVar m/DebugVar{
+            .name = md.intern "x"
+            .ty = .i64
+            .decl_loc = op/SourceLoc{ .file_id = fid.raw (), .line = 10, .col = 20 }
+            .is_param = true
+            .param_index = 1
+        }
+        vsum = b.addDebugVar m/DebugVar{
+            .name = md.intern "sum"
+            .ty = .i64
+            .decl_loc = op/SourceLoc{ .file_id = fid.raw (), .line = 11, .col = 5 }
+        }
+        b.setLoc op/SourceLoc{ .file_id = fid.raw (), .line = 11, .col = 5 }
+        _ = b.dbgValue va a
+        _ = b.dbgValue vx x
+        _ = b.frameNote .effect_handler 1 (/mem/emptySlice 'Constant ids/ValueId)
+        sum = b.binary .add .i64 a x
+        _ = b.dbgValue vsum sum
+        b.setLoc op/SourceLoc{ .file_id = fid.raw (), .line = 12, .col = 5 }
+        _ = b.ret sum
+        md
+
+test elf64_dwarf_trace_and_tess_dbg_tiers = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        t_x64 = tgt/Target{ .arch = .x86_64, .os = .linux }
+
+        ;; `.none` mode omits DWARF and `.tess_dbg` sections.
+        md0 = local buildSampleDebugMod t_x64 .sysv_x64
+        defer md0.deinit ()
+        md0.emit_trace_table <- false
+        md0.emit_tess_dbg <- false
+        o0 = local comp/compileModule 'Shared @md0 comp/CompileOptions{ .debug_info = .none }
+        defer o0.deinit ()
+        t/expect. o0.isOk ()
+        b0 = o0.obj_bytes.slice ()
+        t/expect. not containsBytes b0 ".debug_line"
+        t/expect. not containsBytes b0 ".debug_info"
+        t/expect. not containsBytes b0 ".tess_dbg"
+
+        ;; `.line` mode emits `.debug_line` + `.debug_info` + `.tess_trace` but skips `.debug_loc` / `.tess_dbg`.
+        md1 = local buildSampleDebugMod t_x64 .sysv_x64
+        defer md1.deinit ()
+        md1.emit_tess_dbg <- false
+        o1 = local comp/compileModule 'Shared @md1 comp/CompileOptions{ .debug_info = .line }
+        defer o1.deinit ()
+        t/expect. o1.isOk ()
+        b1 = o1.obj_bytes.slice ()
+        t/expect. containsBytes b1 ".debug_line"
+        t/expect. containsBytes b1 ".debug_info"
+        t/expect. containsBytes b1 "tess_trace_header"
+        t/expect. not containsBytes b1 ".debug_loc"
+        t/expect. not containsBytes b1 ".tess_dbg"
+
+        ;; `.full` mode emits full DWARF v4 (including `.debug_loc`), `.tess_trace`, and `.tess_dbg` (`TDBG`), deterministically.
+        md2 = local buildSampleDebugMod t_x64 .sysv_x64
+        defer md2.deinit ()
+        o2a = local comp/compileModule 'Shared @md2 comp/CompileOptions{ .debug_info = .full }
+        defer o2a.deinit ()
+        t/expect. o2a.isOk ()
+        md2b = local buildSampleDebugMod t_x64 .sysv_x64
+        defer md2b.deinit ()
+        o2b = local comp/compileModule 'Shared @md2b comp/CompileOptions{ .debug_info = .full }
+        defer o2b.deinit ()
+        t/expect. o2b.isOk ()
+        b2 = o2a.obj_bytes.slice ()
+        t/expect. containsBytes b2 ".debug_line"
+        t/expect. containsBytes b2 ".debug_info"
+        t/expect. containsBytes b2 ".debug_abbrev"
+        t/expect. containsBytes b2 ".debug_str"
+        t/expect. containsBytes b2 ".debug_loc"
+        t/expect. containsBytes b2 ".tess_dbg"
+        t/expect. containsBytes b2 "TDBG"
+        t/expect. containsBytes b2 "TTRC"
+        t/expect. containsBytes b2 "sampleAdd"
+        t/expect. containsBytes b2 "/ctrl/Error"
+        t/expect. containsBytes b2 "Heap"
+        t/expect. /mem/eql b2 (o2b.obj_bytes.slice ())
+
+test macho64_aarch64_dwarf_and_tess_dbg = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        md = local buildSampleDebugMod tgt/Target{ .arch = .aarch64, .os = .macos } .aapcs64
+        defer md.deinit ()
+        obj = local comp/compileModule 'Shared @md comp/CompileOptions{ .debug_info = .full }
+        defer obj.deinit ()
+        t/expect. obj.isOk ()
+        bs = obj.obj_bytes.slice ()
+        t/expect. containsBytes bs "__DWARF"
+        t/expect. containsBytes bs "__debug_line"
+        t/expect. containsBytes bs "__debug_info"
+        t/expect. containsBytes bs "__debug_abbrev"
+        t/expect. containsBytes bs "__debug_str"
+        t/expect. containsBytes bs "__tess_dbg"
+        t/expect. containsBytes bs "TDBG"
+        t/expect. containsBytes bs "TTRC"
+
+test coff_win64_codeview_and_tess_dbg = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        md = local buildSampleDebugMod tgt/Target{ .arch = .x86_64, .os = .windows } .win64
+        defer md.deinit ()
+        obj = local comp/compileModule 'Shared @md comp/CompileOptions{ .debug_info = .full }
+        defer obj.deinit ()
+        t/expect. obj.isOk ()
+        bs = obj.obj_bytes.slice ()
+        t/expect. containsBytes bs ".debug$S"
+        t/expect. containsBytes bs ".debug$T"
+        t/expect. containsBytes bs ".tess_dbg"
+        t/expect. containsBytes bs "TDBG"
+        t/expect. containsBytes bs "TTRC"
+        t/expect. containsBytes bs "sample.tess"

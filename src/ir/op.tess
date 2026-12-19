@@ -210,6 +210,12 @@ public isTerminator = fun op: Opcode -> Bool.
         .jmp | .br_if | .br_table | .ret | .trap | .unreachable => true
         _ => false
 
+;;; Returns `true` if `op` is a non-materializing debug or frame-annotation pseudo-instruction.
+public isDebugMetaOp = fun op: Opcode -> Bool.
+    match op.
+        .dbg_value | .dbg_declare | .frame_note => true
+        _ => false
+
 ;;; Returns `true` if `op` has observable side effects or cannot be eliminated when unused.
 public hasSideEffects = fun op: Opcode -> Bool.
     match op.

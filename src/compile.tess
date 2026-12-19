@@ -11,6 +11,10 @@ vr = ~/regalloc/vreg
 sec = ~/obj/section
 cf_mod = ~/obj/compiled_func
 eh = ~/obj/eh_frame
+ttrace = ~/obj/tess_trace
+tdbg = ~/obj/tess_dbg
+dwarf = ~/obj/dwarf
+cv = ~/obj/codeview
 elf = ~/obj/elf
 macho = ~/obj/macho
 coff = ~/obj/coff
@@ -27,6 +31,7 @@ public CompileOptions = struct {
     .opt_level: pipe/OptLevel = .basic
     .verify_ir: Bool = true
     .emit_disasm: Bool = false
+    .debug_info: tgt/DebugInfoLevel = .none
 }
 
 ;;; Output returned by `prepareModule`, holding header verification status and prepared `ObjFile` state.
@@ -122,8 +127,8 @@ public compileFuncAt = fun
 ].
     sym_sl = prep.sym_to_obj.slice ()
     match mod.target.arch.
-        .x86_64 => x86_emit/compileFuncWithPipeline R Rs mod sym_sl prep.tls_index_sym fid opts.verify_ir opts.opt_level
-        .aarch64 => a64_emit/compileFuncWithPipeline R Rs mod sym_sl fid opts.verify_ir opts.opt_level
+        .x86_64 => x86_emit/compileFuncWithPipeline R Rs mod sym_sl prep.tls_index_sym fid opts.verify_ir opts.opt_level opts.debug_info
+        .aarch64 => a64_emit/compileFuncWithPipeline R Rs mod sym_sl fid opts.verify_ir opts.opt_level opts.debug_info
 
 ;;; Stage 3 of staged compilation: checks verification results and merges `compiled[0..nf-1]` into
 ;;; `prep.obj` in deterministic function-ID order, then emits unwind tables and the object container.
@@ -177,6 +182,17 @@ public finishModule = fun
             when opts.emit_disasm.
                 a64_emit/disassembleObj @prep.obj @out.disasm
 
+    when opts.debug_info != .none and mod.emit_trace_table.
+        ttrace/emitTessTrace R mod @prep.obj compiled
+
+    when opts.debug_info == .full and mod.emit_tess_dbg.
+        tdbg/emitTessDbg R mod @prep.obj compiled
+
+    when opts.debug_info != .none.
+        match tgt/objFormat mod.target.
+            .elf | .macho => dwarf/emitDwarf4 R mod @prep.obj compiled opts.debug_info
+            .coff => cv/emitCodeView R mod @prep.obj compiled opts.debug_info
+
     match tgt/objFormat mod.target.
         .elf => elf/emitElf64 R @prep.obj @out.obj_bytes
         .macho => macho/emitMachO64 R @prep.obj @out.obj_bytes
@@ -201,34 +217,26 @@ public compileModule = fun
     out = local (CompileOutput R).empty
     unwind defer out.deinit ()
 
-    when opts.verify_ir.
-        hdr_res = ver/verifyModuleHeader mod
-        out.verify_res <- hdr_res
-        unless ver/isOk hdr_res.
-            return out
+    prep_res = local prepareModule R mod opts
+    defer prep_res.deinit ()
+    unless prep_res.isOk ().
+        out.verify_res <- prep_res.verify_res
+        return out
 
-    obj = local (sec/ObjFile R).init mod.target
-    defer obj.deinit ()
+    nf = mod.funcs.len ()
+    compiled = local (/mem/ArrayList R (cf_mod/CompiledFunc R)).empty
+    defer do
+        cs = compiled.slice ()
+        ci = local USize 0
+        while ci < cs.len.
+            cs[ci].deinit ()
+            ci <- ci + 1
+        compiled.deinit ()
+    compiled.ensureCapacity nf
+    fi = local USize 0
+    while fi < nf.
+        fid = ids/FuncId.fromUSize fi
+        compiled.append (compileFuncAt R R mod @prep_res.prep fid opts)
+        fi <- fi + 1
 
-    match mod.target.arch.
-        .x86_64 => do
-            vr_res = x86_emit/emitModuleWithPipeline R mod @obj @out.debug_ranges opts.verify_ir opts.opt_level
-            out.verify_res <- vr_res
-            unless ver/isOk vr_res.
-                return out
-            when opts.emit_disasm.
-                x86_emit/disassembleObj @obj @out.disasm
-        .aarch64 => do
-            vr_res = a64_emit/emitModuleWithPipeline R mod @obj @out.debug_ranges opts.verify_ir opts.opt_level
-            out.verify_res <- vr_res
-            unless ver/isOk vr_res.
-                return out
-            when opts.emit_disasm.
-                a64_emit/disassembleObj @obj @out.disasm
-
-    match tgt/objFormat mod.target.
-        .elf => elf/emitElf64 R @obj @out.obj_bytes
-        .macho => macho/emitMachO64 R @obj @out.obj_bytes
-        .coff => coff/emitCoff64 R @obj @out.obj_bytes
-
-    out
+    finishModule R mod @prep_res.prep (compiled.slice ()) opts

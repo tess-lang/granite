@@ -26,6 +26,13 @@ public CodeModel = enum [/attr/backing U8] {
     .pic = 1
 }
 
+;;; Granularity of native debug and stack-trace metadata emitted by the backend.
+public DebugInfoLevel = enum [/attr/backing U8] {
+    .none = 0
+    .line = 1
+    .full = 2
+}
+
 ;;; Function calling convention.
 public CallConv = enum [/attr/backing U8] {
     .sysv_x64 = 0

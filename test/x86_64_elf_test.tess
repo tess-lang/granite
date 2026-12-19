@@ -294,3 +294,64 @@ test x86_64_staged_reverse_order_matches_compile_module = fun () -> () with [
         defer out_stg.deinit ()
         t/expect. out_stg.isOk ()
         t/expect. /mem/eql (out_seq.obj_bytes.slice ()) (out_stg.obj_bytes.slice ())
+
+test debug_ops_preserve_identical_machine_code_and_collect_ranges = fun () -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        withHeap. fun ().
+            buildMod = fun R: Region, with_dbg: Bool -> m/Module R
+                with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                    mod = local (m/Module R).init tgt/Target{ .arch = .x86_64, .os = .linux }
+                    unwind defer mod.deinit ()
+                    file_id = if with_dbg. mod.addSourceFile "demo.tess" else ids/FileId.invalid
+                    fid = mod.addFunc "calc" .export .sysv_x64
+                    fp = mod.getFuncPtr fid
+                    b = local (bld/FuncBuilder R).init fp
+                    b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+                    b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+                    b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+                    entry = b.createBlock ()
+                    p0 = b.addBlockParam entry .i64
+                    p1 = b.addBlockParam entry .i64
+                    b.switchTo entry
+                    when with_dbg.
+                        b.setLoc op/SourceLoc{ .file_id = file_id.raw (), .line = 10, .col = 5 }
+                    slot = b.addNoEscapeStackSlot 8 8 (if with_dbg. mod.intern "acc" else ids/StrId.invalid)
+                    sp = b.slotAddr slot 0
+                    when with_dbg.
+                        dv = b.addDebugVar m/DebugVar{ .name = mod.intern "acc", .ty = .i64, .decl_loc = op/SourceLoc{ .file_id = file_id.raw (), .line = 10, .col = 5 } }
+                        _ = b.dbgDeclare dv slot 0
+                    _ = b.store sp p0 0 8
+                    when with_dbg.
+                        b.setLoc op/SourceLoc{ .file_id = file_id.raw (), .line = 11, .col = 5 }
+                    v0 = b.load .i64 sp 0 8
+                    v1 = b.binary .add .i64 v0 p1
+                    _ = b.store sp v1 0 8
+                    when with_dbg.
+                        b.setLoc op/SourceLoc{ .file_id = file_id.raw (), .line = 12, .col = 5 }
+                        _ = b.frameNote .cont_suspend 7 (/mem/emptySlice 'Constant ids/ValueId)
+                    v2 = b.load .i64 sp 0 8
+                    _ = b.ret v2
+                    mod
+
+            m_plain = local buildMod 'Shared false
+            defer m_plain.deinit ()
+            p_plain = local comp/prepareModule 'Shared @m_plain comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .debug_info = .none }
+            defer p_plain.deinit ()
+            cf_plain = local comp/compileFuncAt 'Shared 'Shared @m_plain @p_plain.prep (ids/FuncId.fromUSize 0) comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .debug_info = .none }
+            defer cf_plain.deinit ()
+
+            m_dbg = local buildMod 'Shared true
+            defer m_dbg.deinit ()
+            p_dbg = local comp/prepareModule 'Shared @m_dbg comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .debug_info = .full }
+            defer p_dbg.deinit ()
+            cf_dbg = local comp/compileFuncAt 'Shared 'Shared @m_dbg @p_dbg.prep (ids/FuncId.fromUSize 0) comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .debug_info = .full }
+            defer cf_dbg.deinit ()
+
+            ;; Debug pseudo-ops must not perturb Braun-Hack register allocation or emitted machine code bytes.
+            t/expect. /mem/eql (cf_plain.text_bytes.slice ()) (cf_dbg.text_bytes.slice ())
+            t/expect. cf_plain.pc_locs.len () == 0
+            t/expect. cf_dbg.pc_locs.len () >= 2
+            t/expect. cf_dbg.var_locs.len () >= 1
+            t/expect. cf_dbg.frame_notes.len () == 1
+            t/expect. cf_dbg.frame_notes[0].kind == .cont_suspend
+            t/expect. cf_dbg.frame_notes[0].tag == 7

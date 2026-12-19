@@ -58,6 +58,18 @@ public FuncBuilder = fun R: Region -> Type.
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.fn_ptr.addDebugVar dv
 
+        setDisplayName = fun self: ptr $R2 Self, name: ids/StrId -> ()
+            with [/mem/Read R2, /mem/ReadWrite R].
+                self.fn_ptr.display_name <- name
+
+        setDeclLoc = fun self: ptr $R2 Self, loc: op/SourceLoc -> ()
+            with [/mem/Read R2, /mem/ReadWrite R].
+                self.fn_ptr.decl_loc <- loc
+
+        addRegionCap = fun self: ptr $R2 Self, cap: m/FuncRegionCap -> ()
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.fn_ptr.region_caps.append cap
+
         emit = fun self: ptr $R2 Self, proto: m/Inst -> ids/InstId
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 ix = local proto

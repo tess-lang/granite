@@ -79,6 +79,14 @@ private EmitCtx = fun R: Region -> Type.
         .jt_tables: /mem/ArrayList R cf_mod/LocalJumpTable = (/mem/ArrayList R cf_mod/LocalJumpTable).empty
         .jt_text_relocs: /mem/ArrayList R cf_mod/LocalJtTextReloc = (/mem/ArrayList R cf_mod/LocalJtTextReloc).empty
         .debug_ranges: /mem/ArrayList R vr/DebugRange = (/mem/ArrayList R vr/DebugRange).empty
+        .debug_info: tgt/DebugInfoLevel = .none
+        .pc_locs: /mem/ArrayList R cf_mod/PcLoc = (/mem/ArrayList R cf_mod/PcLoc).empty
+        .var_locs: /mem/ArrayList R cf_mod/VarLocRange = (/mem/ArrayList R cf_mod/VarLocRange).empty
+        .frame_notes: /mem/ArrayList R cf_mod/FrameNoteRecord = (/mem/ArrayList R cf_mod/FrameNoteRecord).empty
+        .last_loc_file: U32 = 0xFFFFFFFF
+        .last_loc_line: U32 = 0
+        .last_loc_col: U16 = 0
+        .prolog_end: U32 = 0
         .jt_counter: U32 = 0
     } with
         deinit = fun self: ptr $R2 Self -> () with [
@@ -94,6 +102,9 @@ private EmitCtx = fun R: Region -> Type.
             self.jt_tables.deinit ()
             self.jt_text_relocs.deinit ()
             self.debug_ranges.deinit ()
+            self.pc_locs.deinit ()
+            self.var_locs.deinit ()
+            self.frame_notes.deinit ()
 
 private emitX86 = fun
     text: ptr $Rt (sec/ObjSection $R)
@@ -1800,13 +1811,58 @@ private emitCtrlMetaInst = fun
             emitX86 text (x86/Instruction.zero .ud2)
         .dbg_value => do
             off = /instr/castWrap U32 (text.bytes.len () - ectx.func_start_off)
+            loc = alloc.locOf ix.a
             ectx.debug_ranges.append vr/DebugRange{
                 .var_id = ids/VarId.fromRaw ix.aux_u32
                 .start_off = off
                 .end_off = off
-                .loc = alloc.locOf ix.a
+                .loc = loc
             }
-        .dbg_declare | .frame_note => ()
+            when ectx.debug_info == .full and loc.kind != .none.
+                vid = ids/VarId.fromRaw ix.aux_u32
+                vls = ectx.var_locs.slice ()
+                vi = local vls.len
+                while vi > 0.
+                    vi <- vi - 1
+                    when vls[vi].var_id == vid and vls[vi].end_off == 0xFFFFFFFF.
+                        vls[vi].end_off <- off
+                        break
+                is_sp = loc.kind == .spill
+                fp_off = if is_sp. -(ectx.spill_base + /instr/castWrap I32 (loc.spill_slot * 8)) else I32 0
+                ectx.var_locs.append cf_mod/VarLocRange{
+                    .var_id = vid
+                    .start_off = off
+                    .end_off = 0xFFFFFFFF
+                    .loc = loc
+                    .fp_off = fp_off
+                    .is_slot = is_sp
+                }
+        .dbg_declare => when ectx.debug_info == .full.
+            s_raw = /instr/castWrap U32 (ix.aux_u64 band 0xFFFFFFFF)
+            b_off = /instr/castWrap I32 (ix.aux_u64 bshr 32)
+            when USize s_raw < ectx.slot_rbp_off.len ().
+                s_off = ectx.slot_rbp_off[USize s_raw]
+                when s_off != 0.
+                    ectx.var_locs.append cf_mod/VarLocRange{
+                        .var_id = ids/VarId.fromRaw ix.aux_u32
+                        .start_off = ectx.prolog_end
+                        .end_off = 0xFFFFFFFF
+                        .fp_off = s_off + b_off
+                        .is_slot = true
+                    }
+        .frame_note => when ectx.debug_info == .full.
+            off = /instr/castWrap U32 (text.bytes.len () - ectx.func_start_off)
+            kind : op/FrameNoteKind = match ix.aux_u32.
+                1 => .cont_entry
+                2 => .cont_suspend
+                3 => .effect_handler
+                4 => .ev_slot_bind
+                _ => .safepoint
+            ectx.frame_notes.append cf_mod/FrameNoteRecord{
+                .pc_off = off
+                .kind = kind
+                .tag = ix.aux_u64
+            }
         _ => ()
 
 private emitInstruction = fun
@@ -1969,6 +2025,7 @@ public compileFuncWithPipeline = fun
     fid: ids/FuncId
     verify_ir: Bool
     opt_level: pipe/OptLevel
+    debug_info: tgt/DebugInfoLevel
 -> cf_mod/CompiledFunc R with [
     /mem/Read Rmod
     /mem/Read Rsym
@@ -2124,6 +2181,7 @@ public compileFuncWithPipeline = fun
     local_text = local (sec/ObjSection Rs).empty
     defer local_text.deinit ()
     ectx.func_start_off <- 0
+    ectx.debug_info <- debug_info
 
     ;; Emit prologue (`push rbp ; mov rbp, rsp ; sub rsp, frame_size ; save callee regs`).
     emitX86 @local_text (x86/Instruction.unary .push (rOp .rbp))
@@ -2171,6 +2229,7 @@ public compileFuncWithPipeline = fun
         emitX86 @local_text (x86/Instruction.binary .movdqu (mOp (x86/Mem.baseDisp .xmmword .rbp off)) (rOp (abi/xmmReg xr)))
         sfi <- sfi + 1
     cfi.save_end_off <- /instr/castWrap U32 (local_text.bytes.len ())
+    ectx.prolog_end <- cfi.save_end_off
 
     ;; Move incoming ABI parameters into entry block parameter locations (3-phase no-clobber).
     in_moves = local (/mem/ArrayList Rs vr/ParallelMove).empty
@@ -2316,6 +2375,17 @@ public compileFuncWithPipeline = fun
         cur_i = local f.blocks[bid.toUSize ()].first
         while cur_i.isValid ().
             ix = f.getInst cur_i
+            when ectx.debug_info != .none and not op/isDebugMetaOp ix.op and op/hasSourceLoc ix.loc.
+                when ix.loc.file_id != ectx.last_loc_file or ix.loc.line != ectx.last_loc_line or ix.loc.col != ectx.last_loc_col.
+                    pc_off = /instr/castWrap U32 (local_text.bytes.len () - ectx.func_start_off)
+                    n_pl = ectx.pc_locs.len ()
+                    if n_pl > 0 and ectx.pc_locs[n_pl - 1].pc_off == pc_off.
+                        (ectx.pc_locs.slice ())[n_pl - 1].loc <- ix.loc
+                    else
+                        ectx.pc_locs.append cf_mod/PcLoc{ .pc_off = pc_off, .loc = ix.loc }
+                    ectx.last_loc_file <- ix.loc.file_id
+                    ectx.last_loc_line <- ix.loc.line
+                    ectx.last_loc_col <- ix.loc.col
             emitInstruction Rs @local_text @ectx sym_to_obj @alloc mod f bid next_blk ix
             cur_i <- ix.next
         ri <- ri + 1
@@ -2340,9 +2410,23 @@ public compileFuncWithPipeline = fun
             jpi <- jpi + 1
 
     fn_size = local_text.bytes.len ()
-    cfi.func_size <- /instr/castWrap U32 fn_size
+    fn_size_u32 = /instr/castWrap U32 fn_size
+    when ectx.debug_info == .full.
+        vls_fin = ectx.var_locs.slice ()
+        vfi = local USize 0
+        while vfi < vls_fin.len.
+            when vls_fin[vfi].end_off == 0xFFFFFFFF.
+                vls_fin[vfi].end_off <- fn_size_u32
+            when vls_fin[vfi].start_off > vls_fin[vfi].end_off.
+                vls_fin[vfi].start_off <- vls_fin[vfi].end_off
+            vfi <- vfi + 1
+    cfi.func_size <- fn_size_u32
     out.verify_res <- ver/VerifyResult{ .err = .ok }
+    out.func_idx <- fid.raw ()
     out.func_sym_idx <- ectx.func_sym_idx
+    out.prolog_end <- ectx.prolog_end
+    out.frame_size <- /instr/castWrap U32 ectx.frame_size
+    out.spill_base <- /instr/castWrap U32 ectx.spill_base
     out.text_bytes.appendSlice (local_text.bytes.slice ())
     out.text_relocs.appendSlice (local_text.relocs.slice ())
     out.jt_tables.appendSlice (ectx.jt_tables.slice ())
@@ -2352,7 +2436,7 @@ public compileFuncWithPipeline = fun
         out.has_seh <- true
         out.seh <- abi_w64/Win64SehFunc{
             .func_sym_idx = ectx.func_sym_idx
-            .func_size = /instr/castWrap U32 fn_size
+            .func_size = fn_size_u32
             .prolog_size = /instr/castWrap U8 alloc_end
             .push_rbp_off = /instr/castWrap U8 push_end
             .set_fp_off = /instr/castWrap U8 fp_end
@@ -2360,6 +2444,11 @@ public compileFuncWithPipeline = fun
             .frame_size = /instr/castWrap U32 ectx.frame_size
         }
     out.debug_ranges.appendSlice (ectx.debug_ranges.slice ())
+    when ectx.debug_info != .none.
+        out.pc_locs.appendSlice (ectx.pc_locs.slice ())
+    when ectx.debug_info == .full.
+        out.var_locs.appendSlice (ectx.var_locs.slice ())
+        out.frame_notes.appendSlice (ectx.frame_notes.slice ())
     out
 
 ;;; Deterministically merges one `CompiledFunc` into `obj` in function-ID order.
@@ -2506,7 +2595,7 @@ public emitModuleWithPipeline = fun
     fi = local USize 0
     while fi < nf.
         fid = ids/FuncId.fromUSize fi
-        cf = local compileFuncWithPipeline R R mod sym_sl tls_index_sym fid verify_ir opt_level
+        cf = local compileFuncWithPipeline R R mod sym_sl tls_index_sym fid verify_ir opt_level .none
         defer cf.deinit ()
         unless ver/isOk cf.verify_res.
             return cf.verify_res

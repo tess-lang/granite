@@ -436,6 +436,7 @@ private colorDomTree = fun
         while pos > 0.
             pos <- pos - 1
             ix = @insts_sl[bi_sl[pos].toUSize ()]
+            when op/isDebugMetaOp ix.op. continue
             p_u32 = /instr/castWrap U32 pos
             when ix.a.isValid ().
                 va = ix.a.toUSize ()
@@ -479,6 +480,9 @@ private colorDomTree = fun
         idx = local USize 0
         while idx < n_bi.
             ix = f.getInst bi_sl[idx]
+            when op/isDebugMetaOp ix.op.
+                idx <- idx + 1
+                continue
             idx_u32 = /instr/castWrap U32 idx
 
             two_addr_hint = local U8 0xFF
@@ -661,24 +665,25 @@ public allocateWithCfg = fun
         cur = local blks_sl[bid.toUSize ()].first
         while cur.isValid ().
             ix = @insts_sl[cur.toUSize ()]
-            when ix.a.isValid ().
-                va = ix.a.toUSize ()
-                when dbk_sl[va] != braw. ig_sl[va] <- true
-            when ix.b.isValid ().
-                vb = ix.b.toUSize ()
-                when dbk_sl[vb] != braw. ig_sl[vb] <- true
-            when ix.c.isValid ().
-                vc = ix.c.toUSize ()
-                when dbk_sl[vc] != braw. ig_sl[vc] <- true
-            when ix.args_len > 0.
-                args = f.instArgs ix.*
-                ai = local USize 0
-                while ai < args.len.
-                    av = args[ai]
-                    when av.isValid ().
-                        va2 = av.toUSize ()
-                        when dbk_sl[va2] != braw. ig_sl[va2] <- true
-                    ai <- ai + 1
+            unless op/isDebugMetaOp ix.op.
+                when ix.a.isValid ().
+                    va = ix.a.toUSize ()
+                    when dbk_sl[va] != braw. ig_sl[va] <- true
+                when ix.b.isValid ().
+                    vb = ix.b.toUSize ()
+                    when dbk_sl[vb] != braw. ig_sl[vb] <- true
+                when ix.c.isValid ().
+                    vc = ix.c.toUSize ()
+                    when dbk_sl[vc] != braw. ig_sl[vc] <- true
+                when ix.args_len > 0.
+                    args = f.instArgs ix.*
+                    ai = local USize 0
+                    while ai < args.len.
+                        av = args[ai]
+                        when av.isValid ().
+                            va2 = av.toUSize ()
+                            when dbk_sl[va2] != braw. ig_sl[va2] <- true
+                        ai <- ai + 1
             cur <- ix.next
         r_u <- r_u + 1
 
@@ -770,6 +775,9 @@ public allocateWithCfg = fun
             cur = local f.blocks[bidx].first
             while cur.isValid ().
                 ix = f.getInst cur
+                when op/isDebugMetaOp ix.op.
+                    cur <- ix.next
+                    continue
                 when ix.a.isValid ().
                     ga = v2g_sl[ix.a.toUSize ()]
                     when ga != 0xFFFFFFFF and not bitGet db_sl base (USize ga).
@@ -994,15 +1002,16 @@ public allocateWithCfg = fun
                         unless evictOne f .fpr cur_gen live_out_dist sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl. break
 
                 ;; Record uses of `ix` in `live_cur`, `active`, and O(1) next-use index.
-                recordLiveUse f ix.a p_u32 cur_gen lcg_sl sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl
-                recordLiveUse f ix.b p_u32 cur_gen lcg_sl sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl
-                recordLiveUse f ix.c p_u32 cur_gen lcg_sl sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl
-                when ix.args_len > 0.
-                    args = f.instArgs ix
-                    ai_u = local USize 0
-                    while ai_u < args.len.
-                        recordLiveUse f args[ai_u] p_u32 cur_gen lcg_sl sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl
-                        ai_u <- ai_u + 1
+                unless op/isDebugMetaOp ix.op.
+                    recordLiveUse f ix.a p_u32 cur_gen lcg_sl sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl
+                    recordLiveUse f ix.b p_u32 cur_gen lcg_sl sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl
+                    recordLiveUse f ix.c p_u32 cur_gen lcg_sl sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl
+                    when ix.args_len > 0.
+                        args = f.instArgs ix
+                        ai_u = local USize 0
+                        while ai_u < args.len.
+                            recordLiveUse f args[ai_u] p_u32 cur_gen lcg_sl sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl
+                            ai_u <- ai_u + 1
 
                 ;; Enforce total live pressure <= K_gpr and <= K_fpr via Belady furthest-next-use eviction.
                 while cur_gpr > k_gpr.

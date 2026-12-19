@@ -1,0 +1,243 @@
+;;; Compact embedded `.tess_trace` stack-trace symbol and line-table emitter.
+;;;
+;;; Produces a portable, freestanding-readable table split across `.data` (relocated
+;;; function address array + exported header) and `.rodata` (function metadata, file
+;;; table, delta-encoded ULEB128/SLEB128 line programs, and NUL-terminated strings).
+;;; Uses only `.abs64` relocations in `.data` so it works identically on Linux ELF64
+;;; (static/PIE/shared), macOS Mach-O 64, Windows COFF/PE64 (MinGW/Wine/LLD), and `--libc=none`.
+
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+sec = ~/obj/section
+cf_mod = ~/obj/compiled_func
+
+public trace_magic : U32 = 0x43525454
+public trace_version : U32 = 1
+
+private appendUleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        while true.
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            if v != 0.
+                out.append (b bor 0x80)
+            else
+                out.append b
+                break
+
+private appendSleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: I64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        while true.
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            done = (v == 0 and b band 0x40 == 0) or (v == -1 and b band 0x40 != 0)
+            if done.
+                out.append b
+                break
+            else
+                out.append (b bor 0x80)
+
+private appendCString = fun
+    strtab: ptr $Rs (/mem/ArrayList $R U8)
+    s: ptr $Rsrc slice U8
+-> U32 with [/mem/Read Rsrc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    off = /instr/castWrap U32 (strtab.len ())
+    strtab.appendSlice s
+    strtab.append 0
+    off
+
+private pushRelocatedPtr = fun
+    s: ptr $Rs (sec/ObjSection $R)
+    sym_idx: U32
+    addend: I64
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    off = U64 (s.bytes.len ())
+    sec/pushU64 @s.bytes 0
+    s.relocs.append sec/ObjReloc{
+        .offset = off
+        .sym_idx = sym_idx
+        .addend = addend
+        .kind = .abs64
+    }
+
+private internTraceStr = fun
+    mod: ptr $Rmod (m/Module $Rm)
+    strtab: ptr $Rs (/mem/ArrayList $R U8)
+    str_dedup: ptr $Rd (/mem/HashMap R U32 U32)
+    sid: ids/StrId
+-> U32 with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless sid.isValid (). return 0
+    raw = sid.raw ()
+    when str_dedup.get raw is val existing.
+        return existing
+    off = appendCString strtab (mod.getStr sid)
+    str_dedup.put raw off
+    off
+
+private mkSymName = fun
+    pref: ptr $Rp slice U8
+    suffix: ptr 'Constant slice U8
+    out: ptr $Rs (/mem/ArrayList $R U8)
+-> () with [/mem/Read Rp, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.clear ()
+    out.appendSlice pref
+    out.appendSlice suffix
+
+;;; Emits `<prefix>trace_ro`, `<prefix>trace_addrs`, and exported `<prefix>trace_header` into `obj`.
+public emitTessTrace = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    obj: ptr $Ro (sec/ObjFile R)
+    compiled: ptr $Rc slice (cf_mod/CompiledFunc R)
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/Read Rc
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    nf = compiled.len
+    nfiles = mod.source_files.len ()
+
+    ;; Build deduplicated string pool, file table, line-program blob, and function metadata.
+    strtab = local (/mem/ArrayList R U8).empty
+    defer strtab.deinit ()
+    strtab.append 0
+    str_dedup = local (/mem/HashMap R U32 U32).empty
+    defer str_dedup.deinit ()
+
+    file_offs = local (/mem/ArrayList R U32).empty
+    defer file_offs.deinit ()
+    file_offs.ensureCapacity nfiles
+    fi0 = local USize 0
+    while fi0 < nfiles.
+        file_offs.append (internTraceStr mod @strtab @str_dedup mod.source_files[fi0])
+        fi0 <- fi0 + 1
+
+    lines_blob = local (/mem/ArrayList R U8).empty
+    defer lines_blob.deinit ()
+    meta_bytes = local (/mem/ArrayList R U8).empty
+    defer meta_bytes.deinit ()
+    meta_bytes.ensureCapacity (nf * 20)
+
+    ci = local USize 0
+    while ci < nf.
+        cf = @compiled[ci]
+        f = @mod.funcs[USize cf.func_idx]
+        disp_sid = if f.display_name.isValid (). f.display_name else mod.symbols[f.sym.toUSize ()].name
+        name_off = internTraceStr mod @strtab @str_dedup disp_sid
+        fn_file = f.decl_loc.file_id
+        fn_size = /instr/castWrap U32 (cf.text_bytes.len ())
+
+        line_start = /instr/castWrap U32 (lines_blob.len ())
+        pls = cf.pc_locs.slice ()
+        when pls.len > 0.
+            prev_pc = local U32 0
+            prev_line = local I64 0
+            prev_file = local fn_file
+            pi = local USize 0
+            while pi < pls.len.
+                pl = pls[pi]
+                d_pc = if pl.pc_off >= prev_pc. pl.pc_off - prev_pc else U32 0
+                file_chg = pl.loc.file_id != prev_file
+                hdr_v = (U64 d_pc bshl 1) bor (if file_chg. U64 1 else U64 0)
+                appendUleb128 @lines_blob hdr_v
+                when file_chg.
+                    appendUleb128 @lines_blob (U64 pl.loc.file_id)
+                    prev_file <- pl.loc.file_id
+                cur_line = I64 pl.loc.line
+                appendSleb128 @lines_blob (cur_line - prev_line)
+                appendUleb128 @lines_blob (U64 pl.loc.col)
+                prev_pc <- pl.pc_off
+                prev_line <- cur_line
+                pi <- pi + 1
+        line_len = /instr/castWrap U32 (lines_blob.len ()) - line_start
+
+        sec/pushU32 @meta_bytes fn_size
+        sec/pushU32 @meta_bytes name_off
+        sec/pushU32 @meta_bytes fn_file
+        sec/pushU32 @meta_bytes line_start
+        sec/pushU32 @meta_bytes line_len
+        ci <- ci + 1
+
+    ;; Assemble contiguous `.rodata` blob: 16-byte directory header + func_meta + file_offs + lines_blob + strtab.
+    meta_off : U32 = 16
+    files_off = meta_off + /instr/castWrap U32 (meta_bytes.len ())
+    lines_off = files_off + /instr/castWrap U32 (file_offs.len () * 4)
+    strtab_off = lines_off + /instr/castWrap U32 (lines_blob.len ())
+
+    pref_buf = local (/mem/ArrayList R U8).empty
+    defer pref_buf.deinit ()
+    if mod.sym_prefix.isValid ().
+        pref_buf.appendSlice (mod.getStr mod.sym_prefix)
+    else
+        pref_buf.appendSlice "tess_"
+
+    pref_sl = pref_buf.slice ()
+    nm = local (/mem/ArrayList R U8).empty
+    defer nm.deinit ()
+
+    ro_sec_idx = obj.getOrCreateSection ".rodata" .rodata 8
+    ro_sec = obj.getSectionPtr ro_sec_idx
+    ro_start = ro_sec.alignTo 4 0
+    sec/pushU32 @ro_sec.bytes meta_off
+    sec/pushU32 @ro_sec.bytes files_off
+    sec/pushU32 @ro_sec.bytes lines_off
+    sec/pushU32 @ro_sec.bytes strtab_off
+    ro_sec.bytes.appendSlice (meta_bytes.slice ())
+    fo_sl = file_offs.slice ()
+    foi = local USize 0
+    while foi < fo_sl.len.
+        sec/pushU32 @ro_sec.bytes fo_sl[foi]
+        foi <- foi + 1
+    ro_sec.bytes.appendSlice (lines_blob.slice ())
+    ro_sec.bytes.appendSlice (strtab.slice ())
+    ro_size = U64 (ro_sec.bytes.len ()) - ro_start
+
+    mkSymName pref_sl "trace_ro" @nm
+    ro_sym = obj.getOrAddSym (nm.slice ()) .data .internal false
+    obj.defineSym ro_sym ro_sec_idx ro_start ro_size
+
+    ;; Emit relocated function address table + exported header in `.data` (PIE/ASLR/COFF/Mach-O safe).
+    data_sec_idx = obj.getOrCreateSection ".data" .data 8
+    data_sec = obj.getSectionPtr data_sec_idx
+    addrs_start = data_sec.alignTo 8 0
+    ci2 = local USize 0
+    while ci2 < nf.
+        pushRelocatedPtr data_sec compiled[ci2].func_sym_idx 0
+        ci2 <- ci2 + 1
+    when nf == 0.
+        sec/pushU64 @data_sec.bytes 0
+    addrs_size = U64 (data_sec.bytes.len ()) - addrs_start
+
+    mkSymName pref_sl "trace_addrs" @nm
+    addrs_sym = obj.getOrAddSym (nm.slice ()) .data .internal false
+    obj.defineSym addrs_sym data_sec_idx addrs_start addrs_size
+
+    data_sec2 = obj.getSectionPtr data_sec_idx
+    hdr_start = data_sec2.alignTo 8 0
+    sec/pushU32 @data_sec2.bytes trace_magic
+    sec/pushU32 @data_sec2.bytes trace_version
+    sec/pushU32 @data_sec2.bytes (/instr/castWrap U32 nf)
+    sec/pushU32 @data_sec2.bytes (/instr/castWrap U32 nfiles)
+    pushRelocatedPtr data_sec2 addrs_sym 0
+    pushRelocatedPtr data_sec2 ro_sym 0
+    sec/pushU64 @data_sec2.bytes ro_size
+    hdr_size = U64 (data_sec2.bytes.len ()) - hdr_start
+
+    mkSymName pref_sl "trace_header" @nm
+    hdr_sym = obj.getOrAddSym (nm.slice ()) .data .export false
+    obj.defineSym hdr_sym data_sec_idx hdr_start hdr_size

@@ -2,6 +2,10 @@
 
 public section = ~/obj/section
 public eh_frame = ~/obj/eh_frame
+public tess_trace = ~/obj/tess_trace
+public tess_dbg = ~/obj/tess_dbg
+public dwarf = ~/obj/dwarf
+public codeview = ~/obj/codeview
 public elf = ~/obj/elf
 public macho = ~/obj/macho
 public coff = ~/obj/coff

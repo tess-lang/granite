@@ -1,0 +1,361 @@
+;;; Pure-Tess freestanding Windows CodeView C13 (`.debug$S` and `.debug$T`) debug emitter for COFF/PE64.
+;;;
+;;; Produces standard CodeView v4 symbols (`S_COMPILE3`, `S_GPROC32`/`S_LPROC32`, `S_FRAMEPROC`,
+;;; `S_LOCAL`, `S_DEFRANGE_FRAMEPOINTER_REL`, `S_DEFRANGE_REGISTER`, `S_END`), `DEBUG_S_LINES`,
+;;; `DEBUG_S_FILECHKSMS`, and `DEBUG_S_STRINGTABLE` consumable by `lld-link`, `link.exe`, and `llvm-readobj`.
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+vr = ~/regalloc/vreg
+sec = ~/obj/section
+cf_mod = ~/obj/compiled_func
+
+private CV_SIGNATURE_C13 : U32 = 4
+
+;; CodeView C13 subsection types
+private DEBUG_S_SYMBOLS : U32 = 0xF1
+private DEBUG_S_LINES : U32 = 0xF2
+private DEBUG_S_STRINGTABLE : U32 = 0xF3
+private DEBUG_S_FILECHKSMS : U32 = 0xF4
+
+;; CodeView symbol record types
+private S_END : U16 = 0x0006
+private S_FRAMEPROC : U16 = 0x1012
+private S_LPROC32 : U16 = 0x110F
+private S_GPROC32 : U16 = 0x1110
+private S_COMPILE3 : U16 = 0x113C
+private S_LOCAL : U16 = 0x113E
+private S_DEFRANGE_REGISTER : U16 = 0x1141
+private S_DEFRANGE_FRAMEPOINTER_REL : U16 = 0x1142
+
+;; CodeView CPU & type index constants
+private CV_CFL_X64 : U16 = 0x00D0
+private CV_CFL_ARM64 : U16 = 0x00F6
+private CV_T_VOID : U32 = 0x0003
+private CV_T_INT1 : U32 = 0x0068
+private CV_T_INT2 : U32 = 0x0072
+private CV_T_INT4 : U32 = 0x0074
+private CV_T_INT8 : U32 = 0x0076
+private CV_T_REAL32 : U32 = 0x0040
+private CV_T_REAL64 : U32 = 0x0041
+private CV_T_64PVOID : U32 = 0x0603
+
+private cvTypeForSsa = fun ty: tgt/Type -> U32.
+    match ty.
+        .i8 => CV_T_INT1
+        .i16 => CV_T_INT2
+        .i32 => CV_T_INT4
+        .i64 => CV_T_INT8
+        .f32 => CV_T_REAL32
+        .f64 => CV_T_REAL64
+        .ptr => CV_T_64PVOID
+        _ => CV_T_INT8
+
+private cvRegForLoc = fun arch: tgt/Arch, loc: vr/Loc -> U16.
+    if arch == .x86_64.
+        if loc.cls == .gpr.
+            ;; CodeView AMD64 GPR IDs (`CV_AMD64_RAX=328 .. R15=343`).
+            match loc.reg.
+                0 => 328
+                1 => 330
+                2 => 331
+                3 => 329
+                4 => 335
+                5 => 334
+                6 => 332
+                7 => 333
+                _ => 336 + U16 (loc.reg - 8)
+        else
+            ;; `CV_AMD64_XMM0 = 154`
+            154 + U16 loc.reg
+    else
+        if loc.cls == .gpr. 100 + U16 loc.reg else 200 + U16 loc.reg
+
+private pad4 = fun out: ptr $Ro (/mem/ArrayList $R U8) -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        while out.len () % 4 != 0.
+            out.append 0
+
+private pushSecrel = fun s: ptr $Rs (sec/ObjSection $R), sym_idx: U32, addend: I64 -> ()
+    with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        off = U64 (s.bytes.len ())
+        sec/pushU32 @s.bytes 0
+        s.relocs.append sec/ObjReloc{
+            .offset = off
+            .sym_idx = sym_idx
+            .addend = addend
+            .kind = .coff_secrel
+        }
+
+private pushSectionRel = fun s: ptr $Rs (sec/ObjSection $R), sym_idx: U32 -> ()
+    with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        off = U64 (s.bytes.len ())
+        sec/pushU16 @s.bytes 0
+        s.relocs.append sec/ObjReloc{
+            .offset = off
+            .sym_idx = sym_idx
+            .addend = 0
+            .kind = .coff_section
+        }
+
+;;; Emits CodeView `.debug$S` (and `.debug$T` in `.full` mode) sections into COFF `obj`.
+public emitCodeView = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    obj: ptr $Ro (sec/ObjFile R)
+    compiled: ptr $Rc slice (cf_mod/CompiledFunc R)
+    level: tgt/DebugInfoLevel
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/Read Rc
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when level == .none. return
+    is_full = level == .full
+    arch = mod.target.arch
+    nf = compiled.len
+    nfiles = mod.source_files.len ()
+
+    ;; Optional `.debug$T` type stream in `.full` mode (minimal valid C13 type section with LF_ARGLIST + LF_PROCEDURE).
+    when is_full.
+        t_idx = obj.getOrCreateSection ".debug$T" .debug 4
+        ts = obj.getSectionPtr t_idx
+        sec/pushU32 @ts.bytes CV_SIGNATURE_C13
+        ;; Type 0x1000: LF_ARGLIST (0x1201), count = 0
+        sec/pushU16 @ts.bytes 6
+        sec/pushU16 @ts.bytes 0x1201
+        sec/pushU32 @ts.bytes 0
+        ;; Type 0x1001: LF_PROCEDURE (0x1008) -> void ()
+        sec/pushU16 @ts.bytes 14
+        sec/pushU16 @ts.bytes 0x1008
+        sec/pushU32 @ts.bytes CV_T_VOID
+        ts.bytes.append 0
+        ts.bytes.append 0
+        sec/pushU16 @ts.bytes 0
+        sec/pushU32 @ts.bytes 0x1000
+
+    s_idx = obj.getOrCreateSection ".debug$S" .debug 4
+    ds = obj.getSectionPtr s_idx
+    sec/pushU32 @ds.bytes CV_SIGNATURE_C13
+
+    ;; Subsection 1: `DEBUG_S_STRINGTABLE` (0xF3)
+    str_offs = local (/mem/ArrayList R U32).empty
+    defer str_offs.deinit ()
+    sec/pushU32 @ds.bytes DEBUG_S_STRINGTABLE
+    st_len_pos = ds.bytes.len ()
+    sec/pushU32 @ds.bytes 0
+    st_body_start = ds.bytes.len ()
+    ds.bytes.append 0
+    if nfiles > 0.
+        fi = local USize 0
+        while fi < nfiles.
+            str_offs.append (/instr/castWrap U32 (ds.bytes.len () - st_body_start))
+            ds.bytes.appendSlice (mod.getStr mod.source_files[fi])
+            ds.bytes.append 0
+            fi <- fi + 1
+    else
+        str_offs.append (/instr/castWrap U32 (ds.bytes.len () - st_body_start))
+        ds.bytes.appendSlice "<unknown>"
+        ds.bytes.append 0
+    sec/patchU32 (ds.bytes.slice ()) st_len_pos (/instr/castWrap U32 (ds.bytes.len () - st_body_start))
+    pad4 @ds.bytes
+
+    ;; Subsection 2: `DEBUG_S_FILECHKSMS` (0xF4) — 8 bytes per file entry (offset = file_idx * 8).
+    sec/pushU32 @ds.bytes DEBUG_S_FILECHKSMS
+    fc_len_pos = ds.bytes.len ()
+    sec/pushU32 @ds.bytes 0
+    fc_body_start = ds.bytes.len ()
+    so_sl = str_offs.slice ()
+    fci = local USize 0
+    while fci < so_sl.len.
+        sec/pushU32 @ds.bytes so_sl[fci]
+        ds.bytes.append 0
+        ds.bytes.append 0
+        sec/pushU16 @ds.bytes 0
+        fci <- fci + 1
+    sec/patchU32 (ds.bytes.slice ()) fc_len_pos (/instr/castWrap U32 (ds.bytes.len () - fc_body_start))
+    pad4 @ds.bytes
+
+    ;; Subsection 3: `DEBUG_S_SYMBOLS` (0xF1)
+    sec/pushU32 @ds.bytes DEBUG_S_SYMBOLS
+    sym_len_pos = ds.bytes.len ()
+    sec/pushU32 @ds.bytes 0
+    sym_body_start = ds.bytes.len ()
+
+    ;; `S_COMPILE3` (0x113C)
+    c3_len_pos = ds.bytes.len ()
+    sec/pushU16 @ds.bytes 0
+    sec/pushU16 @ds.bytes S_COMPILE3
+    sec/pushU32 @ds.bytes 0
+    sec/pushU16 @ds.bytes (if arch == .aarch64. CV_CFL_ARM64 else CV_CFL_X64)
+    ;; Frontend / backend versions (0.2.0.0)
+    sec/pushU16 @ds.bytes 0
+    sec/pushU16 @ds.bytes 2
+    sec/pushU16 @ds.bytes 0
+    sec/pushU16 @ds.bytes 0
+    sec/pushU16 @ds.bytes 0
+    sec/pushU16 @ds.bytes 2
+    sec/pushU16 @ds.bytes 0
+    sec/pushU16 @ds.bytes 0
+    ds.bytes.appendSlice "tess 0.2.0"
+    ds.bytes.append 0
+    pad4 @ds.bytes
+    c3_len = /instr/castWrap U16 (ds.bytes.len () - c3_len_pos - 2)
+    (ds.bytes.slice ())[c3_len_pos] <- /instr/castWrap U8 (c3_len band 0xFF)
+    (ds.bytes.slice ())[c3_len_pos + 1] <- /instr/castWrap U8 (c3_len bshr 8)
+
+    ;; Per-function `S_GPROC32`/`S_LPROC32` + (in `.full`) `S_FRAMEPROC`/`S_LOCAL`/`S_DEFRANGE_*` + `S_END`.
+    ci = local USize 0
+    while ci < nf.
+        cf = @compiled[ci]
+        fsz = /instr/castWrap U32 (cf.text_bytes.len ())
+        when fsz > 0.
+            f = @mod.funcs[USize cf.func_idx]
+            sym_m = mod.symbols[f.sym.toUSize ()]
+            disp_sid = if f.display_name.isValid (). f.display_name else sym_m.name
+            rec_typ = if sym_m.linkage == .export. S_GPROC32 else S_LPROC32
+
+            pr_len_pos = ds.bytes.len ()
+            sec/pushU16 @ds.bytes 0
+            sec/pushU16 @ds.bytes rec_typ
+            sec/pushU32 @ds.bytes 0
+            sec/pushU32 @ds.bytes 0
+            sec/pushU32 @ds.bytes 0
+            sec/pushU32 @ds.bytes fsz
+            sec/pushU32 @ds.bytes cf.prolog_end
+            sec/pushU32 @ds.bytes fsz
+            sec/pushU32 @ds.bytes (if is_full. U32 0x1001 else CV_T_VOID)
+            pushSecrel ds cf.func_sym_idx 0
+            pushSectionRel ds cf.func_sym_idx
+            ds.bytes.append 0
+            ds.bytes.appendSlice (mod.getStr disp_sid)
+            ds.bytes.append 0
+            pad4 @ds.bytes
+            pr_len = /instr/castWrap U16 (ds.bytes.len () - pr_len_pos - 2)
+            (ds.bytes.slice ())[pr_len_pos] <- /instr/castWrap U8 (pr_len band 0xFF)
+            (ds.bytes.slice ())[pr_len_pos + 1] <- /instr/castWrap U8 (pr_len bshr 8)
+
+            when is_full.
+                ;; `S_FRAMEPROC` (0x1012) — 28-byte payload
+                sec/pushU16 @ds.bytes 30
+                sec/pushU16 @ds.bytes S_FRAMEPROC
+                sec/pushU32 @ds.bytes cf.frame_size
+                sec/pushU32 @ds.bytes 0
+                sec/pushU32 @ds.bytes 0
+                sec/pushU32 @ds.bytes 0
+                sec/pushU32 @ds.bytes 0
+                sec/pushU16 @ds.bytes 0
+                ;; Flags: local/param base = RBP (encoded as 2 << 14 | 2 << 16 = 0x00028000)
+                sec/pushU32 @ds.bytes 0x00028000
+                sec/pushU16 @ds.bytes 0
+
+                dvars = f.debug_vars.slice ()
+                vlocs = cf.var_locs.slice ()
+                vi = local USize 0
+                while vi < dvars.len.
+                    dv = dvars[vi]
+                    vid = ids/VarId.fromUSize vi
+                    when dv.name.isValid ().
+                        has_any = local false
+                        vli0 = local USize 0
+                        while vli0 < vlocs.len.
+                            when vlocs[vli0].var_id == vid.
+                                has_any <- true
+                                break
+                            vli0 <- vli0 + 1
+                        when has_any.
+                            ;; `S_LOCAL` (0x113E)
+                            loc_len_pos = ds.bytes.len ()
+                            sec/pushU16 @ds.bytes 0
+                            sec/pushU16 @ds.bytes S_LOCAL
+                            sec/pushU32 @ds.bytes (cvTypeForSsa dv.ty)
+                            sec/pushU16 @ds.bytes (if dv.is_param. U16 1 else U16 0)
+                            ds.bytes.appendSlice (mod.getStr dv.name)
+                            ds.bytes.append 0
+                            pad4 @ds.bytes
+                            ll_u16 = /instr/castWrap U16 (ds.bytes.len () - loc_len_pos - 2)
+                            (ds.bytes.slice ())[loc_len_pos] <- /instr/castWrap U8 (ll_u16 band 0xFF)
+                            (ds.bytes.slice ())[loc_len_pos + 1] <- /instr/castWrap U8 (ll_u16 bshr 8)
+
+                            ;; Emit `S_DEFRANGE_FRAMEPOINTER_REL` or `S_DEFRANGE_REGISTER` per live interval.
+                            vli = local USize 0
+                            while vli < vlocs.len.
+                                when vlocs[vli].var_id == vid.
+                                    vlr = vlocs[vli]
+                                    rlen = if vlr.end_off > vlr.start_off. vlr.end_off - vlr.start_off else U32 0
+                                    when rlen > 0.
+                                        clamped = if rlen > 0xFFFF. U16 0xFFFF else /instr/castWrap U16 rlen
+                                        if vlr.is_slot.
+                                            sec/pushU16 @ds.bytes 14
+                                            sec/pushU16 @ds.bytes S_DEFRANGE_FRAMEPOINTER_REL
+                                            sec/pushU32 @ds.bytes (/refl/bitCast U32 vlr.fp_off)
+                                            pushSecrel ds cf.func_sym_idx (I64 vlr.start_off)
+                                            pushSectionRel ds cf.func_sym_idx
+                                            sec/pushU16 @ds.bytes clamped
+                                        else when vlr.loc.kind == .reg.
+                                            sec/pushU16 @ds.bytes 14
+                                            sec/pushU16 @ds.bytes S_DEFRANGE_REGISTER
+                                            sec/pushU16 @ds.bytes (cvRegForLoc arch vlr.loc)
+                                            sec/pushU16 @ds.bytes 0
+                                            pushSecrel ds cf.func_sym_idx (I64 vlr.start_off)
+                                            pushSectionRel ds cf.func_sym_idx
+                                            sec/pushU16 @ds.bytes clamped
+                                vli <- vli + 1
+                    vi <- vi + 1
+
+            ;; `S_END` (0x0006)
+            sec/pushU16 @ds.bytes 2
+            sec/pushU16 @ds.bytes S_END
+        ci <- ci + 1
+
+    sec/patchU32 (ds.bytes.slice ()) sym_len_pos (/instr/castWrap U32 (ds.bytes.len () - sym_body_start))
+    pad4 @ds.bytes
+
+    ;; Subsection 4+: `DEBUG_S_LINES` (0xF2) per function with `PcLoc` entries.
+    max_files = if so_sl.len > 0. /instr/castWrap U32 so_sl.len else U32 1
+    ci2 = local USize 0
+    while ci2 < nf.
+        cf2 = @compiled[ci2]
+        fsz2 = /instr/castWrap U32 (cf2.text_bytes.len ())
+        pls = cf2.pc_locs.slice ()
+        when fsz2 > 0 and pls.len > 0.
+            sec/pushU32 @ds.bytes DEBUG_S_LINES
+            ln_len_pos = ds.bytes.len ()
+            sec/pushU32 @ds.bytes 0
+            ln_body_start = ds.bytes.len ()
+            pushSecrel ds cf2.func_sym_idx 0
+            pushSectionRel ds cf2.func_sym_idx
+            sec/pushU16 @ds.bytes 0
+            sec/pushU32 @ds.bytes fsz2
+
+            ;; Group consecutive lines sharing the same `file_id` into CV file blocks.
+            pi = local USize 0
+            while pi < pls.len.
+                cur_fid = if pls[pi].loc.file_id < max_files. pls[pi].loc.file_id else U32 0
+                run_end = local pi + 1
+                while run_end < pls.len.
+                    nfid = if pls[run_end].loc.file_id < max_files. pls[run_end].loc.file_id else U32 0
+                    when nfid != cur_fid. break
+                    run_end <- run_end + 1
+                n_ln = /instr/castWrap U32 (run_end - pi)
+                sec/pushU32 @ds.bytes (cur_fid * 8)
+                sec/pushU32 @ds.bytes n_ln
+                sec/pushU32 @ds.bytes (12 + n_ln * 8)
+                k = local pi
+                while k < run_end.
+                    pl = pls[k]
+                    sec/pushU32 @ds.bytes pl.pc_off
+                    ln_bits = (pl.loc.line band 0x00FFFFFF) bor 0x80000000
+                    sec/pushU32 @ds.bytes ln_bits
+                    k <- k + 1
+                pi <- run_end
+
+            sec/patchU32 (ds.bytes.slice ()) ln_len_pos (/instr/castWrap U32 (ds.bytes.len () - ln_body_start))
+            pad4 @ds.bytes
+        ci2 <- ci2 + 1

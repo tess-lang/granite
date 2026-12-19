@@ -39,6 +39,7 @@ private elfSecFlags = fun kind: sec/SectionKind -> U64.
         .rodata | .eh_frame | .custom_ro => SHF_ALLOC
         .data | .bss | .custom_rw => SHF_ALLOC bor SHF_WRITE
         .tdata | .tbss => SHF_ALLOC bor SHF_WRITE bor SHF_TLS
+        .debug => 0
         _ => SHF_ALLOC
 
 private elfRelocType = fun arch: tgt/Arch, kind: sec/ObjRelocKind -> U32.
@@ -48,12 +49,14 @@ private elfRelocType = fun arch: tgt/Arch, kind: sec/ObjRelocKind -> U32.
             .pc32 => 2
             .plt32 => 4
             .gotpcrel => 9
+            .abs32 => 10
             .gottpoff => 22
             .tpoff32 => 23
             _ => 1
     else
         match kind.
             .abs64 => 257
+            .abs32 => 258
             .pc32 => 261
             .arm64_adr_prel_pg_hi21 => 275
             .arm64_add_abs_lo12_nc => 277
@@ -306,7 +309,7 @@ public emitElf64 = fun
             while ri < rels.len.
                 rel = rels[ri]
                 sym_entry = obj.syms[USize rel.sym_idx]
-                use_sec_sym = (s.kind == .eh_frame or s.kind == .rodata) and rel.kind == .pc32 and sym_entry.sec_idx != 0xFFFFFFFF
+                use_sec_sym = ((s.kind == .eh_frame or s.kind == .rodata) and rel.kind == .pc32 or (s.kind == .debug and (rel.kind == .abs32 or rel.kind == .abs64))) and sym_entry.sec_idx != 0xFFFFFFFF
                 elf_sym = if use_sec_sym. sec_sym_idx[USize sym_entry.sec_idx] else s2e[USize rel.sym_idx]
                 eff_addend = if use_sec_sym. rel.addend + /instr/castWrap I64 sym_entry.offset else rel.addend
                 rtype = elfRelocType obj.target.arch rel.kind
