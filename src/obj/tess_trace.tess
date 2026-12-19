@@ -15,31 +15,6 @@ cf_mod = ~/obj/compiled_func
 public trace_magic : U32 = 0x43525454
 public trace_version : U32 = 1
 
-private appendUleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: U64 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        v = local v_in
-        while true.
-            b = /instr/castWrap U8 (v band 0x7F)
-            v <- v bshr 7
-            if v != 0.
-                out.append (b bor 0x80)
-            else
-                out.append b
-                break
-
-private appendSleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: I64 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        v = local v_in
-        while true.
-            b = /instr/castWrap U8 (v band 0x7F)
-            v <- v bshr 7
-            done = (v == 0 and b band 0x40 == 0) or (v == -1 and b band 0x40 != 0)
-            if done.
-                out.append b
-                break
-            else
-                out.append (b bor 0x80)
-
 private appendCString = fun
     strtab: ptr $Rs (/mem/ArrayList $R U8)
     s: ptr $Rsrc slice U8
@@ -140,7 +115,7 @@ public emitTessTrace = fun
         disp_sid = if f.display_name.isValid (). f.display_name else mod.symbols[f.sym.toUSize ()].name
         name_off = internTraceStr mod @strtab @str_dedup disp_sid
         fn_file = f.decl_loc.file_id
-        fn_size = /instr/castWrap U32 (cf.text_bytes.len ())
+        fn_size = cf.codeLen ()
 
         line_start = /instr/castWrap U32 (lines_blob.len ())
         pls = cf.pc_locs.slice ()
@@ -154,13 +129,13 @@ public emitTessTrace = fun
                 d_pc = if pl.pc_off >= prev_pc. pl.pc_off - prev_pc else U32 0
                 file_chg = pl.loc.file_id != prev_file
                 hdr_v = (U64 d_pc bshl 1) bor (if file_chg. U64 1 else U64 0)
-                appendUleb128 @lines_blob hdr_v
+                /bits/appendUleb128 @lines_blob hdr_v
                 when file_chg.
-                    appendUleb128 @lines_blob (U64 pl.loc.file_id)
+                    /bits/appendUleb128 @lines_blob (U64 pl.loc.file_id)
                     prev_file <- pl.loc.file_id
                 cur_line = I64 pl.loc.line
-                appendSleb128 @lines_blob (cur_line - prev_line)
-                appendUleb128 @lines_blob (U64 pl.loc.col)
+                /bits/appendSleb128 @lines_blob (cur_line - prev_line)
+                /bits/appendUleb128 @lines_blob (U64 pl.loc.col)
                 prev_pc <- pl.pc_off
                 prev_line <- cur_line
                 pi <- pi + 1

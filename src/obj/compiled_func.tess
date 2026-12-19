@@ -95,6 +95,8 @@ public CompiledFunc = fun R: Region -> Type.
         .merged_sec_idx: U32 = 0
         ;;; Byte offset inside `merged_sec_idx` populated during `mergeCompiledFunc`.
         .merged_sec_off: U64 = 0
+        ;;; Cached machine-code byte length preserved after `releaseCodeBuffers`.
+        .code_size: U32 = 0
         ;;; Byte length of the function prologue (after FP setup and frame allocation).
         .prolog_end: U32 = 0
         ;;; Frame allocation size in bytes.
@@ -130,6 +132,27 @@ public CompiledFunc = fun R: Region -> Type.
     } with
         ;;; Constructs an empty `CompiledFunc`.
         empty = Self{}
+
+        ;;; Returns the function's machine-code byte length (valid even after `releaseCodeBuffers`).
+        codeLen = fun self: ptr $R2 Self -> U32 with [/mem/Read R2].
+            if self.code_size > 0. self.code_size else /instr/castWrap U32 (self.text_bytes.len ())
+
+        ;;; Releases machine code, relocation, jump-table, and register-range buffers once merged into `ObjFile`,
+        ;;; preserving `code_size`, `pc_locs`, `var_locs`, and `frame_notes` for subsequent debug-info emission.
+        releaseCodeBuffers = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            when self.text_bytes.len () > 0.
+                self.code_size <- /instr/castWrap U32 (self.text_bytes.len ())
+            self.text_bytes.deinit ()
+            self.text_relocs.deinit ()
+            self.jt_tables.deinit ()
+            self.jt_text_relocs.deinit ()
+            self.jt_x86_addends.deinit ()
+            self.jt_a64_bytes.deinit ()
+            self.debug_ranges.deinit ()
 
         ;;; Releases all owned buffers.
         deinit = fun self: ptr $R2 Self -> () with [

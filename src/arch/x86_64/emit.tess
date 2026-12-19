@@ -1,8 +1,8 @@
-;;; `x86_64` System V AMD64 and Microsoft Win64 machine code emitter built directly on `/isa/x86_64`.
+;;; `x86_64` System V AMD64 and Microsoft Win64 machine code emitter built directly on `/mica/x86_64`.
 ;;; Performs Braun-Hack register allocation, two-pass `rel32` branch patching, PIC-safe jump tables,
 ;;; DWARF `.eh_frame` / Win64 SEH `.pdata`+`.xdata` unwind emission, and on-demand disassembly.
 
-x86 = /isa/x86_64/mod
+x86 = /mica/x86_64/mod
 tgt = ~/target
 ids = ~/ir/ids
 op = ~/ir/op
@@ -359,7 +359,7 @@ private emitJumpTo = fun
     tag: x86/Tag
     target_blk: ids/BlockId
 -> () with [/mem/ReadWrite Rt, /mem/ReadWrite Re, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    ;; Use non-byte placeholder so `/isa/x86_64` always emits the 32-bit `rel32` encoding.
+    ;; Use non-byte placeholder so `/mica/x86_64` always emits the 32-bit `rel32` encoding.
     emitX86 text (x86/Instruction.unary tag (relOp 0x12345678))
     end_off = text.bytes.len ()
     ectx.fixups.append BranchFixup{
@@ -2624,7 +2624,7 @@ public emitModule = fun
     _ = emitModuleWithPipeline R mod obj debug_out false .none
 
 ;;; Disassembles all functions in `.text` of `obj` into human-readable Intel-syntax assembly
-;;; using `/isa/x86_64/decode` and `/isa/x86_64/formatToSlice`.
+;;; using `/mica/x86_64/decode` and `/mica/x86_64/formatToSlice`.
 public disassembleObj = fun
     obj: ptr $Robj (sec/ObjFile $Rm)
     out: ptr $Ro (/mem/ArrayList $R U8)

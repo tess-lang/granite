@@ -1,15 +1,15 @@
 {
-    .name = "ssa"
-    .version = "0.1.0"
+    .name = "granite"
+    .version = "0.3.0"
     .src = "src"
     .entry = "src/lib.tess"
     .build = "build.tess"
     .target = "native"
     .deps = {
-        .isa = "../isa"
+        .mica = "../mica"
     }
     .targets = {
-        .libssa = {
+        .libgranite = {
             .entry = "src/c_api.tess"
             .target = "native"
             .kind = "staticlib"

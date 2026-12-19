@@ -1,14 +1,14 @@
-# Using `ssa` from Tess
+# Using `granite` from Tess
 
-`ssa` is a freestanding, pure-Tess `0.2` SSA compiler backend built on `/isa/*` (`x86_64` and `aarch64`). It provides a target-independent SSA IR with block parameters, CFG/dominator analysis, pruned-SSA `mem2reg`, constant folding, dominator-scoped GVN, dead block-parameter & instruction DCE, Braun-Hack two-phase SSA register allocation, direct machine-code lowering, and relocatable object emitters for **ELF64**, **Mach-O 64**, and **COFF/PE64** (with `.eh_frame` / SEH `.pdata`+`.xdata` unwind metadata and on-demand disassembly).
+`granite` is a freestanding, pure-Tess `0.2` SSA compiler backend built on `/mica/*` (`x86_64` and `aarch64`). It provides a target-independent SSA IR with block parameters, CFG/dominator analysis, pruned-SSA `mem2reg`, constant folding, dominator-scoped GVN, dead block-parameter & instruction DCE, Braun-Hack two-phase SSA register allocation, direct machine-code lowering, and relocatable object emitters for **ELF64**, **Mach-O 64**, and **COFF/PE64** (with `.eh_frame` / SEH `.pdata`+`.xdata` unwind metadata and on-demand disassembly).
 
 Because the entire compiler core allocates exclusively in caller-provided regions `R` and performs zero OS/libc calls, it compiles and runs identically on both `native` and `wasm32` targets.
 
 ---
 
-## 1. Adding `ssa` as a Package Dependency
+## 1. Adding `granite` as a Package Dependency
 
-In your project's `package.tess`, add `ssa` (which transitively pulls in `isa`):
+In your project's `package.tess`, add `granite` (which transitively pulls in `mica`):
 
 ```tess
 {
@@ -18,24 +18,24 @@ In your project's `package.tess`, add `ssa` (which transitively pulls in `isa`):
     .entry = "src/main.tess"
     .target = "native"
     .deps = {
-        .ssa = "../ssa"
+        .granite = "../granite"
         ;; Or pin from git:
-        ;; .ssa = { .git = "https://github.com/tess-lang/ssa.git", .tag = "v0.1.0", .hash = "sha256-..." }
+        ;; .granite = { .git = "https://github.com/tess-lang/granite.git", .tag = "v0.1.0", .hash = "sha256-..." }
     }
 }
 ```
 
-Import sub-modules via `/ssa/*`:
+Import sub-modules via `/granite/*`:
 
 ```tess
-stgt = /ssa/target
-sids = /ssa/ir/ids
-sop = /ssa/ir/op
-sm = /ssa/ir/module
-sb = /ssa/ir/builder
-sver = /ssa/ir/verify
-sfmt = /ssa/ir/format
-scomp = /ssa/compile
+stgt = /granite/target
+sids = /granite/ir/ids
+sop = /granite/ir/op
+sm = /granite/ir/module
+sb = /granite/ir/builder
+sver = /granite/ir/verify
+sfmt = /granite/ir/format
+scomp = /granite/compile
 ```
 
 ---
@@ -43,11 +43,11 @@ scomp = /ssa/compile
 ## 2. Building an SSA Module & Compiling to a Native Object File
 
 ```tess
-stgt = /ssa/target
-sids = /ssa/ir/ids
-sm = /ssa/ir/module
-sb = /ssa/ir/builder
-scomp = /ssa/compile
+stgt = /granite/target
+sids = /granite/ir/ids
+sm = /granite/ir/module
+sb = /granite/ir/builder
+scomp = /granite/compile
 
 public compileAddObj = fun R: Region -> scomp/CompileOutput R
     with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
@@ -78,7 +78,7 @@ public compileAddObj = fun R: Region -> scomp/CompileOutput R
 
 `CompileOutput R` contains:
 - `.obj_bytes: ArrayList R U8` — deterministic relocatable ELF64 (`.o`), Mach-O 64 (`.o`), or COFF/PE64 (`.obj`) bytes ready to write to disk or pass to a linker.
-- `.disasm: ArrayList R U8` — optional text disassembly rendered via `/isa/x86_64` or `/isa/aarch64` when `.emit_disasm = true`.
+- `.disasm: ArrayList R U8` — optional text disassembly rendered via `/mica/x86_64` or `/mica/aarch64` when `.emit_disasm = true`.
 - `.debug_ranges: ArrayList R DebugRange` — per-variable register/spill live-range entries for source-level debug info emitters.
 - `.verify_res: VerifyResult` — IR verifier status (`sver/isOk out.verify_res`).
 

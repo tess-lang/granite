@@ -171,7 +171,7 @@ public emitTessDbg = fun
         sec/pushU32 @funcs_buf f.decl_loc.line
         sec/pushU32 @funcs_buf cf.prolog_end
         sec/pushU32 @funcs_buf cf.frame_size
-        sec/pushU32 @funcs_buf (/instr/castWrap U32 (cf.text_bytes.len ()))
+        sec/pushU32 @funcs_buf (cf.codeLen ())
         sec/pushU32 @funcs_buf vars_start
         sec/pushU32 @funcs_buf vars_len
         sec/pushU32 @funcs_buf notes_start

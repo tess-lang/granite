@@ -1,7 +1,7 @@
 ;;; System V AMD64 ABI (`x86_64` Linux/Unix) register bank configuration,
 ;;; scalar/aggregate classification, and DWARF register numbering.
 
-x86 = /isa/x86_64/mod
+x86 = /mica/x86_64/mod
 tgt = ~/target
 ids = ~/ir/ids
 m = ~/ir/module
@@ -59,7 +59,7 @@ public sysvRegBankConfig = fun () -> vr/RegBankConfig.
         .two_address_alu = true
     }
 
-;;; Maps a physical GPR index (`0..15`) and SSA `Type` width to its `/isa/x86_64` `Register`.
+;;; Maps a physical GPR index (`0..15`) and SSA `Type` width to its `/mica/x86_64` `Register`.
 public gprForType = fun idx: U8, ty: tgt/Type -> x86/Register.
     raw = match ty.
         .i8 => U8 48 + idx
@@ -68,27 +68,27 @@ public gprForType = fun idx: U8, ty: tgt/Type -> x86/Register.
         _ => idx
     (x86/reg/regFromRaw raw) orelse .rax
 
-;;; Maps a physical GPR index (`0..15`) to its 64-bit `/isa/x86_64` `Register`.
+;;; Maps a physical GPR index (`0..15`) to its 64-bit `/mica/x86_64` `Register`.
 public gpr64 = fun idx: U8 -> x86/Register.
     (x86/reg/regFromRaw idx) orelse .rax
 
-;;; Maps a physical GPR index (`0..15`) to its 32-bit `/isa/x86_64` `Register`.
+;;; Maps a physical GPR index (`0..15`) to its 32-bit `/mica/x86_64` `Register`.
 public gpr32 = fun idx: U8 -> x86/Register.
     (x86/reg/regFromRaw (U8 16 + idx)) orelse .eax
 
-;;; Maps a physical GPR index (`0..15`) to its 16-bit `/isa/x86_64` `Register`.
+;;; Maps a physical GPR index (`0..15`) to its 16-bit `/mica/x86_64` `Register`.
 public gpr16 = fun idx: U8 -> x86/Register.
     (x86/reg/regFromRaw (U8 32 + idx)) orelse .ax
 
-;;; Maps a physical GPR index (`0..15`) to its 8-bit low `/isa/x86_64` `Register`.
+;;; Maps a physical GPR index (`0..15`) to its 8-bit low `/mica/x86_64` `Register`.
 public gpr8 = fun idx: U8 -> x86/Register.
     (x86/reg/regFromRaw (U8 48 + idx)) orelse .al
 
-;;; Maps a physical XMM index (`0..15`) to its `/isa/x86_64` `Register`.
+;;; Maps a physical XMM index (`0..15`) to its `/mica/x86_64` `Register`.
 public xmmReg = fun idx: U8 -> x86/Register.
     (x86/reg/regFromRaw (U8 68 + idx)) orelse .xmm0
 
-;;; Returns the `/isa/x86_64` `MemSize` corresponding to SSA `Type`.
+;;; Returns the `/mica/x86_64` `MemSize` corresponding to SSA `Type`.
 public memSizeForType = fun ty: tgt/Type -> x86/MemSize.
     match ty.
         .i8 => .byte

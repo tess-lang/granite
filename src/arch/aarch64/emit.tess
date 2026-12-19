@@ -1,8 +1,8 @@
-;;; `aarch64` (AAPCS64 Linux & Darwin macOS) machine code emitter built directly on `/isa/aarch64`.
+;;; `aarch64` (AAPCS64 Linux & Darwin macOS) machine code emitter built directly on `/mica/aarch64`.
 ;;; Performs Braun-Hack register allocation, two-pass branch patching, PIC-safe jump tables,
 ;;; DWARF `.eh_frame` CFI emission, and on-demand A64 disassembly.
 
-a64 = /isa/aarch64/mod
+a64 = /mica/aarch64/mod
 tgt = ~/target
 ids = ~/ir/ids
 op = ~/ir/op
@@ -2248,7 +2248,7 @@ public emitModule = fun
 ].
     _ = emitModuleWithPipeline R mod obj debug_out false .none
 
-;;; Disassembles all functions in `.text` of `obj` into ARM UAL assembly using `/isa/aarch64`.
+;;; Disassembles all functions in `.text` of `obj` into ARM UAL assembly using `/mica/aarch64`.
 public disassembleObj = fun
     obj: ptr $Robj (sec/ObjFile $Rm)
     out: ptr $Ro (/mem/ArrayList $R U8)

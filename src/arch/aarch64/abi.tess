@@ -1,7 +1,7 @@
 ;;; AAPCS64 (Linux) and Darwin AAPCS64 (macOS) `aarch64` ABI configuration,
 ;;; register mapping helpers, and HFA / composite aggregate classification.
 
-a64 = /isa/aarch64/mod
+a64 = /mica/aarch64/mod
 tgt = ~/target
 ids = ~/ir/ids
 m = ~/ir/module

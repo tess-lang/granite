@@ -71,45 +71,20 @@ private DW_OP_fbreg : U8 = 0x91
 
 private DW_LANG_C11 : U16 = 0x001D
 
-private appendUleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: U64 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        v = local v_in
-        while true.
-            b = /instr/castWrap U8 (v band 0x7F)
-            v <- v bshr 7
-            if v != 0.
-                out.append (b bor 0x80)
-            else
-                out.append b
-                break
-
-private appendSleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: I64 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        v = local v_in
-        while true.
-            b = /instr/castWrap U8 (v band 0x7F)
-            v <- v bshr 7
-            done = (v == 0 and b band 0x40 == 0) or (v == -1 and b band 0x40 != 0)
-            if done.
-                out.append b
-                break
-            else
-                out.append (b bor 0x80)
-
 private pushAbbrevEntry = fun
     out: ptr $Ro (/mem/ArrayList $R U8)
     code: U64
     tag: U64
     has_children: Bool
 -> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    appendUleb128 out code
-    appendUleb128 out tag
+    /bits/appendUleb128 out code
+    /bits/appendUleb128 out tag
     out.append (if has_children. U8 1 else U8 0)
 
 private pushAttr = fun out: ptr $Ro (/mem/ArrayList $R U8), attr: U64, form: U64 -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        appendUleb128 out attr
-        appendUleb128 out form
+        /bits/appendUleb128 out attr
+        /bits/appendUleb128 out form
 
 private endAbbrevEntry = fun out: ptr $Ro (/mem/ArrayList $R U8) -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
@@ -173,14 +148,14 @@ private encodeVarLocExpr = fun
     out.clear ()
     if vlr.is_slot.
         out.append DW_OP_fbreg
-        appendSleb128 out (I64 vlr.fp_off)
+        /bits/appendSleb128 out (I64 vlr.fp_off)
     else when vlr.loc.kind == .reg.
         dreg = dwarfRegForLoc arch vlr.loc
         if dreg < 32.
             out.append (DW_OP_reg0 + /instr/castWrap U8 dreg)
         else
             out.append DW_OP_regx
-            appendUleb128 out dreg
+            /bits/appendUleb128 out dreg
 
 ;;; Emits DWARF v4 debug sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`,
 ;;; `.debug_ranges`, and in `.full` mode `.debug_loc`) into `obj`.
@@ -362,7 +337,7 @@ public emitDwarf4 = fun
     ci_r = local USize 0
     while ci_r < nf.
         cf_r = @compiled[ci_r]
-        fsz_r = U64 (cf_r.text_bytes.len ())
+        fsz_r = U64 (cf_r.codeLen ())
         when fsz_r > 0.
             pushAddr64Reloc rng_sec cf_r.func_sym_idx 0
             pushAddr64Reloc rng_sec cf_r.func_sym_idx (/instr/castWrap I64 fsz_r)
@@ -414,7 +389,7 @@ public emitDwarf4 = fun
     ci_l = local USize 0
     while ci_l < nf.
         cf_l = @compiled[ci_l]
-        fsz = /instr/castWrap U32 (cf_l.text_bytes.len ())
+        fsz = cf_l.codeLen ()
         f_l = @mod.funcs[USize cf_l.func_idx]
         pls = cf_l.pc_locs.slice ()
         has_decl = op/hasSourceLoc f_l.decl_loc
@@ -437,23 +412,23 @@ public emitDwarf4 = fun
                     f1 = if pl.loc.file_id < max_file_1b. pl.loc.file_id + 1 else U32 1
                     when f1 != cur_file.
                         ln_sec.bytes.append 4
-                        appendUleb128 @ln_sec.bytes (U64 f1)
+                        /bits/appendUleb128 @ln_sec.bytes (U64 f1)
                         cur_file <- f1
                     col32 = U32 pl.loc.col
                     when col32 != cur_col.
                         ln_sec.bytes.append 5
-                        appendUleb128 @ln_sec.bytes (U64 col32)
+                        /bits/appendUleb128 @ln_sec.bytes (U64 col32)
                         cur_col <- col32
                     nl = I64 pl.loc.line
                     when nl != cur_line.
                         ln_sec.bytes.append 3
-                        appendSleb128 @ln_sec.bytes (nl - cur_line)
+                        /bits/appendSleb128 @ln_sec.bytes (nl - cur_line)
                         cur_line <- nl
                     when pl.pc_off > cur_pc.
                         steps = (pl.pc_off - cur_pc) / min_step
                         when steps > 0.
                             ln_sec.bytes.append 2
-                            appendUleb128 @ln_sec.bytes (U64 steps)
+                            /bits/appendUleb128 @ln_sec.bytes (U64 steps)
                             cur_pc <- cur_pc + steps * min_step
                     ;; DW_LNS_copy
                     ln_sec.bytes.append 1
@@ -462,21 +437,21 @@ public emitDwarf4 = fun
                 f1 = if f_l.decl_loc.file_id < max_file_1b. f_l.decl_loc.file_id + 1 else U32 1
                 when f1 != cur_file.
                     ln_sec.bytes.append 4
-                    appendUleb128 @ln_sec.bytes (U64 f1)
+                    /bits/appendUleb128 @ln_sec.bytes (U64 f1)
                 when f_l.decl_loc.col > 0.
                     ln_sec.bytes.append 5
-                    appendUleb128 @ln_sec.bytes (U64 f_l.decl_loc.col)
+                    /bits/appendUleb128 @ln_sec.bytes (U64 f_l.decl_loc.col)
                 nl = I64 f_l.decl_loc.line
                 when nl != cur_line.
                     ln_sec.bytes.append 3
-                    appendSleb128 @ln_sec.bytes (nl - cur_line)
+                    /bits/appendSleb128 @ln_sec.bytes (nl - cur_line)
                 ln_sec.bytes.append 1
 
             when fsz > cur_pc.
                 rem_steps = (fsz - cur_pc) / min_step
                 when rem_steps > 0.
                     ln_sec.bytes.append 2
-                    appendUleb128 @ln_sec.bytes (U64 rem_steps)
+                    /bits/appendUleb128 @ln_sec.bytes (U64 rem_steps)
             ;; DW_LNE_end_sequence (extended op 1, len 1)
             ln_sec.bytes.append 0
             ln_sec.bytes.append 1
@@ -494,7 +469,7 @@ public emitDwarf4 = fun
     info_sec.bytes.append 8
 
     ;; Root DW_TAG_compile_unit (abbrev 1)
-    appendUleb128 @info_sec.bytes 1
+    /bits/appendUleb128 @info_sec.bytes 1
     pushSecOff32 info_sec is_elf str_sym prod_off
     sec/pushU16 @info_sec.bytes DW_LANG_C11
     pushSecOff32 info_sec is_elf str_sym cu_name_off
@@ -521,7 +496,7 @@ public emitDwarf4 = fun
         ].
             die_off = /instr/castWrap U32 (info_s.bytes.len ())
             noff = addDebugStr str_b name
-            appendUleb128 @info_s.bytes 4
+            /bits/appendUleb128 @info_s.bytes 4
             pushSecOff32 info_s is_elf str_sym noff
             info_s.bytes.append enc
             info_s.bytes.append sz
@@ -535,7 +510,7 @@ public emitDwarf4 = fun
         ssa_type_die[6] <- emitBaseTy info_sec @dstr "F64" DW_ATE_float 8
         ;; Pointer type DIE (abbrev 5)
         ptr_die = /instr/castWrap U32 (info_sec.bytes.len ())
-        appendUleb128 @info_sec.bytes 5
+        /bits/appendUleb128 @info_sec.bytes 5
         info_sec.bytes.append 8
         ssa_type_die[7] <- ptr_die
         ssa_type_die[8] <- emitBaseTy info_sec @dstr "V128" DW_ATE_unsigned 16
@@ -549,7 +524,7 @@ public emitDwarf4 = fun
     ci_i = local USize 0
     while ci_i < nf.
         cf_i = @compiled[ci_i]
-        fsz_i = /instr/castWrap U32 (cf_i.text_bytes.len ())
+        fsz_i = cf_i.codeLen ()
         when fsz_i > 0.
             f_i = @mod.funcs[USize cf_i.func_idx]
             sym_m = mod.symbols[f_i.sym.toUSize ()]
@@ -565,7 +540,7 @@ public emitDwarf4 = fun
             vlocs = cf_i.var_locs.slice ()
             has_kids = is_full and dvars.len > 0 and vlocs.len > 0
 
-            appendUleb128 @info_sec.bytes (if has_kids. 3 else 2)
+            /bits/appendUleb128 @info_sec.bytes (if has_kids. 3 else 2)
             pushSecOff32 info_sec is_elf str_sym disp_off
             df1 = if f_i.decl_loc.file_id < max_file_1b. f_i.decl_loc.file_id + 1 else U32 1
             sec/pushU32 @info_sec.bytes df1
@@ -573,7 +548,7 @@ public emitDwarf4 = fun
             pushAddr64Reloc info_sec cf_i.func_sym_idx 0
             sec/pushU32 @info_sec.bytes fsz_i
             ;; DW_AT_frame_base exprloc: 1-byte register op (`DW_OP_reg6` RBP / `DW_OP_reg29` X29)
-            appendUleb128 @info_sec.bytes 1
+            /bits/appendUleb128 @info_sec.bytes 1
             info_sec.bytes.append fp_reg_op
             info_sec.bytes.append (if sym_m.linkage == .export. U8 1 else U8 0)
 
@@ -606,12 +581,12 @@ public emitDwarf4 = fun
                         if cnt == 1.
                             encodeVarLocExpr arch vlocs[first_idx] @expr_buf
                             when expr_buf.len () > 0.
-                                appendUleb128 @info_sec.bytes (if dv.is_param. 6 else 7)
+                                /bits/appendUleb128 @info_sec.bytes (if dv.is_param. 6 else 7)
                                 pushSecOff32 info_sec is_elf str_sym vname_off
                                 sec/pushU32 @info_sec.bytes vf1
                                 sec/pushU32 @info_sec.bytes vl1
                                 sec/pushU32 @info_sec.bytes ty_die
-                                appendUleb128 @info_sec.bytes (U64 (expr_buf.len ()))
+                                /bits/appendUleb128 @info_sec.bytes (U64 (expr_buf.len ()))
                                 info_sec.bytes.appendSlice (expr_buf.slice ())
                         else
                             ;; Emit multi-range location list into `.debug_loc` using base-address selection.
@@ -635,7 +610,7 @@ public emitDwarf4 = fun
                             sec/pushU64 @loc_s.bytes 0
 
                             info_s2 = obj.getSectionPtr info_idx
-                            appendUleb128 @info_s2.bytes (if dv.is_param. 8 else 9)
+                            /bits/appendUleb128 @info_s2.bytes (if dv.is_param. 8 else 9)
                             pushSecOff32 info_s2 is_elf str_sym vname_off
                             sec/pushU32 @info_s2.bytes vf1
                             sec/pushU32 @info_s2.bytes vl1

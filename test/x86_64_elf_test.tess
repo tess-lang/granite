@@ -1,5 +1,5 @@
 ;;; Freestanding unit tests for Braun-Hack SSA register allocation, parallel-move cycle resolution,
-;;; `x86_64` SysV code generation via `/isa/x86_64`, and ELF64 `.o` emission (`native` & `wasm32`).
+;;; `x86_64` SysV code generation via `/mica/x86_64`, and ELF64 `.o` emission (`native` & `wasm32`).
 
 t = /testing
 tgt = ~/target

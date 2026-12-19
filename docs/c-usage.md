@@ -1,23 +1,23 @@
-# Using `libssa` from C / C++
+# Using `libgranite` from C / C++
 
-`ssa` publishes a standalone C11/C++17-bindable compiler backend library (`libssa.a` / `libssa.so` / `libssa.dylib` / `ssa.lib`) paired with a compiler-generated header (`ssa.h`).
+`granite` publishes a standalone C11/C++17-bindable compiler backend library (`libgranite.a` / `libgranite.so` / `libgranite.dylib` / `granite.lib`) paired with a compiler-generated header (`granite.h`).
 
-`ssa.h` uses typed opaque handles (`SsaModule*`, `SsaBuilder*`, `SsaBuffer*`), ABI-exact fixed-width `enum` typedefs (`SsaArch`, `SsaOs`, `SsaType`, `SsaOpcode`, `SsaOptLevel`, ...), capability-derived `const` pointers, and `extern "C"` guards for clean inclusion from both C11 and C++17.
+`granite.h` uses typed opaque handles (`GraniteModule*`, `GraniteBuilder*`, `GraniteBuffer*`), ABI-exact fixed-width `enum` typedefs (`GraniteArch`, `GraniteOs`, `GraniteType`, `GraniteOpcode`, `GraniteOptLevel`, ...), capability-derived `const` pointers, and `extern "C"` guards for clean inclusion from both C11 and C++17.
 
 ---
 
-## 1. Building `libssa` and `ssa.h`
+## 1. Building `libgranite` and `granite.h`
 
-From the `ssa/` directory:
+From the `granite/` directory:
 
 ```sh
 tess build libs -Dmode=release-safe
 ```
 
 Artifacts are emitted to:
-- `tess-out/include/ssa.h`
-- `tess-out/lib/libssa.a` (or `ssa.lib` on Windows)
-- `tess-out/lib/libssa.so` (`.dylib` on macOS, `ssa.dll` on Windows)
+- `tess-out/include/granite.h`
+- `tess-out/lib/libgranite.a` (or `granite.lib` on Windows)
+- `tess-out/lib/libgranite.so` (`.dylib` on macOS, `granite.dll` on Windows)
 
 ---
 
@@ -27,9 +27,9 @@ Artifacts are emitted to:
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
-    -I ssa/tess-out/include \
+    -I granite/tess-out/include \
     app.c \
-    ssa/tess-out/lib/libssa.a \
+    granite/tess-out/lib/libgranite.a \
     -lm -lpthread -o app
 ```
 
@@ -37,10 +37,10 @@ cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
-    -I ssa/tess-out/include \
+    -I granite/tess-out/include \
     app.c \
-    ssa/tess-out/lib/libssa.so \
-    -Wl,-rpath,ssa/tess-out/lib \
+    granite/tess-out/lib/libgranite.so \
+    -Wl,-rpath,granite/tess-out/lib \
     -lm -lpthread -o app
 ```
 
@@ -48,9 +48,9 @@ cc -std=c11 -Wall -Wextra -Werror -Wpedantic \
 
 ```sh
 c++ -std=c++17 -Wall -Wextra -Werror \
-    -I ssa/tess-out/include \
+    -I granite/tess-out/include \
     app.cpp \
-    ssa/tess-out/lib/libssa.a \
+    granite/tess-out/lib/libgranite.a \
     -lm -lpthread -o app
 ```
 
@@ -59,7 +59,7 @@ c++ -std=c++17 -Wall -Wextra -Werror \
 ## 3. Complete C11 Example (Build SSA → Optimize → Emit ELF64 Object & Disassembly)
 
 ```c
-#include "ssa.h"
+#include "granite.h"
 
 #include <assert.h>
 #include <stdint.h>
@@ -67,64 +67,64 @@ c++ -std=c++17 -Wall -Wextra -Werror \
 #include <string.h>
 
 int main(void) {
-    SsaTarget tgt = ssa_target_make(SSA_ARCH_X86_64, SSA_OS_LINUX, SSA_CODE_MODEL_SMALL);
-    SsaCallConv cc = ssa_target_default_cc(tgt);
+    GraniteTarget tgt = granite_target_make(GRANITE_ARCH_X86_64, GRANITE_OS_LINUX, GRANITE_CODE_MODEL_SMALL);
+    GraniteCallConv cc = granite_target_default_cc(tgt);
 
-    SsaModule* mod = ssa_module_new(tgt);
+    GraniteModule* mod = granite_module_new(tgt);
     assert(mod != NULL);
 
-    uint32_t f0 = ssa_module_add_func(mod, "sum_n", SSA_LINKAGE_EXPORT, cc);
-    SsaBuilder* b = ssa_builder_new(mod, f0);
+    uint32_t f0 = granite_module_add_func(mod, "sum_n", GRANITE_LINKAGE_EXPORT, cc);
+    GraniteBuilder* b = granite_builder_new(mod, f0);
 
-    SsaAbiParam p_i64 = { SSA_TYPE_I64, SSA_ABI_KIND_SCALAR, 0xFFFFFFFFu };
-    ssa_builder_add_abi_param(b, p_i64);
-    ssa_builder_set_abi_ret(b, p_i64);
+    GraniteAbiParam p_i64 = { GRANITE_TYPE_I64, GRANITE_ABI_KIND_SCALAR, 0xFFFFFFFFu };
+    granite_builder_add_abi_param(b, p_i64);
+    granite_builder_set_abi_ret(b, p_i64);
 
-    uint32_t entry = ssa_builder_create_block(b);
-    uint32_t loop_hdr = ssa_builder_create_block(b);
-    uint32_t loop_body = ssa_builder_create_block(b);
-    uint32_t exit_blk = ssa_builder_create_block(b);
+    uint32_t entry = granite_builder_create_block(b);
+    uint32_t loop_hdr = granite_builder_create_block(b);
+    uint32_t loop_body = granite_builder_create_block(b);
+    uint32_t exit_blk = granite_builder_create_block(b);
 
-    uint32_t n = ssa_builder_add_block_param(b, entry, SSA_TYPE_I64);
-    uint32_t i_phi = ssa_builder_add_block_param(b, loop_hdr, SSA_TYPE_I64);
-    uint32_t acc_phi = ssa_builder_add_block_param(b, loop_hdr, SSA_TYPE_I64);
+    uint32_t n = granite_builder_add_block_param(b, entry, GRANITE_TYPE_I64);
+    uint32_t i_phi = granite_builder_add_block_param(b, loop_hdr, GRANITE_TYPE_I64);
+    uint32_t acc_phi = granite_builder_add_block_param(b, loop_hdr, GRANITE_TYPE_I64);
 
-    ssa_builder_switch_to(b, entry);
-    uint32_t zero = ssa_build_iconst(b, SSA_TYPE_I64, 0);
+    granite_builder_switch_to(b, entry);
+    uint32_t zero = granite_build_iconst(b, GRANITE_TYPE_I64, 0);
     uint32_t init_args[2] = { zero, zero };
-    ssa_build_jmp(b, loop_hdr, init_args, 2);
+    granite_build_jmp(b, loop_hdr, init_args, 2);
 
-    ssa_builder_switch_to(b, loop_hdr);
-    uint32_t cond = ssa_build_icmp(b, SSA_ICMP_SLT, i_phi, n);
-    ssa_build_br_if(b, cond, loop_body, NULL, 0, exit_blk, NULL, 0);
+    granite_builder_switch_to(b, loop_hdr);
+    uint32_t cond = granite_build_icmp(b, GRANITE_ICMP_SLT, i_phi, n);
+    granite_build_br_if(b, cond, loop_body, NULL, 0, exit_blk, NULL, 0);
 
-    ssa_builder_switch_to(b, loop_body);
-    uint32_t one = ssa_build_iconst(b, SSA_TYPE_I64, 1);
-    uint32_t next_acc = ssa_build_binary(b, SSA_OPCODE_ADD, SSA_TYPE_I64, acc_phi, i_phi);
-    uint32_t next_i = ssa_build_binary(b, SSA_OPCODE_ADD, SSA_TYPE_I64, i_phi, one);
+    granite_builder_switch_to(b, loop_body);
+    uint32_t one = granite_build_iconst(b, GRANITE_TYPE_I64, 1);
+    uint32_t next_acc = granite_build_binary(b, GRANITE_OPCODE_ADD, GRANITE_TYPE_I64, acc_phi, i_phi);
+    uint32_t next_i = granite_build_binary(b, GRANITE_OPCODE_ADD, GRANITE_TYPE_I64, i_phi, one);
     uint32_t back_args[2] = { next_i, next_acc };
-    ssa_build_jmp(b, loop_hdr, back_args, 2);
+    granite_build_jmp(b, loop_hdr, back_args, 2);
 
-    ssa_builder_switch_to(b, exit_blk);
-    ssa_build_ret(b, true, acc_phi);
-    ssa_builder_free(b);
+    granite_builder_switch_to(b, exit_blk);
+    granite_build_ret(b, true, acc_phi);
+    granite_builder_free(b);
 
-    SsaVerifyResult vr = ssa_module_verify(mod);
-    assert(vr.err == SSA_VERIFY_ERROR_OK);
+    GraniteVerifyResult vr = granite_module_verify(mod);
+    assert(vr.err == GRANITE_VERIFY_ERROR_OK);
 
     /* Emit relocatable ELF64 object (.o) directly into memory */
-    SsaBuffer* obj = ssa_module_compile_object(mod, SSA_OPT_LEVEL_FULL);
+    GraniteBuffer* obj = granite_module_compile_object(mod, GRANITE_OPT_LEVEL_FULL);
     assert(obj != NULL);
-    printf("Compiled ELF64 object: %zu bytes\n", (size_t)ssa_buffer_len(obj));
+    printf("Compiled ELF64 object: %zu bytes\n", (size_t)granite_buffer_len(obj));
 
     /* Emit text disassembly for inspection */
-    SsaBuffer* dis = ssa_module_disasm(mod, SSA_OPT_LEVEL_FULL);
+    GraniteBuffer* dis = granite_module_disasm(mod, GRANITE_OPT_LEVEL_FULL);
     assert(dis != NULL);
-    printf("%s\n", ssa_buffer_cstr(dis));
+    printf("%s\n", granite_buffer_cstr(dis));
 
-    ssa_buffer_free(dis);
-    ssa_buffer_free(obj);
-    ssa_module_free(mod);
+    granite_buffer_free(dis);
+    granite_buffer_free(obj);
+    granite_module_free(mod);
     return 0;
 }
 ```
@@ -133,22 +133,22 @@ int main(void) {
 
 ## 4. Target & Object Format Matrix
 
-Select any supported target via `ssa_target_make(arch, os, code_model)`:
+Select any supported target via `granite_target_make(arch, os, code_model)`:
 
-| `SsaArch` | `SsaOs` | Default `SsaCallConv` | Emitted Object Format |
+| `GraniteArch` | `GraniteOs` | Default `GraniteCallConv` | Emitted Object Format |
 |---|---|---|---|
-| `SSA_ARCH_X86_64` | `SSA_OS_LINUX` | `SSA_CALL_CONV_SYSV_X64` | ELF64 (`.o`) + `.eh_frame` |
-| `SSA_ARCH_X86_64` | `SSA_OS_MACOS` | `SSA_CALL_CONV_SYSV_X64` | Mach-O 64 (`.o`) |
-| `SSA_ARCH_X86_64` | `SSA_OS_WINDOWS` | `SSA_CALL_CONV_WIN64` | COFF/PE64 (`.obj`) + SEH `.pdata`/`.xdata` |
-| `SSA_ARCH_AARCH64` | `SSA_OS_LINUX` | `SSA_CALL_CONV_AAPCS64` | ELF64 (`.o`) + `.eh_frame` |
-| `SSA_ARCH_AARCH64` | `SSA_OS_MACOS` | `SSA_CALL_CONV_DARWIN_AAPCS64` | Mach-O 64 (`.o`) |
-| `SSA_ARCH_AARCH64` | `SSA_OS_WINDOWS` | `SSA_CALL_CONV_AAPCS64` | COFF/PE64 (`.obj`) |
+| `GRANITE_ARCH_X86_64` | `GRANITE_OS_LINUX` | `GRANITE_CALL_CONV_SYSV_X64` | ELF64 (`.o`) + `.eh_frame` |
+| `GRANITE_ARCH_X86_64` | `GRANITE_OS_MACOS` | `GRANITE_CALL_CONV_SYSV_X64` | Mach-O 64 (`.o`) |
+| `GRANITE_ARCH_X86_64` | `GRANITE_OS_WINDOWS` | `GRANITE_CALL_CONV_WIN64` | COFF/PE64 (`.obj`) + SEH `.pdata`/`.xdata` |
+| `GRANITE_ARCH_AARCH64` | `GRANITE_OS_LINUX` | `GRANITE_CALL_CONV_AAPCS64` | ELF64 (`.o`) + `.eh_frame` |
+| `GRANITE_ARCH_AARCH64` | `GRANITE_OS_MACOS` | `GRANITE_CALL_CONV_DARWIN_AAPCS64` | Mach-O 64 (`.o`) |
+| `GRANITE_ARCH_AARCH64` | `GRANITE_OS_WINDOWS` | `GRANITE_CALL_CONV_AAPCS64` | COFF/PE64 (`.obj`) |
 
 ---
 
 ## 5. Ownership & Thread Safety
 
-- Every `SsaModule*`, `SsaBuilder*`, and `SsaBuffer*` owns its backing heap allocations and must be released with `ssa_module_free`, `ssa_builder_free`, and `ssa_buffer_free`.
-- Free `SsaBuilder*` before freeing its parent `SsaModule*`.
-- `ssa_buffer_cstr(buf)` always returns a NUL-terminated `const char*` valid until `ssa_buffer_free(buf)`.
-- Independent `SsaModule*` instances share zero mutable global state and can be built and compiled concurrently from multiple OS threads.
+- Every `GraniteModule*`, `GraniteBuilder*`, and `GraniteBuffer*` owns its backing heap allocations and must be released with `granite_module_free`, `granite_builder_free`, and `granite_buffer_free`.
+- Free `GraniteBuilder*` before freeing its parent `GraniteModule*`.
+- `granite_buffer_cstr(buf)` always returns a NUL-terminated `const char*` valid until `granite_buffer_free(buf)`.
+- Independent `GraniteModule*` instances share zero mutable global state and can be built and compiled concurrently from multiple OS threads.

@@ -214,7 +214,7 @@ public emitCodeView = fun
     ci = local USize 0
     while ci < nf.
         cf = @compiled[ci]
-        fsz = /instr/castWrap U32 (cf.text_bytes.len ())
+        fsz = cf.codeLen ()
         when fsz > 0.
             f = @mod.funcs[USize cf.func_idx]
             sym_m = mod.symbols[f.sym.toUSize ()]
@@ -322,7 +322,7 @@ public emitCodeView = fun
     ci2 = local USize 0
     while ci2 < nf.
         cf2 = @compiled[ci2]
-        fsz2 = /instr/castWrap U32 (cf2.text_bytes.len ())
+        fsz2 = cf2.codeLen ()
         pls = cf2.pc_locs.slice ()
         when fsz2 > 0 and pls.len > 0.
             sec/pushU32 @ds.bytes DEBUG_S_LINES

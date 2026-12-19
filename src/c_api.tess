@@ -1,4 +1,4 @@
-;;; Standalone C11/C++17 static and shared library facade (`libssa` + `ssa.h`).
+;;; Standalone C11/C++17 static and shared library facade (`libgranite` + `granite.h`).
 ;;; Exposes SSA IR construction, `.tssa` formatting/parsing, verification, and optimization
 ;;; with zero unwinding across the C ABI boundary.
 
@@ -15,81 +15,81 @@ comp = ~/compile
 
 private lib_version = "0.1.0"
 
-;;; Opaque handle to an SSA compilation module (`SsaModule*`).
-public SsaModule = newtype Opaque
+;;; Opaque handle to an SSA compilation module (`GraniteModule*`).
+public GraniteModule = newtype Opaque
 
-;;; Opaque handle to a stateful function IR builder (`SsaBuilder*`).
-public SsaBuilder = newtype Opaque
+;;; Opaque handle to a stateful function IR builder (`GraniteBuilder*`).
+public GraniteBuilder = newtype Opaque
 
-;;; Opaque handle to an owned byte/text buffer returned by formatting or compilation (`SsaBuffer*`).
-public SsaBuffer = newtype Opaque
+;;; Opaque handle to an owned byte/text buffer returned by formatting or compilation (`GraniteBuffer*`).
+public GraniteBuffer = newtype Opaque
 
 ;;; Target CPU architecture.
-public SsaArch = newtype tgt/Arch
+public GraniteArch = newtype tgt/Arch
 
 ;;; Target operating system and object/ABI platform.
-public SsaOs = newtype tgt/Os
+public GraniteOs = newtype tgt/Os
 
 ;;; Code model / relocation mode.
-public SsaCodeModel = newtype tgt/CodeModel
+public GraniteCodeModel = newtype tgt/CodeModel
 
 ;;; Function calling convention.
-public SsaCallConv = newtype tgt/CallConv
+public GraniteCallConv = newtype tgt/CallConv
 
 ;;; Target-independent SSA scalar/vector value type.
-public SsaType = newtype tgt/Type
+public GraniteType = newtype tgt/Type
 
 ;;; ABI parameter or return value passing qualifier.
-public SsaAbiKind = newtype tgt/AbiKind
+public GraniteAbiKind = newtype tgt/AbiKind
 
 ;;; Symbol linkage visibility.
-public SsaLinkage = newtype op/Linkage
+public GraniteLinkage = newtype op/Linkage
 
 ;;; Symbol kind (function or static data).
-public SsaSymKind = newtype op/SymKind
+public GraniteSymKind = newtype op/SymKind
 
 ;;; Static data section classification.
-public SsaDataKind = newtype op/DataKind
+public GraniteDataKind = newtype op/DataKind
 
 ;;; Static data relocation kind.
-public SsaDataRelocKind = newtype op/DataRelocKind
+public GraniteDataRelocKind = newtype op/DataRelocKind
 
 ;;; Target-independent SSA instruction opcode.
-public SsaOpcode = newtype op/Opcode
+public GraniteOpcode = newtype op/Opcode
 
 ;;; Integer comparison predicate for `icmp`.
-public SsaIcmp = newtype op/IcmpCond
+public GraniteIcmp = newtype op/IcmpCond
 
 ;;; Floating-point comparison predicate for `fcmp`.
-public SsaFcmp = newtype op/FcmpCond
+public GraniteFcmp = newtype op/FcmpCond
 
 ;;; Atomic read-modify-write operation kind.
-public SsaAtomicRmw = newtype op/AtomicRmwOp
+public GraniteAtomicRmw = newtype op/AtomicRmwOp
 
 ;;; Atomic memory ordering.
-public SsaMemOrder = newtype op/MemOrder
+public GraniteMemOrder = newtype op/MemOrder
 
 ;;; Continuation/effect/safepoint frame note kind.
-public SsaFrameNoteKind = newtype op/FrameNoteKind
+public GraniteFrameNoteKind = newtype op/FrameNoteKind
 
 ;;; Mid-end optimization pipeline level.
-public SsaOptLevel = newtype pipe/OptLevel
+public GraniteOptLevel = newtype pipe/OptLevel
 
 ;;; Native debug-info verbosity level (`.none`, `.line`, `.full`).
-public SsaDebugInfoLevel = newtype tgt/DebugInfoLevel
+public GraniteDebugInfoLevel = newtype tgt/DebugInfoLevel
 
 ;;; Structural and SSA verification error code.
-public SsaVerifyError = newtype ver/VerifyError
+public GraniteVerifyError = newtype ver/VerifyError
 
 ;;; Target triple specification for module creation and code generation.
-public SsaTarget = struct {
-    .arch: SsaArch = SsaArch .x86_64
-    .os: SsaOs = SsaOs .linux
-    .code_model: SsaCodeModel = SsaCodeModel .small
+public GraniteTarget = struct {
+    .arch: GraniteArch = GraniteArch .x86_64
+    .os: GraniteOs = GraniteOs .linux
+    .code_model: GraniteCodeModel = GraniteCodeModel .small
 }
 
 ;;; Source location attached to emitted SSA instructions.
-public SsaSourceLoc = struct {
+public GraniteSourceLoc = struct {
     .file_id: U32 = 0xFFFFFFFF
     .line: U32 = 0
     .col: U16 = 0
@@ -97,14 +97,14 @@ public SsaSourceLoc = struct {
 }
 
 ;;; Pair of SSA value IDs returned by overflow-checking arithmetic builders.
-public SsaOvfPair = struct {
+public GraniteOvfPair = struct {
     .val: U32 = 0xFFFFFFFF
     .overflow: U32 = 0xFFFFFFFF
 }
 
-;;; Detailed verification status returned by `ssa_module_verify`.
-public SsaVerifyResult = struct {
-    .err: SsaVerifyError = SsaVerifyError .ok
+;;; Detailed verification status returned by `granite_module_verify`.
+public GraniteVerifyResult = struct {
+    .err: GraniteVerifyError = GraniteVerifyError .ok
     .func_id: U32 = 0xFFFFFFFF
     .block_id: U32 = 0xFFFFFFFF
     .inst_id: U32 = 0xFFFFFFFF
@@ -112,24 +112,24 @@ public SsaVerifyResult = struct {
 }
 
 ;;; Flattened aggregate field descriptor for C ABI by-value structs.
-public SsaAggField = struct {
+public GraniteAggField = struct {
     .byte_off: U32 = 0
-    .ty: SsaType = SsaType .i64
+    .ty: GraniteType = GraniteType .i64
 }
 
 ;;; ABI signature descriptor for a parameter or return value.
-public SsaAbiParam = struct {
-    .ty: SsaType = SsaType .void_ty
-    .kind: SsaAbiKind = SsaAbiKind .scalar
+public GraniteAbiParam = struct {
+    .ty: GraniteType = GraniteType .void_ty
+    .kind: GraniteAbiKind = GraniteAbiKind .scalar
     .agg_id: U32 = 0xFFFFFFFF
 }
 
 ;;; Static data relocation record.
-public SsaDataReloc = struct {
+public GraniteDataReloc = struct {
     .offset: U32 = 0
     .target_sym: U32 = 0xFFFFFFFF
     .addend: I64 = 0
-    .kind: SsaDataRelocKind = SsaDataRelocKind .abs64
+    .kind: GraniteDataRelocKind = GraniteDataRelocKind .abs64
 }
 
 private OwnedBuf = struct {
@@ -174,30 +174,30 @@ private blkSliceIn = fun p: opt ptr 'CIn buffer U32, len: USize -> ptr 'CIn slic
 private asConstCStr = fun s: ptr 'Constant slice U8 -> /c/NonNullConstCStr.
     /unsafe/eraseAction (/refl/bitCast /c/NonNullConstCStr s.ptr)
 
-private castMod = fun raw: ptr $R SsaModule -> ptr R (m/Module 'C).
+private castMod = fun raw: ptr $R GraniteModule -> ptr R (m/Module 'C).
     /unsafe/eraseAction (/refl/bitCast (ptr R (m/Module 'C)) raw)
 
-private castBld = fun raw: ptr $R SsaBuilder -> ptr R (bld/FuncBuilder 'C).
+private castBld = fun raw: ptr $R GraniteBuilder -> ptr R (bld/FuncBuilder 'C).
     /unsafe/eraseAction (/refl/bitCast (ptr R (bld/FuncBuilder 'C)) raw)
 
-private castBuf = fun raw: ptr $R SsaBuffer -> ptr R OwnedBuf.
+private castBuf = fun raw: ptr $R GraniteBuffer -> ptr R OwnedBuf.
     /unsafe/eraseAction (/refl/bitCast (ptr R OwnedBuf) raw)
 
-private toTarget = fun t: SsaTarget -> tgt/Target.
+private toTarget = fun t: GraniteTarget -> tgt/Target.
     tgt/Target{
         .arch = tgt/Arch t.arch
         .os = tgt/Os t.os
         .code_model = tgt/CodeModel t.code_model
     }
 
-private toAbiParam = fun ap: SsaAbiParam -> tgt/AbiParam.
+private toAbiParam = fun ap: GraniteAbiParam -> tgt/AbiParam.
     tgt/AbiParam{
         .ty = tgt/Type ap.ty
         .kind = tgt/AbiKind ap.kind
         .agg_id = ap.agg_id
     }
 
-private toSourceLoc = fun loc: SsaSourceLoc -> op/SourceLoc.
+private toSourceLoc = fun loc: GraniteSourceLoc -> op/SourceLoc.
     op/SourceLoc{
         .file_id = loc.file_id
         .line = loc.line
@@ -205,7 +205,7 @@ private toSourceLoc = fun loc: SsaSourceLoc -> op/SourceLoc.
         .inlined_at = loc.inlined_at
     }
 
-private allocBufferFromList = fun src: ptr $Rs (/mem/ArrayList 'C U8) -> opt ptr 'C SsaBuffer
+private allocBufferFromList = fun src: ptr $Rs (/mem/ArrayList 'C U8) -> opt ptr 'C GraniteBuffer
     with [/mem/Read Rs, /mem/ReadWrite 'C, /host/Interop].
         res = runCAlloc. fun ().
             p = /mem/create 'C OwnedBuf
@@ -216,39 +216,39 @@ private allocBufferFromList = fun src: ptr $Rs (/mem/ArrayList 'C U8) -> opt ptr
             p.bytes.append 0
             p
         if res is val bp.
-            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuffer) bp)
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C GraniteBuffer) bp)
         else null
 
-;;; Returns the NUL-terminated `libssa` version string.
-public ssa_version = external "c"/"ssa_version"
+;;; Returns the NUL-terminated `libgranite` version string.
+public granite_version = external "c"/"granite_version"
     fun () -> /c/NonNullConstCStr.
         lib_version.ptr
 
-;;; Returns a default `SsaTarget` for the requested architecture, OS, and code model.
-public ssa_target_make = external "c"/"ssa_target_make"
-    fun arch: SsaArch, os: SsaOs, code_model: SsaCodeModel -> SsaTarget.
-        SsaTarget{ .arch = arch, .os = os, .code_model = code_model }
+;;; Returns a default `GraniteTarget` for the requested architecture, OS, and code model.
+public granite_target_make = external "c"/"granite_target_make"
+    fun arch: GraniteArch, os: GraniteOs, code_model: GraniteCodeModel -> GraniteTarget.
+        GraniteTarget{ .arch = arch, .os = os, .code_model = code_model }
 
 ;;; Returns the default platform calling convention for `target`.
-public ssa_target_default_cc = external "c"/"ssa_target_default_cc"
-    fun target: SsaTarget -> SsaCallConv.
-        SsaCallConv (tgt/defaultCallConv (toTarget target))
+public granite_target_default_cc = external "c"/"granite_target_default_cc"
+    fun target: GraniteTarget -> GraniteCallConv.
+        GraniteCallConv (tgt/defaultCallConv (toTarget target))
 
-;;; Creates a new empty `SsaModule*` for `target`, or returns NULL on allocation failure.
-public ssa_module_new = external "c"/"ssa_module_new"
-    fun target: SsaTarget -> opt ptr 'C SsaModule with [/mem/ReadWrite 'C, /host/Interop].
+;;; Creates a new empty `GraniteModule*` for `target`, or returns NULL on allocation failure.
+public granite_module_new = external "c"/"granite_module_new"
+    fun target: GraniteTarget -> opt ptr 'C GraniteModule with [/mem/ReadWrite 'C, /host/Interop].
         t = toTarget target
         res = runCAlloc. fun ().
             p = /mem/create 'C (m/Module 'C)
             p.* <- (m/Module 'C).init t
             p
         if res is val mp.
-            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaModule) mp)
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C GraniteModule) mp)
         else null
 
-;;; Destroys an `SsaModule*` created by `ssa_module_new` or `ssa_module_parse`.
-public ssa_module_free = external "c"/"ssa_module_free"
-    fun mod: opt ptr 'C SsaModule -> () with [/mem/ReadWrite 'C, /host/Interop].
+;;; Destroys an `GraniteModule*` created by `granite_module_new` or `granite_module_parse`.
+public granite_module_free = external "c"/"granite_module_free"
+    fun mod: opt ptr 'C GraniteModule -> () with [/mem/ReadWrite 'C, /host/Interop].
         when mod is val raw.
             mp = castMod raw
             _ = runCAlloc. fun ().
@@ -256,9 +256,9 @@ public ssa_module_free = external "c"/"ssa_module_free"
                 /mem/destroy mp
                 ()
 
-;;; Parses `.tssa` IR text (`src_ptr[0..src_len]`) into a new `SsaModule*`, or returns NULL on syntax error.
-public ssa_module_parse = external "c"/"ssa_module_parse"
-    fun src_ptr: opt ptr 'CIn buffer U8, src_len: USize -> opt ptr 'C SsaModule
+;;; Parses `.tssa` IR text (`src_ptr[0..src_len]`) into a new `GraniteModule*`, or returns NULL on syntax error.
+public granite_module_parse = external "c"/"granite_module_parse"
+    fun src_ptr: opt ptr 'CIn buffer U8, src_len: USize -> opt ptr 'C GraniteModule
     with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         src = sliceFromCIn src_ptr src_len
         res = runCAlloc. fun ().
@@ -267,12 +267,12 @@ public ssa_module_parse = external "c"/"ssa_module_parse"
             p.* <- parsed
             p
         if res is val mp.
-            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaModule) mp)
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C GraniteModule) mp)
         else null
 
-;;; Formats `mod` into canonical `.tssa` text returned in an owned `SsaBuffer*` (caller frees via `ssa_buffer_free`).
-public ssa_module_format = external "c"/"ssa_module_format"
-    fun mod: opt ptr 'CIn SsaModule -> opt ptr 'C SsaBuffer
+;;; Formats `mod` into canonical `.tssa` text returned in an owned `GraniteBuffer*` (caller frees via `granite_buffer_free`).
+public granite_module_format = external "c"/"granite_module_format"
+    fun mod: opt ptr 'CIn GraniteModule -> opt ptr 'C GraniteBuffer
     with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return null
         mp = castMod raw
@@ -287,35 +287,35 @@ public ssa_module_format = external "c"/"ssa_module_format"
             p.bytes.append 0
             p
         if res is val bp.
-            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuffer) bp)
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C GraniteBuffer) bp)
         else null
 
 ;;; Verifies all functions, symbols, and static data relocations in `mod`.
-public ssa_module_verify = external "c"/"ssa_module_verify"
-    fun mod: opt ptr 'CIn SsaModule -> SsaVerifyResult
+public granite_module_verify = external "c"/"granite_module_verify"
+    fun mod: opt ptr 'CIn GraniteModule -> GraniteVerifyResult
     with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
-        raw = mod orelse return SsaVerifyResult{
-            .err = SsaVerifyError .invalid_target
-            .message = "null SsaModule pointer".ptr
+        raw = mod orelse return GraniteVerifyResult{
+            .err = GraniteVerifyError .invalid_target
+            .message = "null GraniteModule pointer".ptr
         }
         mp = castMod raw
         res = runCAlloc. fun ().
             r = ver/verifyModule 'C mp
-            SsaVerifyResult{
-                .err = SsaVerifyError r.err
+            GraniteVerifyResult{
+                .err = GraniteVerifyError r.err
                 .func_id = r.func.raw ()
                 .block_id = r.block.raw ()
                 .inst_id = r.inst.raw ()
                 .message = asConstCStr r.msg
             }
-        res orelse SsaVerifyResult{
-            .err = SsaVerifyError .invalid_target
+        res orelse GraniteVerifyResult{
+            .err = GraniteVerifyError .invalid_target
             .message = "out of memory during verification".ptr
         }
 
 ;;; Runs the mid-end SSA optimization pipeline at `level` across all functions in `mod`.
-public ssa_module_optimize = external "c"/"ssa_module_optimize"
-    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel -> Bool
+public granite_module_optimize = external "c"/"granite_module_optimize"
+    fun mod: opt ptr 'C GraniteModule, level: GraniteOptLevel -> Bool
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return false
         mp = castMod raw
@@ -325,11 +325,11 @@ public ssa_module_optimize = external "c"/"ssa_module_optimize"
             true
         res orelse false
 
-;;; Compiles `mod` into a native relocatable object file (`.o`/`.obj`) returned in an owned `SsaBuffer*`,
+;;; Compiles `mod` into a native relocatable object file (`.o`/`.obj`) returned in an owned `GraniteBuffer*`,
 ;;; emitting DWARF v4 (ELF64/Mach-O) or CodeView (COFF) debug info according to `debug_level`.
 ;;; Returns NULL if verification or compilation fails.
-public ssa_module_compile_object_ex = external "c"/"ssa_module_compile_object_ex"
-    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel, debug_level: SsaDebugInfoLevel -> opt ptr 'C SsaBuffer
+public granite_module_compile_object_ex = external "c"/"granite_module_compile_object_ex"
+    fun mod: opt ptr 'C GraniteModule, level: GraniteOptLevel, debug_level: GraniteDebugInfoLevel -> opt ptr 'C GraniteBuffer
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return null
         mp = castMod raw
@@ -347,19 +347,19 @@ public ssa_module_compile_object_ex = external "c"/"ssa_module_compile_object_ex
             p.bytes.append 0
             p
         if res is val bp_opt, bp_opt is val bp.
-            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuffer) bp)
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C GraniteBuffer) bp)
         else null
 
-;;; Compiles `mod` into a native relocatable object file (`.o`/`.obj`) returned in an owned `SsaBuffer*`.
+;;; Compiles `mod` into a native relocatable object file (`.o`/`.obj`) returned in an owned `GraniteBuffer*`.
 ;;; Returns NULL if verification or compilation fails.
-public ssa_module_compile_object = external "c"/"ssa_module_compile_object"
-    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel -> opt ptr 'C SsaBuffer
+public granite_module_compile_object = external "c"/"granite_module_compile_object"
+    fun mod: opt ptr 'C GraniteModule, level: GraniteOptLevel -> opt ptr 'C GraniteBuffer
     with [/mem/ReadWrite 'C, /host/Interop].
-        ssa_module_compile_object_ex mod level (SsaDebugInfoLevel .none)
+        granite_module_compile_object_ex mod level (GraniteDebugInfoLevel .none)
 
-;;; Compiles `mod` and returns Intel/AArch64 disassembly text in an owned `SsaBuffer*`, or NULL on error.
-public ssa_module_disasm = external "c"/"ssa_module_disasm"
-    fun mod: opt ptr 'C SsaModule, level: SsaOptLevel -> opt ptr 'C SsaBuffer
+;;; Compiles `mod` and returns Intel/AArch64 disassembly text in an owned `GraniteBuffer*`, or NULL on error.
+public granite_module_disasm = external "c"/"granite_module_disasm"
+    fun mod: opt ptr 'C GraniteModule, level: GraniteOptLevel -> opt ptr 'C GraniteBuffer
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return null
         mp = castMod raw
@@ -376,23 +376,23 @@ public ssa_module_disasm = external "c"/"ssa_module_disasm"
             p.bytes.append 0
             p
         if res is val bp_opt, bp_opt is val bp.
-            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuffer) bp)
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C GraniteBuffer) bp)
         else null
 
 ;;; Returns the number of defined functions in `mod`.
-public ssa_module_func_count = external "c"/"ssa_module_func_count"
-    fun mod: opt ptr 'CIn SsaModule -> U32 with [/mem/Read 'CIn].
+public granite_module_func_count = external "c"/"granite_module_func_count"
+    fun mod: opt ptr 'CIn GraniteModule -> U32 with [/mem/Read 'CIn].
         raw = mod orelse return 0
         mp = castMod raw
         /instr/castWrap U32 (mp.funcs.len ())
 
 ;;; Declares or updates a symbol in `mod` and returns its `SymId` (`0xFFFFFFFF` on failure).
-public ssa_module_declare_symbol = external "c"/"ssa_module_declare_symbol"
+public granite_module_declare_symbol = external "c"/"granite_module_declare_symbol"
     fun
-        mod: opt ptr 'C SsaModule
+        mod: opt ptr 'C GraniteModule
         name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
-        kind: SsaSymKind
-        linkage: SsaLinkage
+        kind: GraniteSymKind
+        linkage: GraniteLinkage
         is_tls: Bool
     -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return 0xFFFFFFFF
@@ -403,8 +403,8 @@ public ssa_module_declare_symbol = external "c"/"ssa_module_declare_symbol"
         res orelse 0xFFFFFFFF
 
 ;;; Registers a source file path for 1.3 debug line tables and returns its `FileId`.
-public ssa_module_add_source_file = external "c"/"ssa_module_add_source_file"
-    fun mod: opt ptr 'C SsaModule, path: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> U32
+public granite_module_add_source_file = external "c"/"granite_module_add_source_file"
+    fun mod: opt ptr 'C GraniteModule, path: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> U32
     with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return 0xFFFFFFFF
         mp = castMod raw
@@ -414,12 +414,12 @@ public ssa_module_add_source_file = external "c"/"ssa_module_add_source_file"
         res orelse 0xFFFFFFFF
 
 ;;; Registers an aggregate ABI layout in `mod` and returns its `AggId`.
-public ssa_module_add_agg_layout = external "c"/"ssa_module_add_agg_layout"
+public granite_module_add_agg_layout = external "c"/"granite_module_add_agg_layout"
     fun
-        mod: opt ptr 'C SsaModule
+        mod: opt ptr 'C GraniteModule
         size: U32
         align: U32
-        fields: opt ptr 'CIn buffer SsaAggField
+        fields: opt ptr 'CIn buffer GraniteAggField
         fields_len: USize
     -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return 0xFFFFFFFF
@@ -437,16 +437,16 @@ public ssa_module_add_agg_layout = external "c"/"ssa_module_add_agg_layout"
         res orelse 0xFFFFFFFF
 
 ;;; Adds an initialized static data object with optional relocations and returns its `DataId`.
-public ssa_module_add_data = external "c"/"ssa_module_add_data"
+public granite_module_add_data = external "c"/"granite_module_add_data"
     fun
-        mod: opt ptr 'C SsaModule
+        mod: opt ptr 'C GraniteModule
         name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
-        linkage: SsaLinkage
-        kind: SsaDataKind
+        linkage: GraniteLinkage
+        kind: GraniteDataKind
         align: U32
         bytes: opt ptr 'CIn buffer U8
         bytes_len: USize
-        relocs: opt ptr 'CIn buffer SsaDataReloc
+        relocs: opt ptr 'CIn buffer GraniteDataReloc
         relocs_len: USize
     -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return 0xFFFFFFFF
@@ -471,11 +471,11 @@ public ssa_module_add_data = external "c"/"ssa_module_add_data"
         res orelse 0xFFFFFFFF
 
 ;;; Adds a zero-initialized `.bss` or `.tbss` static data object and returns its `DataId`.
-public ssa_module_add_data_zero = external "c"/"ssa_module_add_data_zero"
+public granite_module_add_data_zero = external "c"/"granite_module_add_data_zero"
     fun
-        mod: opt ptr 'C SsaModule
+        mod: opt ptr 'C GraniteModule
         name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
-        linkage: SsaLinkage
+        linkage: GraniteLinkage
         is_tls: Bool
         align: U32
         zero_len: U64
@@ -488,12 +488,12 @@ public ssa_module_add_data_zero = external "c"/"ssa_module_add_data_zero"
         res orelse 0xFFFFFFFF
 
 ;;; Adds a defined function to `mod` and returns its `FuncId` (`0xFFFFFFFF` on failure).
-public ssa_module_add_func = external "c"/"ssa_module_add_func"
+public granite_module_add_func = external "c"/"granite_module_add_func"
     fun
-        mod: opt ptr 'C SsaModule
+        mod: opt ptr 'C GraniteModule
         name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
-        linkage: SsaLinkage
-        cc: SsaCallConv
+        linkage: GraniteLinkage
+        cc: GraniteCallConv
     -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return 0xFFFFFFFF
         mp = castMod raw
@@ -502,10 +502,10 @@ public ssa_module_add_func = external "c"/"ssa_module_add_func"
             (mp.addFunc nm (op/Linkage linkage) (tgt/CallConv cc)).raw ()
         res orelse 0xFFFFFFFF
 
-;;; Creates an `SsaBuilder*` positioned on function `func_id` inside `mod`.
+;;; Creates an `GraniteBuilder*` positioned on function `func_id` inside `mod`.
 ;;; The builder must be freed before adding further functions to `mod` (which may reallocate the function table).
-public ssa_builder_new = external "c"/"ssa_builder_new"
-    fun mod: opt ptr 'C SsaModule, func_id: U32 -> opt ptr 'C SsaBuilder
+public granite_builder_new = external "c"/"granite_builder_new"
+    fun mod: opt ptr 'C GraniteModule, func_id: U32 -> opt ptr 'C GraniteBuilder
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return null
         mp = castMod raw
@@ -516,12 +516,12 @@ public ssa_builder_new = external "c"/"ssa_builder_new"
             p.* <- (bld/FuncBuilder 'C).init fp
             p
         if res is val bp.
-            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C SsaBuilder) bp)
+            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C GraniteBuilder) bp)
         else null
 
-;;; Destroys an `SsaBuilder*` created by `ssa_builder_new`.
-public ssa_builder_free = external "c"/"ssa_builder_free"
-    fun builder: opt ptr 'C SsaBuilder -> () with [/mem/ReadWrite 'C, /host/Interop].
+;;; Destroys an `GraniteBuilder*` created by `granite_builder_new`.
+public granite_builder_free = external "c"/"granite_builder_free"
+    fun builder: opt ptr 'C GraniteBuilder -> () with [/mem/ReadWrite 'C, /host/Interop].
         when builder is val raw.
             bp = castBld raw
             _ = runCAlloc. fun ().
@@ -529,29 +529,29 @@ public ssa_builder_free = external "c"/"ssa_builder_free"
                 ()
 
 ;;; Sets the source location attached to subsequent instructions emitted by `builder`.
-public ssa_builder_set_loc = external "c"/"ssa_builder_set_loc"
-    fun builder: opt ptr 'C SsaBuilder, loc: SsaSourceLoc -> () with [/mem/ReadWrite 'C].
+public granite_builder_set_loc = external "c"/"granite_builder_set_loc"
+    fun builder: opt ptr 'C GraniteBuilder, loc: GraniteSourceLoc -> () with [/mem/ReadWrite 'C].
         when builder is val raw.
             bp = castBld raw
             bp.setLoc (toSourceLoc loc)
 
 ;;; Clears the active source location on `builder`.
-public ssa_builder_clear_loc = external "c"/"ssa_builder_clear_loc"
-    fun builder: opt ptr 'C SsaBuilder -> () with [/mem/ReadWrite 'C].
+public granite_builder_clear_loc = external "c"/"granite_builder_clear_loc"
+    fun builder: opt ptr 'C GraniteBuilder -> () with [/mem/ReadWrite 'C].
         when builder is val raw.
             bp = castBld raw
             bp.clearLoc ()
 
 ;;; Sets the source-level declaration location on the function built by `builder`.
-public ssa_builder_set_decl_loc = external "c"/"ssa_builder_set_decl_loc"
-    fun builder: opt ptr 'C SsaBuilder, loc: SsaSourceLoc -> () with [/mem/ReadWrite 'C].
+public granite_builder_set_decl_loc = external "c"/"granite_builder_set_decl_loc"
+    fun builder: opt ptr 'C GraniteBuilder, loc: GraniteSourceLoc -> () with [/mem/ReadWrite 'C].
         when builder is val raw.
             bp = castBld raw
             bp.setDeclLoc (toSourceLoc loc)
 
 ;;; Sets the human-readable display name on the function built by `builder`.
-public ssa_builder_set_display_name = external "c"/"ssa_builder_set_display_name"
-    fun mod: opt ptr 'C SsaModule, builder: opt ptr 'C SsaBuilder, name: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> Bool
+public granite_builder_set_display_name = external "c"/"granite_builder_set_display_name"
+    fun mod: opt ptr 'C GraniteModule, builder: opt ptr 'C GraniteBuilder, name: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> Bool
     with [/mem/ReadWrite 'C, /mem/Read 'CIn, /host/Interop].
         m_raw = mod orelse return false
         b_raw = builder orelse return false
@@ -565,13 +565,13 @@ public ssa_builder_set_display_name = external "c"/"ssa_builder_set_display_name
         res orelse false
 
 ;;; Registers a source-level debug variable on `builder` and returns its `VarId` (or `0xFFFFFFFF` on error).
-public ssa_builder_add_debug_var = external "c"/"ssa_builder_add_debug_var"
+public granite_builder_add_debug_var = external "c"/"granite_builder_add_debug_var"
     fun
-        mod: opt ptr 'C SsaModule
-        builder: opt ptr 'C SsaBuilder
+        mod: opt ptr 'C GraniteModule
+        builder: opt ptr 'C GraniteBuilder
         name: opt ptr 'CIn buffer [/attr/sentinel 0] U8
-        ty: SsaType
-        decl_loc: SsaSourceLoc
+        ty: GraniteType
+        decl_loc: GraniteSourceLoc
         is_param: Bool
         param_index: U16
     -> U32
@@ -594,8 +594,8 @@ public ssa_builder_add_debug_var = external "c"/"ssa_builder_add_debug_var"
         res orelse 0xFFFFFFFF
 
 ;;; Emits a `.dbg_value` pseudo-instruction binding `var_id` to SSA value `val_id`.
-public ssa_build_dbg_value = external "c"/"ssa_build_dbg_value"
-    fun builder: opt ptr 'C SsaBuilder, var_id: U32, val_id: U32 -> Bool
+public granite_build_dbg_value = external "c"/"granite_build_dbg_value"
+    fun builder: opt ptr 'C GraniteBuilder, var_id: U32, val_id: U32 -> Bool
     with [/mem/ReadWrite 'C, /host/Interop].
         b_raw = builder orelse return false
         bp = castBld b_raw
@@ -605,8 +605,8 @@ public ssa_build_dbg_value = external "c"/"ssa_build_dbg_value"
         res orelse false
 
 ;;; Emits a `.dbg_declare` pseudo-instruction binding `var_id` to stack slot `slot_id` + `byte_off`.
-public ssa_build_dbg_declare = external "c"/"ssa_build_dbg_declare"
-    fun builder: opt ptr 'C SsaBuilder, var_id: U32, slot_id: U32, byte_off: U32 -> Bool
+public granite_build_dbg_declare = external "c"/"granite_build_dbg_declare"
+    fun builder: opt ptr 'C GraniteBuilder, var_id: U32, slot_id: U32, byte_off: U32 -> Bool
     with [/mem/ReadWrite 'C, /host/Interop].
         b_raw = builder orelse return false
         bp = castBld b_raw
@@ -616,8 +616,8 @@ public ssa_build_dbg_declare = external "c"/"ssa_build_dbg_declare"
         res orelse false
 
 ;;; Emits a `.frame_note` continuation/effect metadata annotation at the current insertion point.
-public ssa_build_frame_note = external "c"/"ssa_build_frame_note"
-    fun builder: opt ptr 'C SsaBuilder, kind: SsaFrameNoteKind, tag: U64 -> Bool
+public granite_build_frame_note = external "c"/"granite_build_frame_note"
+    fun builder: opt ptr 'C GraniteBuilder, kind: GraniteFrameNoteKind, tag: U64 -> Bool
     with [/mem/ReadWrite 'C, /host/Interop].
         b_raw = builder orelse return false
         bp = castBld b_raw
@@ -627,8 +627,8 @@ public ssa_build_frame_note = external "c"/"ssa_build_frame_note"
         res orelse false
 
 ;;; Appends an ABI parameter descriptor to the function signature.
-public ssa_builder_add_abi_param = external "c"/"ssa_builder_add_abi_param"
-    fun builder: opt ptr 'C SsaBuilder, param: SsaAbiParam -> Bool
+public granite_builder_add_abi_param = external "c"/"granite_builder_add_abi_param"
+    fun builder: opt ptr 'C GraniteBuilder, param: GraniteAbiParam -> Bool
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return false
         bp = castBld raw
@@ -638,15 +638,15 @@ public ssa_builder_add_abi_param = external "c"/"ssa_builder_add_abi_param"
         res orelse false
 
 ;;; Sets the ABI return descriptor of the function signature.
-public ssa_builder_set_abi_ret = external "c"/"ssa_builder_set_abi_ret"
-    fun builder: opt ptr 'C SsaBuilder, ret_param: SsaAbiParam -> () with [/mem/ReadWrite 'C].
+public granite_builder_set_abi_ret = external "c"/"granite_builder_set_abi_ret"
+    fun builder: opt ptr 'C GraniteBuilder, ret_param: GraniteAbiParam -> () with [/mem/ReadWrite 'C].
         when builder is val raw.
             bp = castBld raw
             bp.setAbiRet (toAbiParam ret_param)
 
 ;;; Creates a new basic block in the function and returns its `BlockId`.
-public ssa_builder_create_block = external "c"/"ssa_builder_create_block"
-    fun builder: opt ptr 'C SsaBuilder -> U32 with [/mem/ReadWrite 'C, /host/Interop].
+public granite_builder_create_block = external "c"/"granite_builder_create_block"
+    fun builder: opt ptr 'C GraniteBuilder -> U32 with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
         res = runCAlloc. fun ().
@@ -654,15 +654,15 @@ public ssa_builder_create_block = external "c"/"ssa_builder_create_block"
         res orelse 0xFFFFFFFF
 
 ;;; Switches the builder insertion cursor to `block_id`.
-public ssa_builder_switch_to = external "c"/"ssa_builder_switch_to"
-    fun builder: opt ptr 'C SsaBuilder, block_id: U32 -> () with [/mem/ReadWrite 'C].
+public granite_builder_switch_to = external "c"/"granite_builder_switch_to"
+    fun builder: opt ptr 'C GraniteBuilder, block_id: U32 -> () with [/mem/ReadWrite 'C].
         when builder is val raw.
             bp = castBld raw
             bp.switchTo (ids/BlockId.fromRaw block_id)
 
 ;;; Appends an SSA block parameter of type `ty` to `block_id` and returns its `ValueId`.
-public ssa_builder_add_block_param = external "c"/"ssa_builder_add_block_param"
-    fun builder: opt ptr 'C SsaBuilder, block_id: U32, ty: SsaType -> U32
+public granite_builder_add_block_param = external "c"/"granite_builder_add_block_param"
+    fun builder: opt ptr 'C GraniteBuilder, block_id: U32, ty: GraniteType -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -671,8 +671,8 @@ public ssa_builder_add_block_param = external "c"/"ssa_builder_add_block_param"
         res orelse 0xFFFFFFFF
 
 ;;; Allocates a function-local stack slot and returns its `SlotId`.
-public ssa_builder_add_slot = external "c"/"ssa_builder_add_slot"
-    fun builder: opt ptr 'C SsaBuilder, size: U32, align: U32 -> U32
+public granite_builder_add_slot = external "c"/"granite_builder_add_slot"
+    fun builder: opt ptr 'C GraniteBuilder, size: U32, align: U32 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -681,8 +681,8 @@ public ssa_builder_add_slot = external "c"/"ssa_builder_add_slot"
         res orelse 0xFFFFFFFF
 
 ;;; Emits an integer constant (`iconst`) and returns its `ValueId`.
-public ssa_build_iconst = external "c"/"ssa_build_iconst"
-    fun builder: opt ptr 'C SsaBuilder, ty: SsaType, val_bits: U64 -> U32
+public granite_build_iconst = external "c"/"granite_build_iconst"
+    fun builder: opt ptr 'C GraniteBuilder, ty: GraniteType, val_bits: U64 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -691,8 +691,8 @@ public ssa_build_iconst = external "c"/"ssa_build_iconst"
         res orelse 0xFFFFFFFF
 
 ;;; Emits a 32-bit float constant (`fconst f32`) and returns its `ValueId`.
-public ssa_build_fconst32 = external "c"/"ssa_build_fconst32"
-    fun builder: opt ptr 'C SsaBuilder, val_f32: F32 -> U32
+public granite_build_fconst32 = external "c"/"granite_build_fconst32"
+    fun builder: opt ptr 'C GraniteBuilder, val_f32: F32 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -701,8 +701,8 @@ public ssa_build_fconst32 = external "c"/"ssa_build_fconst32"
         res orelse 0xFFFFFFFF
 
 ;;; Emits a 64-bit float constant (`fconst f64`) and returns its `ValueId`.
-public ssa_build_fconst64 = external "c"/"ssa_build_fconst64"
-    fun builder: opt ptr 'C SsaBuilder, val_f64: F64 -> U32
+public granite_build_fconst64 = external "c"/"granite_build_fconst64"
+    fun builder: opt ptr 'C GraniteBuilder, val_f64: F64 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -711,8 +711,8 @@ public ssa_build_fconst64 = external "c"/"ssa_build_fconst64"
         res orelse 0xFFFFFFFF
 
 ;;; Emits a unary SSA instruction (`neg`, `not`, `sext`, `zext`, `trunc`, `bitcast`, etc.) and returns its `ValueId`.
-public ssa_build_unary = external "c"/"ssa_build_unary"
-    fun builder: opt ptr 'C SsaBuilder, opcode: SsaOpcode, ty: SsaType, a: U32 -> U32
+public granite_build_unary = external "c"/"granite_build_unary"
+    fun builder: opt ptr 'C GraniteBuilder, opcode: GraniteOpcode, ty: GraniteType, a: U32 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -721,8 +721,8 @@ public ssa_build_unary = external "c"/"ssa_build_unary"
         res orelse 0xFFFFFFFF
 
 ;;; Emits a binary SSA instruction (`add`, `sub`, `mul`, `fadd`, etc.) and returns its `ValueId`.
-public ssa_build_binary = external "c"/"ssa_build_binary"
-    fun builder: opt ptr 'C SsaBuilder, opcode: SsaOpcode, ty: SsaType, a: U32, b: U32 -> U32
+public granite_build_binary = external "c"/"granite_build_binary"
+    fun builder: opt ptr 'C GraniteBuilder, opcode: GraniteOpcode, ty: GraniteType, a: U32, b: U32 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -731,19 +731,19 @@ public ssa_build_binary = external "c"/"ssa_build_binary"
         res orelse 0xFFFFFFFF
 
 ;;; Emits an overflow-checking arithmetic instruction and returns both the wrapped result and overflow flag `ValueId`s.
-public ssa_build_binary_ovf = external "c"/"ssa_build_binary_ovf"
-    fun builder: opt ptr 'C SsaBuilder, opcode: SsaOpcode, ty: SsaType, a: U32, b: U32 -> SsaOvfPair
+public granite_build_binary_ovf = external "c"/"granite_build_binary_ovf"
+    fun builder: opt ptr 'C GraniteBuilder, opcode: GraniteOpcode, ty: GraniteType, a: U32, b: U32 -> GraniteOvfPair
     with [/mem/ReadWrite 'C, /host/Interop].
-        raw = builder orelse return SsaOvfPair{}
+        raw = builder orelse return GraniteOvfPair{}
         bp = castBld raw
         res = runCAlloc. fun ().
             p = bp.binaryOvf (op/Opcode opcode) (tgt/Type ty) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)
-            SsaOvfPair{ .val = p.val.raw (), .overflow = p.overflow.raw () }
-        res orelse SsaOvfPair{}
+            GraniteOvfPair{ .val = p.val.raw (), .overflow = p.overflow.raw () }
+        res orelse GraniteOvfPair{}
 
 ;;; Emits an integer comparison (`icmp`) producing an `i8` boolean `ValueId`.
-public ssa_build_icmp = external "c"/"ssa_build_icmp"
-    fun builder: opt ptr 'C SsaBuilder, cond: SsaIcmp, a: U32, b: U32 -> U32
+public granite_build_icmp = external "c"/"granite_build_icmp"
+    fun builder: opt ptr 'C GraniteBuilder, cond: GraniteIcmp, a: U32, b: U32 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -752,8 +752,8 @@ public ssa_build_icmp = external "c"/"ssa_build_icmp"
         res orelse 0xFFFFFFFF
 
 ;;; Emits a floating-point comparison (`fcmp`) producing an `i8` boolean `ValueId`.
-public ssa_build_fcmp = external "c"/"ssa_build_fcmp"
-    fun builder: opt ptr 'C SsaBuilder, cond: SsaFcmp, a: U32, b: U32 -> U32
+public granite_build_fcmp = external "c"/"granite_build_fcmp"
+    fun builder: opt ptr 'C GraniteBuilder, cond: GraniteFcmp, a: U32, b: U32 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -762,8 +762,8 @@ public ssa_build_fcmp = external "c"/"ssa_build_fcmp"
         res orelse 0xFFFFFFFF
 
 ;;; Emits a conditional select (`select`) and returns its `ValueId`.
-public ssa_build_select = external "c"/"ssa_build_select"
-    fun builder: opt ptr 'C SsaBuilder, ty: SsaType, cond: U32, t_val: U32, f_val: U32 -> U32
+public granite_build_select = external "c"/"granite_build_select"
+    fun builder: opt ptr 'C GraniteBuilder, ty: GraniteType, cond: U32, t_val: U32, f_val: U32 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -772,8 +772,8 @@ public ssa_build_select = external "c"/"ssa_build_select"
         res orelse 0xFFFFFFFF
 
 ;;; Emits `slot_addr` producing the `ptr` address of stack slot `slot_id + byte_off`.
-public ssa_build_slot_addr = external "c"/"ssa_build_slot_addr"
-    fun builder: opt ptr 'C SsaBuilder, slot_id: U32, byte_off: U64 -> U32
+public granite_build_slot_addr = external "c"/"granite_build_slot_addr"
+    fun builder: opt ptr 'C GraniteBuilder, slot_id: U32, byte_off: U64 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -782,8 +782,8 @@ public ssa_build_slot_addr = external "c"/"ssa_build_slot_addr"
         res orelse 0xFFFFFFFF
 
 ;;; Emits `sym_addr` producing the `ptr` address of module symbol `sym_id`.
-public ssa_build_sym_addr = external "c"/"ssa_build_sym_addr"
-    fun builder: opt ptr 'C SsaBuilder, sym_id: U32 -> U32
+public granite_build_sym_addr = external "c"/"granite_build_sym_addr"
+    fun builder: opt ptr 'C GraniteBuilder, sym_id: U32 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -792,8 +792,8 @@ public ssa_build_sym_addr = external "c"/"ssa_build_sym_addr"
         res orelse 0xFFFFFFFF
 
 ;;; Emits a memory load (`load`) of type `ty` from `addr + byte_off` and returns its `ValueId`.
-public ssa_build_load = external "c"/"ssa_build_load"
-    fun builder: opt ptr 'C SsaBuilder, ty: SsaType, addr: U32, byte_off: I64, align: U32 -> U32
+public granite_build_load = external "c"/"granite_build_load"
+    fun builder: opt ptr 'C GraniteBuilder, ty: GraniteType, addr: U32, byte_off: I64, align: U32 -> U32
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
@@ -802,8 +802,8 @@ public ssa_build_load = external "c"/"ssa_build_load"
         res orelse 0xFFFFFFFF
 
 ;;; Emits a memory store (`store`) of `val_id` to `addr + byte_off`.
-public ssa_build_store = external "c"/"ssa_build_store"
-    fun builder: opt ptr 'C SsaBuilder, addr: U32, val_id: U32, byte_off: I64, align: U32 -> Bool
+public granite_build_store = external "c"/"granite_build_store"
+    fun builder: opt ptr 'C GraniteBuilder, addr: U32, val_id: U32, byte_off: I64, align: U32 -> Bool
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return false
         bp = castBld raw
@@ -813,10 +813,10 @@ public ssa_build_store = external "c"/"ssa_build_store"
         res orelse false
 
 ;;; Emits a direct call (`call`) to `callee_sym` and returns its result `ValueId` (`0xFFFFFFFF` for void).
-public ssa_build_call = external "c"/"ssa_build_call"
+public granite_build_call = external "c"/"granite_build_call"
     fun
-        builder: opt ptr 'C SsaBuilder
-        ret_ty: SsaType
+        builder: opt ptr 'C GraniteBuilder
+        ret_ty: GraniteType
         callee_sym: U32
         args: opt ptr 'CIn buffer U32
         args_len: USize
@@ -829,9 +829,9 @@ public ssa_build_call = external "c"/"ssa_build_call"
         res orelse 0xFFFFFFFF
 
 ;;; Emits an unconditional branch (`jmp`) to `target_block` with block arguments.
-public ssa_build_jmp = external "c"/"ssa_build_jmp"
+public granite_build_jmp = external "c"/"granite_build_jmp"
     fun
-        builder: opt ptr 'C SsaBuilder
+        builder: opt ptr 'C GraniteBuilder
         target_block: U32
         args: opt ptr 'CIn buffer U32
         args_len: USize
@@ -845,9 +845,9 @@ public ssa_build_jmp = external "c"/"ssa_build_jmp"
         res orelse false
 
 ;;; Emits a conditional branch (`br_if`) with separate argument slices for `then_block` and `else_block`.
-public ssa_build_br_if = external "c"/"ssa_build_br_if"
+public granite_build_br_if = external "c"/"granite_build_br_if"
     fun
-        builder: opt ptr 'C SsaBuilder
+        builder: opt ptr 'C GraniteBuilder
         cond: U32
         then_block: U32
         then_args: opt ptr 'CIn buffer U32
@@ -866,9 +866,9 @@ public ssa_build_br_if = external "c"/"ssa_build_br_if"
         res orelse false
 
 ;;; Emits a jump table (`br_table`) dispatching on `index` with `default_block` and `targets[0..targets_len]`.
-public ssa_build_br_table = external "c"/"ssa_build_br_table"
+public granite_build_br_table = external "c"/"granite_build_br_table"
     fun
-        builder: opt ptr 'C SsaBuilder
+        builder: opt ptr 'C GraniteBuilder
         index: U32
         default_block: U32
         targets: opt ptr 'CIn buffer U32
@@ -884,8 +884,8 @@ public ssa_build_br_table = external "c"/"ssa_build_br_table"
         res orelse false
 
 ;;; Emits a return terminator (`ret`). Pass `has_val = false` for void functions.
-public ssa_build_ret = external "c"/"ssa_build_ret"
-    fun builder: opt ptr 'C SsaBuilder, has_val: Bool, val_id: U32 -> Bool
+public granite_build_ret = external "c"/"granite_build_ret"
+    fun builder: opt ptr 'C GraniteBuilder, has_val: Bool, val_id: U32 -> Bool
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return false
         bp = castBld raw
@@ -896,8 +896,8 @@ public ssa_build_ret = external "c"/"ssa_build_ret"
         res orelse false
 
 ;;; Emits a hardware trap terminator (`trap`).
-public ssa_build_trap = external "c"/"ssa_build_trap"
-    fun builder: opt ptr 'C SsaBuilder, code: U32 -> Bool
+public granite_build_trap = external "c"/"granite_build_trap"
+    fun builder: opt ptr 'C GraniteBuilder, code: U32 -> Bool
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return false
         bp = castBld raw
@@ -907,8 +907,8 @@ public ssa_build_trap = external "c"/"ssa_build_trap"
         res orelse false
 
 ;;; Emits an `unreachable` terminator.
-public ssa_build_unreachable = external "c"/"ssa_build_unreachable"
-    fun builder: opt ptr 'C SsaBuilder -> Bool
+public granite_build_unreachable = external "c"/"granite_build_unreachable"
+    fun builder: opt ptr 'C GraniteBuilder -> Bool
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return false
         bp = castBld raw
@@ -917,17 +917,20 @@ public ssa_build_unreachable = external "c"/"ssa_build_unreachable"
             true
         res orelse false
 
-;;; Returns the raw byte pointer of an `SsaBuffer*` (read-only), or NULL if `buf` is NULL.
-public ssa_buffer_ptr = external "c"/"ssa_buffer_ptr"
-    fun buf: opt ptr 'CIn SsaBuffer -> opt ptr 'CIn buffer U8 with [/mem/Read 'CIn, /mem/Read 'C].
+;;; Returns the raw byte pointer of an `GraniteBuffer*` (read-only), or NULL if `buf` is NULL.
+public granite_buffer_ptr = external "c"/"granite_buffer_ptr"
+    fun buf: opt ptr 'CIn GraniteBuffer -> opt ptr 'CIn buffer U8 with [
+        /mem/Read 'CIn
+        /mem/Read 'C
+    ].
         raw = buf orelse return null
         bp = castBuf raw
         sl = bp.bytes.slice ()
         if sl.len == 0. null else /unsafe/eraseAction (/refl/bitCast (opt ptr 'CIn buffer U8) sl.ptr)
 
-;;; Returns the NUL-terminated C string pointer of a text `SsaBuffer*`, or `""` if `buf` is NULL.
-public ssa_buffer_cstr = external "c"/"ssa_buffer_cstr"
-    fun buf: opt ptr 'CIn SsaBuffer -> opt ptr 'CIn buffer [/attr/sentinel 0] U8 with [
+;;; Returns the NUL-terminated C string pointer of a text `GraniteBuffer*`, or `""` if `buf` is NULL.
+public granite_buffer_cstr = external "c"/"granite_buffer_cstr"
+    fun buf: opt ptr 'CIn GraniteBuffer -> opt ptr 'CIn buffer [/attr/sentinel 0] U8 with [
         /mem/Read 'CIn
         /mem/Read 'C
     ].
@@ -937,15 +940,15 @@ public ssa_buffer_cstr = external "c"/"ssa_buffer_cstr"
         if sl.len == 0. null else /unsafe/eraseAction (/refl/bitCast (opt ptr 'CIn buffer [/attr/sentinel 0] U8) sl.ptr)
 
 ;;; Returns the logical byte length of `buf` (excluding the trailing NUL terminator).
-public ssa_buffer_len = external "c"/"ssa_buffer_len"
-    fun buf: opt ptr 'CIn SsaBuffer -> USize with [/mem/Read 'CIn].
+public granite_buffer_len = external "c"/"granite_buffer_len"
+    fun buf: opt ptr 'CIn GraniteBuffer -> USize with [/mem/Read 'CIn].
         raw = buf orelse return 0
         bp = castBuf raw
         bp.logical_len
 
-;;; Frees an `SsaBuffer*` returned by `ssa_module_format` or object compilation APIs.
-public ssa_buffer_free = external "c"/"ssa_buffer_free"
-    fun buf: opt ptr 'C SsaBuffer -> () with [/mem/ReadWrite 'C, /host/Interop].
+;;; Frees an `GraniteBuffer*` returned by `granite_module_format` or object compilation APIs.
+public granite_buffer_free = external "c"/"granite_buffer_free"
+    fun buf: opt ptr 'C GraniteBuffer -> () with [/mem/ReadWrite 'C, /host/Interop].
         when buf is val raw.
             bp = castBuf raw
             _ = runCAlloc. fun ().

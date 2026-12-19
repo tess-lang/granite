@@ -845,3 +845,75 @@ public Module = fun R: Region -> Type.
             s = USize d.relocs_start
             e = s + USize d.relocs_len
             (self.data_relocs.slice ())[s ..< e]
+
+        ;;; Moves function `shard_fid` out of `shard` into `self`, remapping `StrId`, `SymId`, and
+        ;;; `CallSigId` references in deterministic order so parallel shard merging matches sequential emission.
+        importFuncFromShard = fun
+            self: ptr $R2 Self
+            shard: ptr $Rsh Self
+            shard_fid: ids/FuncId
+        -> ids/FuncId with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite Rsh
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            fp = shard.funcs.getPtr (shard_fid.toUSize ()) catch unreachable
+            orig_sym = shard.symbols[fp.sym.toUSize ()]
+            dst_sym = self.declareSymbol (shard.getStr orig_sym.name) .func orig_sym.linkage false
+            dst_fid = ids/FuncId.fromUSize (self.funcs.len ())
+            (self.symbols.getPtr (dst_sym.toUSize ()) catch unreachable).def_id <- dst_fid.raw ()
+            fp.sym <- dst_sym
+
+            when fp.display_name.isValid ().
+                fp.display_name <- self.intern (shard.getStr fp.display_name)
+            slots = fp.slots.slice ()
+            si = local USize 0
+            while si < slots.len.
+                when slots[si].name.isValid ().
+                    slots[si].name <- self.intern (shard.getStr slots[si].name)
+                si <- si + 1
+            dvs = fp.debug_vars.slice ()
+            di = local USize 0
+            while di < dvs.len.
+                when dvs[di].name.isValid ().
+                    dvs[di].name <- self.intern (shard.getStr dvs[di].name)
+                di <- di + 1
+            rcs = fp.region_caps.slice ()
+            rci = local USize 0
+            while rci < rcs.len.
+                when rcs[rci].name.isValid ().
+                    rcs[rci].name <- self.intern (shard.getStr rcs[rci].name)
+                rci <- rci + 1
+
+            insts = fp.insts.slice ()
+            ii = local USize 0
+            while ii < insts.len.
+                ip = @insts[ii]
+                match ip.op.
+                    .sym_addr | .tls_addr => do
+                        s_old = shard.symbols[USize ip.aux_u32]
+                        ns = self.declareSymbol (shard.getStr s_old.name) s_old.kind .import s_old.is_tls
+                        ip.aux_u32 <- ns.raw ()
+                    .call => do
+                        s_old = shard.symbols[USize ip.aux_u32]
+                        ns = self.declareSymbol (shard.getStr s_old.name) s_old.kind .import s_old.is_tls
+                        ip.aux_u32 <- ns.raw ()
+                        when ip.aux_u64 > 0.
+                            old_cs = /instr/castWrap U32 (ip.aux_u64 - 1)
+                            cs_rec = shard.call_sigs[USize old_cs]
+                            new_cs = self.addCallSig (shard.callSigParams old_cs) cs_rec.ret
+                            ip.aux_u64 <- U64 new_cs + 1
+                    .call_indirect => when ip.aux_u64 > 0.
+                        old_cs = /instr/castWrap U32 (ip.aux_u64 - 1)
+                        cs_rec = shard.call_sigs[USize old_cs]
+                        new_cs = self.addCallSig (shard.callSigParams old_cs) cs_rec.ret
+                        ip.aux_u64 <- U64 new_cs + 1
+                    _ => ()
+                ii <- ii + 1
+
+            moved = fp.*
+            fp.* <- (Function R).init ids/SymId.invalid moved.call_conv
+            self.funcs.append moved
+            dst_fid

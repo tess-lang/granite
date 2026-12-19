@@ -1,4 +1,4 @@
-;;; Freestanding unit tests for `aarch64` (Linux AAPCS64 & macOS Darwin) code generation via `/isa/aarch64`,
+;;; Freestanding unit tests for `aarch64` (Linux AAPCS64 & macOS Darwin) code generation via `/mica/aarch64`,
 ;;; ELF64 `EM_AARCH64` object emission, and Mach-O 64 (`MH_OBJECT`) emission (`native` & `wasm32`).
 
 t = /testing

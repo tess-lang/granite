@@ -17,18 +17,6 @@ public FuncCfi = struct {
     .save_end_off: U32 = 4
 }
 
-private appendUleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: U64 -> ()
-    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        v = local v_in
-        while true.
-            b = /instr/castWrap U8 (v band 0x7F)
-            v <- v bshr 7
-            if v != 0.
-                out.append (b bor 0x80)
-            else
-                out.append b
-                break
-
 private appendAdvanceLoc = fun out: ptr $Ro (/mem/ArrayList $R U8), delta: U32 -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         when delta == 0. return
@@ -50,8 +38,8 @@ private appendCfaOffsetReg = fun out: ptr $Ro (/mem/ArrayList $R U8), dwarf_reg:
             out.append (0x80 bor dwarf_reg)
         else
             out.append 0x05
-            appendUleb128 out (U64 dwarf_reg)
-        appendUleb128 out factored_off
+            /bits/appendUleb128 out (U64 dwarf_reg)
+        /bits/appendUleb128 out factored_off
 
 ;;; Builds the `.eh_frame` section (one CIE + one FDE per function) inside `obj`.
 public emitEhFrame = fun
