@@ -2,7 +2,7 @@
 
 `granite` publishes a standalone C11/C++17-bindable compiler backend library (`libgranite.a` / `libgranite.so` / `libgranite.dylib` / `granite.lib`) paired with a compiler-generated header (`granite.h`).
 
-`granite.h` uses typed opaque handles (`GraniteModule*`, `GraniteBuilder*`, `GraniteBuffer*`), ABI-exact fixed-width `enum` typedefs (`GraniteArch`, `GraniteOs`, `GraniteType`, `GraniteOpcode`, `GraniteOptLevel`, ...), capability-derived `const` pointers, and `extern "C"` guards for clean inclusion from both C11 and C++17.
+`granite.h` uses short `gr_` / `Gr` / `GR_` prefixes with typed opaque handles (`GrModule*`, `GrBuilder*`, `GrBuffer*`), ABI-exact fixed-width `enum` typedefs (`GrArch`, `GrOs`, `GrType`, `GrOpcode`, `GrOptLevel`, ...), capability-derived `const` pointers, and `extern "C"` guards for clean inclusion from both C11 and C++17.
 
 ---
 
@@ -67,64 +67,64 @@ c++ -std=c++17 -Wall -Wextra -Werror \
 #include <string.h>
 
 int main(void) {
-    GraniteTarget tgt = granite_target_make(GRANITE_ARCH_X86_64, GRANITE_OS_LINUX, GRANITE_CODE_MODEL_SMALL);
-    GraniteCallConv cc = granite_target_default_cc(tgt);
+    GrTarget tgt = gr_target_make(GR_ARCH_X86_64, GR_OS_LINUX, GR_CODE_MODEL_SMALL);
+    GrCallConv cc = gr_target_default_cc(tgt);
 
-    GraniteModule* mod = granite_module_new(tgt);
+    GrModule* mod = gr_module_new(tgt);
     assert(mod != NULL);
 
-    uint32_t f0 = granite_module_add_func(mod, "sum_n", GRANITE_LINKAGE_EXPORT, cc);
-    GraniteBuilder* b = granite_builder_new(mod, f0);
+    uint32_t f0 = gr_module_add_func(mod, "sum_n", GR_LINKAGE_EXPORT, cc);
+    GrBuilder* b = gr_builder_new(mod, f0);
 
-    GraniteAbiParam p_i64 = { GRANITE_TYPE_I64, GRANITE_ABI_KIND_SCALAR, 0xFFFFFFFFu };
-    granite_builder_add_abi_param(b, p_i64);
-    granite_builder_set_abi_ret(b, p_i64);
+    GrAbiParam p_i64 = { GR_TYPE_I64, GR_ABI_KIND_SCALAR, 0xFFFFFFFFu };
+    gr_builder_add_abi_param(b, p_i64);
+    gr_builder_set_abi_ret(b, p_i64);
 
-    uint32_t entry = granite_builder_create_block(b);
-    uint32_t loop_hdr = granite_builder_create_block(b);
-    uint32_t loop_body = granite_builder_create_block(b);
-    uint32_t exit_blk = granite_builder_create_block(b);
+    uint32_t entry = gr_builder_create_block(b);
+    uint32_t loop_hdr = gr_builder_create_block(b);
+    uint32_t loop_body = gr_builder_create_block(b);
+    uint32_t exit_blk = gr_builder_create_block(b);
 
-    uint32_t n = granite_builder_add_block_param(b, entry, GRANITE_TYPE_I64);
-    uint32_t i_phi = granite_builder_add_block_param(b, loop_hdr, GRANITE_TYPE_I64);
-    uint32_t acc_phi = granite_builder_add_block_param(b, loop_hdr, GRANITE_TYPE_I64);
+    uint32_t n = gr_builder_add_block_param(b, entry, GR_TYPE_I64);
+    uint32_t i_phi = gr_builder_add_block_param(b, loop_hdr, GR_TYPE_I64);
+    uint32_t acc_phi = gr_builder_add_block_param(b, loop_hdr, GR_TYPE_I64);
 
-    granite_builder_switch_to(b, entry);
-    uint32_t zero = granite_build_iconst(b, GRANITE_TYPE_I64, 0);
+    gr_builder_switch_to(b, entry);
+    uint32_t zero = gr_build_iconst(b, GR_TYPE_I64, 0);
     uint32_t init_args[2] = { zero, zero };
-    granite_build_jmp(b, loop_hdr, init_args, 2);
+    gr_build_jmp(b, loop_hdr, init_args, 2);
 
-    granite_builder_switch_to(b, loop_hdr);
-    uint32_t cond = granite_build_icmp(b, GRANITE_ICMP_SLT, i_phi, n);
-    granite_build_br_if(b, cond, loop_body, NULL, 0, exit_blk, NULL, 0);
+    gr_builder_switch_to(b, loop_hdr);
+    uint32_t cond = gr_build_icmp(b, GR_ICMP_SLT, i_phi, n);
+    gr_build_br_if(b, cond, loop_body, NULL, 0, exit_blk, NULL, 0);
 
-    granite_builder_switch_to(b, loop_body);
-    uint32_t one = granite_build_iconst(b, GRANITE_TYPE_I64, 1);
-    uint32_t next_acc = granite_build_binary(b, GRANITE_OPCODE_ADD, GRANITE_TYPE_I64, acc_phi, i_phi);
-    uint32_t next_i = granite_build_binary(b, GRANITE_OPCODE_ADD, GRANITE_TYPE_I64, i_phi, one);
+    gr_builder_switch_to(b, loop_body);
+    uint32_t one = gr_build_iconst(b, GR_TYPE_I64, 1);
+    uint32_t next_acc = gr_build_binary(b, GR_OPCODE_ADD, GR_TYPE_I64, acc_phi, i_phi);
+    uint32_t next_i = gr_build_binary(b, GR_OPCODE_ADD, GR_TYPE_I64, i_phi, one);
     uint32_t back_args[2] = { next_i, next_acc };
-    granite_build_jmp(b, loop_hdr, back_args, 2);
+    gr_build_jmp(b, loop_hdr, back_args, 2);
 
-    granite_builder_switch_to(b, exit_blk);
-    granite_build_ret(b, true, acc_phi);
-    granite_builder_free(b);
+    gr_builder_switch_to(b, exit_blk);
+    gr_build_ret(b, true, acc_phi);
+    gr_builder_free(b);
 
-    GraniteVerifyResult vr = granite_module_verify(mod);
-    assert(vr.err == GRANITE_VERIFY_ERROR_OK);
+    GrVerifyResult vr = gr_module_verify(mod);
+    assert(vr.err == GR_VERIFY_ERROR_OK);
 
     /* Emit relocatable ELF64 object (.o) directly into memory */
-    GraniteBuffer* obj = granite_module_compile_object(mod, GRANITE_OPT_LEVEL_FULL);
+    GrBuffer* obj = gr_module_compile_object(mod, GR_OPT_LEVEL_FULL);
     assert(obj != NULL);
-    printf("Compiled ELF64 object: %zu bytes\n", (size_t)granite_buffer_len(obj));
+    printf("Compiled ELF64 object: %zu bytes\n", (size_t)gr_buffer_len(obj));
 
     /* Emit text disassembly for inspection */
-    GraniteBuffer* dis = granite_module_disasm(mod, GRANITE_OPT_LEVEL_FULL);
+    GrBuffer* dis = gr_module_disasm(mod, GR_OPT_LEVEL_FULL);
     assert(dis != NULL);
-    printf("%s\n", granite_buffer_cstr(dis));
+    printf("%s\n", gr_buffer_cstr(dis));
 
-    granite_buffer_free(dis);
-    granite_buffer_free(obj);
-    granite_module_free(mod);
+    gr_buffer_free(dis);
+    gr_buffer_free(obj);
+    gr_module_free(mod);
     return 0;
 }
 ```
@@ -133,22 +133,22 @@ int main(void) {
 
 ## 4. Target & Object Format Matrix
 
-Select any supported target via `granite_target_make(arch, os, code_model)`:
+Select any supported target via `gr_target_make(arch, os, code_model)`:
 
-| `GraniteArch` | `GraniteOs` | Default `GraniteCallConv` | Emitted Object Format |
+| `GrArch` | `GrOs` | Default `GrCallConv` | Emitted Object Format |
 |---|---|---|---|
-| `GRANITE_ARCH_X86_64` | `GRANITE_OS_LINUX` | `GRANITE_CALL_CONV_SYSV_X64` | ELF64 (`.o`) + `.eh_frame` |
-| `GRANITE_ARCH_X86_64` | `GRANITE_OS_MACOS` | `GRANITE_CALL_CONV_SYSV_X64` | Mach-O 64 (`.o`) |
-| `GRANITE_ARCH_X86_64` | `GRANITE_OS_WINDOWS` | `GRANITE_CALL_CONV_WIN64` | COFF/PE64 (`.obj`) + SEH `.pdata`/`.xdata` |
-| `GRANITE_ARCH_AARCH64` | `GRANITE_OS_LINUX` | `GRANITE_CALL_CONV_AAPCS64` | ELF64 (`.o`) + `.eh_frame` |
-| `GRANITE_ARCH_AARCH64` | `GRANITE_OS_MACOS` | `GRANITE_CALL_CONV_DARWIN_AAPCS64` | Mach-O 64 (`.o`) |
-| `GRANITE_ARCH_AARCH64` | `GRANITE_OS_WINDOWS` | `GRANITE_CALL_CONV_AAPCS64` | COFF/PE64 (`.obj`) |
+| `GR_ARCH_X86_64` | `GR_OS_LINUX` | `GR_CALL_CONV_SYSV_X64` | ELF64 (`.o`) + `.eh_frame` |
+| `GR_ARCH_X86_64` | `GR_OS_MACOS` | `GR_CALL_CONV_SYSV_X64` | Mach-O 64 (`.o`) |
+| `GR_ARCH_X86_64` | `GR_OS_WINDOWS` | `GR_CALL_CONV_WIN64` | COFF/PE64 (`.obj`) + SEH `.pdata`/`.xdata` |
+| `GR_ARCH_AARCH64` | `GR_OS_LINUX` | `GR_CALL_CONV_AAPCS64` | ELF64 (`.o`) + `.eh_frame` |
+| `GR_ARCH_AARCH64` | `GR_OS_MACOS` | `GR_CALL_CONV_DARWIN_AAPCS64` | Mach-O 64 (`.o`) |
+| `GR_ARCH_AARCH64` | `GR_OS_WINDOWS` | `GR_CALL_CONV_AAPCS64` | COFF/PE64 (`.obj`) |
 
 ---
 
 ## 5. Ownership & Thread Safety
 
-- Every `GraniteModule*`, `GraniteBuilder*`, and `GraniteBuffer*` owns its backing heap allocations and must be released with `granite_module_free`, `granite_builder_free`, and `granite_buffer_free`.
-- Free `GraniteBuilder*` before freeing its parent `GraniteModule*`.
-- `granite_buffer_cstr(buf)` always returns a NUL-terminated `const char*` valid until `granite_buffer_free(buf)`.
-- Independent `GraniteModule*` instances share zero mutable global state and can be built and compiled concurrently from multiple OS threads.
+- Every `GrModule*`, `GrBuilder*`, and `GrBuffer*` owns its backing heap allocations and must be released with `gr_module_free`, `gr_builder_free`, and `gr_buffer_free`.
+- Free `GrBuilder*` before freeing its parent `GrModule*`.
+- `gr_buffer_cstr(buf)` always returns a NUL-terminated `const char*` valid until `gr_buffer_free(buf)`.
+- Independent `GrModule*` instances share zero mutable global state and can be built and compiled concurrently from multiple OS threads.

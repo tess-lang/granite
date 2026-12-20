@@ -1,6 +1,6 @@
 # Using `granite` from Tess
 
-`granite` is a freestanding, pure-Tess `0.2` SSA compiler backend built on `/mica/*` (`x86_64` and `aarch64`). It provides a target-independent SSA IR with block parameters, CFG/dominator analysis, pruned-SSA `mem2reg`, constant folding, dominator-scoped GVN, dead block-parameter & instruction DCE, Braun-Hack two-phase SSA register allocation, direct machine-code lowering, and relocatable object emitters for **ELF64**, **Mach-O 64**, and **COFF/PE64** (with `.eh_frame` / SEH `.pdata`+`.xdata` unwind metadata and on-demand disassembly).
+`granite` is a freestanding, pure-Tess SSA compiler backend built on `/mica/*` (`x86_64` and `aarch64`). It provides a target-independent SSA IR with block parameters, CFG/dominator analysis, pruned-SSA `mem2reg`, constant folding, dominator-scoped GVN, dead block-parameter & instruction DCE, Braun-Hack two-phase SSA register allocation, direct machine-code lowering, and relocatable object emitters for **ELF64**, **Mach-O 64**, and **COFF/PE64** (with `.eh_frame` / SEH `.pdata`+`.xdata` unwind metadata and on-demand disassembly).
 
 Because the entire compiler core allocates exclusively in caller-provided regions `R` and performs zero OS/libc calls, it compiles and runs identically on both `native` and `wasm32` targets.
 

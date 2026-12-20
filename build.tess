@@ -128,12 +128,12 @@ private checkHeaderClean = fun
     defer when data.len > 0. /mem/free data
     when /str/contains data "tess_t".
         /ctrl/fail 'HeaderHygiene "generated granite.h leaked internal tess_t typedef"
-    unless /str/contains data "granite_module_new".
+    unless /str/contains data "gr_module_new".
         /ctrl/fail 'HeaderHygiene "generated granite.h missing expected public API symbols"
-    unless /str/contains data "typedef struct GraniteModule GraniteModule;".
-        /ctrl/fail 'HeaderHygiene "generated granite.h missing distinct opaque GraniteModule handle"
-    unless /str/contains data "const GraniteModule*".
-        /ctrl/fail 'HeaderHygiene "generated granite.h missing capability-driven const GraniteModule* parameter"
+    unless /str/contains data "typedef struct GrModule GrModule;".
+        /ctrl/fail 'HeaderHygiene "generated granite.h missing distinct opaque GrModule handle"
+    unless /str/contains data "const GrModule*".
+        /ctrl/fail 'HeaderHygiene "generated granite.h missing capability-driven const GrModule* parameter"
 
 private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
     ctx.log "Verifying generated granite.h and linking C11/C++17 consumer against libgranite"
@@ -225,7 +225,7 @@ private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBui
         defer cpp_chk.deinit ()
         cpp_obj = local ctx.outPath "bin/cpp_header_chk.o"
         defer cpp_obj.deinit ()
-        /fs/writeBytes R (cpp_chk.slice ()) "#include \"granite.h\"\nstatic_assert(sizeof(GraniteType) == 1, \"GraniteType width\");\nstatic_assert(sizeof(GraniteOpcode) == 1, \"GraniteOpcode width\");\nstatic_assert(sizeof(GraniteVerifyError) == 1, \"GraniteVerifyError width\");\nconst char* chk_granite(const GraniteModule* m, const GraniteBuffer* b) {\n    (void)m;\n    return b ? granite_buffer_cstr(b) : granite_version();\n}\n"
+        /fs/writeBytes R (cpp_chk.slice ()) "#include \"granite.h\"\nstatic_assert(sizeof(GrType) == 1, \"GrType width\");\nstatic_assert(sizeof(GrOpcode) == 1, \"GrOpcode width\");\nstatic_assert(sizeof(GrVerifyError) == 1, \"GrVerifyError width\");\nconst char* chk_granite(const GrModule* m, const GrBuffer* b) {\n    (void)m;\n    return b ? gr_buffer_cstr(b) : gr_version();\n}\n"
         ccx = local (/process/Command R).init cxx
         defer ccx.deinit ()
         ccx.arg "-std=c++17"
