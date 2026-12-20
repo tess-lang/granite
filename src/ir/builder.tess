@@ -313,6 +313,32 @@ public FuncBuilder = fun R: Region -> Type.
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.emit m/Inst{ .op = .unreachable, .ty = .void_ty }
 
+        frameAddr = fun self: ptr $R2 Self -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .frame_addr, .ty = .ptr }
+                (self.fn_ptr.getInst iid).res0
+
+        returnAddr = fun self: ptr $R2 Self -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .return_addr, .ty = .ptr }
+                (self.fn_ptr.getInst iid).res0
+
+        inlineAsm = fun
+            self: ptr $R2 Self
+            ret_ty: tgt/Type
+            asm_idx: U32
+            in_args: ptr $Ra slice ids/ValueId
+        -> ids/ValueId with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+            start = self.fn_ptr.pushArgs in_args
+            iid = self.emit m/Inst{
+                .op = .inline_asm
+                .ty = ret_ty
+                .args_start = start
+                .args_len = /instr/castWrap U32 in_args.len
+                .aux_u32 = asm_idx
+            }
+            (self.fn_ptr.getInst iid).res0
+
         dbgValue = fun self: ptr $R2 Self, var_id: ids/VarId, val_v: ids/ValueId -> ids/InstId
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.emit m/Inst{ .op = .dbg_value, .ty = .void_ty, .a = val_v, .aux_u32 = var_id.raw () }

@@ -112,6 +112,49 @@ public JumpTable = struct {
     .targets_len: U32 = 0
 }
 
+;;; Operand binding kind inside an `InlineAsmDesc`.
+public AsmOpKind = enum [/attr/backing U8] {
+    .in_gpr = 0
+    .in_fpr = 1
+    .out_gpr = 2
+    .out_fpr = 3
+    .in_fixed_gpr = 4
+    .out_fixed_gpr = 5
+    .in_fixed_fpr = 6
+    .out_fixed_fpr = 7
+}
+
+;;; Single operand binding for an `.inline_asm` instruction.
+public AsmOperand = struct {
+    .name_start: U32 = 0
+    .name_len: U32 = 0
+    .kind: AsmOpKind = .in_gpr
+    .fixed_reg: U8 = 0
+    .arg_index: U16 = 0
+    .ty: tgt/Type = .i64
+}
+
+;;; Named symbol binding for `{sym}` placeholders inside an `.inline_asm` template.
+public AsmSymRef = struct {
+    .name_start: U32 = 0
+    .name_len: U32 = 0
+    .sym: ids/SymId = ids/SymId.invalid
+}
+
+;;; Descriptor stored in `Function.inline_asms` for an `.inline_asm` instruction.
+public InlineAsmDesc = struct {
+    .template_start: U32 = 0
+    .template_len: U32 = 0
+    .ops_start: U32 = 0
+    .ops_len: U32 = 0
+    .syms_start: U32 = 0
+    .syms_len: U32 = 0
+    .clobber_gpr_mask: U64 = 0
+    .clobber_fpr_mask: U64 = 0
+    .clobbers_mem: Bool = false
+    .is_volatile: Bool = true
+}
+
 ;;; Flat SSA instruction node stored in `Function.insts` with intrusive per-block links.
 public Inst = struct {
     .op: op/Opcode = .unreachable
@@ -159,6 +202,8 @@ public Function = fun R: Region -> Type.
         .abi_params: /mem/ArrayList R tgt/AbiParam = (/mem/ArrayList R tgt/AbiParam).empty
         .abi_ret: tgt/AbiParam = tgt/AbiParam{}
         .is_varargs: Bool = false
+        .is_naked: Bool = false
+        .cfi_undef_ra: Bool = false
 
         .blocks: /mem/ArrayList R (Block R) = (/mem/ArrayList R (Block R)).empty
         .insts: /mem/ArrayList R Inst = (/mem/ArrayList R Inst).empty
@@ -167,6 +212,10 @@ public Function = fun R: Region -> Type.
         .slots: /mem/ArrayList R StackSlot = (/mem/ArrayList R StackSlot).empty
         .jump_tables: /mem/ArrayList R JumpTable = (/mem/ArrayList R JumpTable).empty
         .jt_targets: /mem/ArrayList R ids/BlockId = (/mem/ArrayList R ids/BlockId).empty
+        .inline_asms: /mem/ArrayList R InlineAsmDesc = (/mem/ArrayList R InlineAsmDesc).empty
+        .asm_ops: /mem/ArrayList R AsmOperand = (/mem/ArrayList R AsmOperand).empty
+        .asm_syms: /mem/ArrayList R AsmSymRef = (/mem/ArrayList R AsmSymRef).empty
+        .asm_template_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
         .debug_vars: /mem/ArrayList R DebugVar = (/mem/ArrayList R DebugVar).empty
         .display_name: ids/StrId = ids/StrId.invalid
         .decl_loc: op/SourceLoc = op/SourceLoc{}
@@ -197,6 +246,10 @@ public Function = fun R: Region -> Type.
             self.slots.deinit ()
             self.jump_tables.deinit ()
             self.jt_targets.deinit ()
+            self.inline_asms.deinit ()
+            self.asm_ops.deinit ()
+            self.asm_syms.deinit ()
+            self.asm_template_bytes.deinit ()
             self.debug_vars.deinit ()
             self.region_caps.deinit ()
 
@@ -252,6 +305,74 @@ public Function = fun R: Region -> Type.
             s = USize jt.targets_start
             e = s + USize jt.targets_len
             (self.jt_targets.slice ())[s ..< e]
+
+        addInlineAsm = fun
+            self: ptr $R2 Self
+            template: ptr $Rt slice U8
+            ops: ptr $Rop slice AsmOperand
+            syms: ptr $Rsy slice AsmSymRef
+            clobber_gpr_mask: U64
+            clobber_fpr_mask: U64
+            clobbers_mem: Bool
+            is_volatile: Bool
+        -> U32 with [
+            /mem/Read Rt
+            /mem/Read Rop
+            /mem/Read Rsy
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            t_start = /instr/castWrap U32 (self.asm_template_bytes.len ())
+            self.asm_template_bytes.appendSlice template
+            o_start = /instr/castWrap U32 (self.asm_ops.len ())
+            self.asm_ops.appendSlice ops
+            s_start = /instr/castWrap U32 (self.asm_syms.len ())
+            self.asm_syms.appendSlice syms
+            idx = /instr/castWrap U32 (self.inline_asms.len ())
+            self.inline_asms.append InlineAsmDesc{
+                .template_start = t_start
+                .template_len = /instr/castWrap U32 template.len
+                .ops_start = o_start
+                .ops_len = /instr/castWrap U32 ops.len
+                .syms_start = s_start
+                .syms_len = /instr/castWrap U32 syms.len
+                .clobber_gpr_mask = clobber_gpr_mask
+                .clobber_fpr_mask = clobber_fpr_mask
+                .clobbers_mem = clobbers_mem
+                .is_volatile = is_volatile
+            }
+            idx
+
+        pushAsmName = fun self: ptr $R2 Self, name: ptr $Rn slice U8 -> struct { .start: U32, .len: U32 }
+            with [/mem/Read Rn, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                s = /instr/castWrap U32 (self.asm_template_bytes.len ())
+                self.asm_template_bytes.appendSlice name
+                { .start = s, .len = /instr/castWrap U32 name.len }
+
+        asmBytes = fun self: ptr $R2 Self, start: U32, len: U32 -> ptr R slice U8 with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            s = USize start
+            (self.asm_template_bytes.slice ())[s ..< s + USize len]
+
+        asmOperands = fun self: ptr $R2 Self, asm_idx: U32 -> ptr R slice AsmOperand with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            d = self.inline_asms[USize asm_idx]
+            s = USize d.ops_start
+            (self.asm_ops.slice ())[s ..< s + USize d.ops_len]
+
+        asmSyms = fun self: ptr $R2 Self, asm_idx: U32 -> ptr R slice AsmSymRef with [
+            /mem/Read R2
+            /mem/Read R
+        ].
+            d = self.inline_asms[USize asm_idx]
+            s = USize d.syms_start
+            (self.asm_syms.slice ())[s ..< s + USize d.syms_len]
 
         createBlock = fun self: ptr $R2 Self -> ids/BlockId with [
             /mem/ReadWrite R2
@@ -506,11 +627,13 @@ public DataObject = struct {
     .relocs_len: U32 = 0
 }
 
-;;; Call-site ABI signature descriptor for aggregate `.by_val` parameters and returns.
+;;; Call-site ABI signature descriptor for aggregate `.by_val` parameters, returns, and variadic calls.
 public CallSig = struct {
     .params_start: U32 = 0
     .params_len: U32 = 0
     .ret: tgt/AbiParam = tgt/AbiParam{}
+    ;;; Number of fixed (non-variadic) parameters (`0xFFFFFFFF` = non-variadic).
+    .fixed_params: U32 = 0xFFFFFFFF
 }
 
 ;;; Top-level SSA compilation unit owning symbols, functions, data, aggregate layouts, and source files.
@@ -731,6 +854,19 @@ public Module = fun R: Region -> Type.
                 }
                 sid
 
+        addVariadicCallSig = fun self: ptr $R2 Self, params: ptr $Rp slice tgt/AbiParam, ret: tgt/AbiParam, fixed_params: U32 -> U32
+            with [/mem/Read Rp, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                start = /instr/castWrap U32 (self.call_sig_params.len ())
+                self.call_sig_params.appendSlice params
+                sid = /instr/castWrap U32 (self.call_sigs.len ())
+                self.call_sigs.append CallSig{
+                    .params_start = start
+                    .params_len = /instr/castWrap U32 params.len
+                    .ret = ret
+                    .fixed_params = fixed_params
+                }
+                sid
+
         callSigParams = fun self: ptr $R2 Self, sig_id: U32 -> ptr R slice tgt/AbiParam with [
             /mem/Read R2
             /mem/Read R
@@ -828,6 +964,22 @@ public Module = fun R: Region -> Type.
             (self.data.getPtr (did.toUSize ()) catch unreachable).section_name <- sec_id
             did
 
+        ;;; Registers a startup constructor entry (`init_array` / `__mod_init_func` / `.CRT$XCU`) pointing to `fn_sym`.
+        addInitArrayEntry = fun
+            self: ptr $R2 Self
+            name: ptr $Rn slice U8
+            fn_sym: ids/SymId
+        -> ids/DataId with [
+            /mem/Read Rn
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            z8 = local [U8 0] ** 8
+            rels = local [DataReloc{ .offset = 0, .target = fn_sym, .addend = 0, .kind = .abs64 }]
+            self.addDataBytes name .internal .init_array 8 (@z8)[0 ..< 8] (@rels)[0 ..< 1]
+
         dataBytes = fun self: ptr $R2 Self, did: ids/DataId -> ptr R slice U8 with [
             /mem/Read R2
             /mem/Read R
@@ -903,15 +1055,22 @@ public Module = fun R: Region -> Type.
                         when ip.aux_u64 > 0.
                             old_cs = /instr/castWrap U32 (ip.aux_u64 - 1)
                             cs_rec = shard.call_sigs[USize old_cs]
-                            new_cs = self.addCallSig (shard.callSigParams old_cs) cs_rec.ret
+                            new_cs = self.addVariadicCallSig (shard.callSigParams old_cs) cs_rec.ret cs_rec.fixed_params
                             ip.aux_u64 <- U64 new_cs + 1
                     .call_indirect => when ip.aux_u64 > 0.
                         old_cs = /instr/castWrap U32 (ip.aux_u64 - 1)
                         cs_rec = shard.call_sigs[USize old_cs]
-                        new_cs = self.addCallSig (shard.callSigParams old_cs) cs_rec.ret
+                        new_cs = self.addVariadicCallSig (shard.callSigParams old_cs) cs_rec.ret cs_rec.fixed_params
                         ip.aux_u64 <- U64 new_cs + 1
                     _ => ()
                 ii <- ii + 1
+
+            asyms = fp.asm_syms.slice ()
+            asi = local USize 0
+            while asi < asyms.len.
+                s_old = shard.symbols[asyms[asi].sym.toUSize ()]
+                asyms[asi].sym <- self.declareSymbol (shard.getStr s_old.name) s_old.kind .import s_old.is_tls
+                asi <- asi + 1
 
             moved = fp.*
             fp.* <- (Function R).init ids/SymId.invalid moved.call_conv

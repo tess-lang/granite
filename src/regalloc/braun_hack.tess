@@ -39,8 +39,8 @@ private pickLowestBit = fun mask: U64 -> U8.
 private regBit = fun r: U8 -> U64.
     U64 1 bshl U64 r
 
-private isCallOp = fun opc: op/Opcode -> Bool.
-    opc == .call or opc == .call_indirect
+private isCallOp = fun opc: op/Opcode, cfg: vr/RegBankConfig -> Bool.
+    opc == .call or opc == .call_indirect or opc == .inline_asm or (cfg.tls_is_call and opc == .tls_addr)
 
 private isTwoAddrOp = fun opc: op/Opcode -> Bool.
     match opc.
@@ -543,7 +543,7 @@ private colorDomTree = fun
             res0_dead = local false
             when ix.res0.isValid ().
                 r0idx = ix.res0.toUSize ()
-                h0 = if isCallOp ix.op.
+                h0 = if isCallOp ix.op ctx.cfg.
                     if vr/regClassForType ix.ty == .fpr. ctx.cfg.fpr_ret_reg else ctx.cfg.gpr_ret_reg
                 else
                     two_addr_hint
@@ -989,13 +989,23 @@ public allocateWithCfg = fun
                             if vr/regClassForType f.values[r1].ty == .gpr. cur_gpr <- cur_gpr - 1
                             else cur_fpr <- cur_fpr - 1
 
-                ;; Every value still in `active` crosses this call.
-                when isCallOp ix.op.
+                ;; Every value still in `active` crosses this call (or inline asm / macOS TLV thunk).
+                when isCallOp ix.op ctx.cfg.
                     asl = active.slice ()
                     ai_c = local USize 0
                     while ai_c < asl.len.
                         cc_sl[asl[ai_c]] <- true
                         ai_c <- ai_c + 1
+                    ;; If an `.inline_asm` clobbers any callee-saved register, conservatively spill live
+                    ;; values in that bank across the asm block so they cannot reside in a clobbered reg.
+                    when ix.op == .inline_asm and USize ix.aux_u32 < f.inline_asms.len ().
+                        adesc = f.inline_asms[USize ix.aux_u32]
+                        when adesc.clobber_gpr_mask band ctx.cfg.gpr_callee_mask != 0.
+                            while cur_gpr > 0.
+                                unless evictOne f .gpr cur_gen live_out_dist sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl. break
+                        when adesc.clobber_fpr_mask band ctx.cfg.fpr_callee_mask != 0.
+                            while cur_fpr > 0.
+                                unless evictOne f .fpr cur_gen live_out_dist sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl. break
                     while cur_gpr > k_gpr_callee.
                         unless evictOne f .gpr cur_gen live_out_dist sp_sl @active @cur_gpr @cur_fpr np_sl ng_sl. break
                     while cur_fpr > k_fpr_callee.

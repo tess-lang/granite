@@ -342,6 +342,17 @@ public verifyFuncWithCfg = fun
                     .
                         return failRes .type_mismatch fid bid cur "atomic_cas expects (ptr, T, T) -> T"
                 .fence | .trap | .unreachable => ()
+                .frame_addr | .return_addr => do
+                    unless ix.ty == .ptr.
+                        return failRes .type_mismatch fid bid cur "frame_addr/return_addr must produce ptr"
+                .inline_asm => do
+                    when USize ix.aux_u32 >= f.inline_asms.len ().
+                        return failRes .invalid_value_ref fid bid cur "inline_asm references out-of-range InlineAsmDesc"
+                    args = f.instArgs ix
+                    ai = local USize 0
+                    while ai < args.len.
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
+                        ai <- ai + 1
                 .call => do
                     when USize ix.aux_u32 >= mod.symbols.len ().
                         return failRes .invalid_symbol fid bid cur "call references out-of-range SymId"

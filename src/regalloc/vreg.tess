@@ -77,6 +77,8 @@ public RegBankConfig = struct {
     .arg_fpr_regs: array 8 U8 = [U8 0xFF] ** 8
     ;;; True on two-address ISAs (`x86_64`) where `res0` benefits from coalescing with `ix.a`.
     .two_address_alu: Bool = false
+    ;;; True on macOS where `tls_addr` invokes the dynamic loader TLV thunk (`_tlv_get_addr`).
+    .tls_is_call: Bool = false
 }
 
 ;;; Counts the number of set bits in `mask`.

@@ -11,6 +11,7 @@ private SHT_SYMTAB : U32 = 2
 private SHT_STRTAB : U32 = 3
 private SHT_RELA : U32 = 4
 private SHT_NOBITS : U32 = 8
+private SHT_INIT_ARRAY : U32 = 14
 
 private SHF_WRITE : U64 = 0x1
 private SHF_ALLOC : U64 = 0x2
@@ -31,13 +32,14 @@ private STT_TLS : U8 = 6
 private elfSecType = fun kind: sec/SectionKind -> U32.
     match kind.
         .bss | .tbss => SHT_NOBITS
+        .init_array => SHT_INIT_ARRAY
         _ => SHT_PROGBITS
 
 private elfSecFlags = fun kind: sec/SectionKind -> U64.
     match kind.
         .text => SHF_ALLOC bor SHF_EXECINSTR
         .rodata | .eh_frame | .custom_ro => SHF_ALLOC
-        .data | .bss | .custom_rw => SHF_ALLOC bor SHF_WRITE
+        .data | .bss | .custom_rw | .init_array => SHF_ALLOC bor SHF_WRITE
         .tdata | .tbss => SHF_ALLOC bor SHF_WRITE bor SHF_TLS
         .debug => 0
         _ => SHF_ALLOC

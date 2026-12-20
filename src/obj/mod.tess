@@ -9,3 +9,4 @@ public codeview = ~/obj/codeview
 public elf = ~/obj/elf
 public macho = ~/obj/macho
 public coff = ~/obj/coff
+public archive = ~/obj/archive

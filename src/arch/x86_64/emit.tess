@@ -54,6 +54,7 @@ private EmitCtx = fun R: Region -> Type.
         .rodata_sec_idx: U32 = 0
         .is_pic: Bool = false
         .is_win64: Bool = false
+        .is_darwin: Bool = false
         .scr_fpr0: U8 = 14
         .scr_fpr1: U8 = 15
         .tls_index_sym: U32 = 0xFFFFFFFF
@@ -482,6 +483,19 @@ private emitTlsAddrTo = fun
             .addend = 0
             .kind = .coff_secrel
         }
+    else if ectx.is_darwin.
+        ;; macOS Mach-O TLV: `mov rdi, qword ptr [rip + sym@TLVP] ; call qword ptr [rdi]` -> result in `rax`.
+        emitX86 text (x86/Instruction.binary .mov (rOp .rdi) (mOp (x86/Mem.ripRel .qword 0)))
+        tlv_end = text.bytes.len ()
+        text.relocs.append sec/ObjReloc{
+            .offset = U64 (tlv_end - 4)
+            .sym_idx = obj_sym
+            .addend = -4
+            .kind = .macho_x64_tlv
+        }
+        emitX86 text (x86/Instruction.unary .call (mOp (x86/Mem.baseDisp .qword .rdi 0)))
+        when dst_idx != 0.
+            emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr64 dst_idx)) (rOp .rax))
     else
         ;; `mov dst, qword ptr fs:[0]` reads the x86_64 Linux TLS thread pointer (`%fs:0`).
         fs0 = x86/Mem{ .seg = .fs, .disp = 0, .size = .qword }
@@ -1665,7 +1679,229 @@ private emitMemAtomicInst = fun
             mo : op/MemOrder = /unsafe/eraseAction (/refl/bitCast op/MemOrder (/instr/castWrap U8 ix.aux_u32))
             when mo == .seq_cst or mo == .acq_rel.
                 emitX86 text (x86/Instruction.zero .mfence)
+        .frame_addr => do
+            dst = dstGprOrScratch alloc ix.res0
+            emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr64 dst)) (rOp .rbp))
+            storeGprFrom text ectx alloc dst ix.res0
+        .return_addr => do
+            dst = dstGprOrScratch alloc ix.res0
+            emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr64 dst)) (mOp (x86/Mem.baseDisp .qword .rbp 8)))
+            storeGprFrom text ectx alloc dst ix.res0
+        .inline_asm => emitInlineAsmX64 R text ectx sym_to_obj alloc f ix
         _ => ()
+
+private pickFreeAsmRegX64 = fun used_mask: U64, is_fpr: Bool -> U8.
+    if is_fpr.
+        r = local U8 0
+        while r < 14.
+            when used_mask band (U64 1 bshl U64 r) == 0. return r
+            r <- r + 1
+        0
+    else
+        ;; Prefer caller-saved GPRs (`rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11`).
+        cands = local (array 9 U8) [0, 1, 2, 6, 7, 8, 9, 10, 11]
+        i = local USize 0
+        while i < 9.
+            r = cands[i]
+            when used_mask band (U64 1 bshl U64 r) == 0. return r
+            i <- i + 1
+        0
+
+private substituteAsmTemplateX64 = fun
+    R: Region
+    f: ptr $Rf (m/Function $Rm)
+    tmpl: ptr $Rt slice U8
+    ops: ptr $Rop slice m/AsmOperand
+    assigned_regs: ptr $Rar slice U8
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/Read Rt
+    /mem/Read Rop
+    /mem/Read Rar
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    i = local USize 0
+    while i < tmpl.len.
+        if tmpl[i] == '{'.
+            j = local i + 1
+            while j < tmpl.len and tmpl[j] != '}'. j <- j + 1
+            if j < tmpl.len.
+                ph = tmpl[i + 1 ..< j]
+                matched = local false
+                k = local USize 0
+                while k < ops.len.
+                    onm = f.asmBytes ops[k].name_start ops[k].name_len
+                    when /str/eql ph onm.
+                        is_fp = ops[k].kind == .in_fpr or ops[k].kind == .out_fpr or ops[k].kind == .in_fixed_fpr or ops[k].kind == .out_fixed_fpr
+                        r_enum = if is_fp. abi/xmmReg assigned_regs[k] else abi/gprForType assigned_regs[k] ops[k].ty
+                        out.appendSlice (x86/regName r_enum)
+                        matched <- true
+                        break
+                    k <- k + 1
+                unless matched.
+                    out.appendSlice tmpl[i ..< j + 1]
+                i <- j + 1
+            else
+                out.append tmpl[i]
+                i <- i + 1
+        else
+            out.append tmpl[i]
+            i <- i + 1
+
+private emitAssembledBlockX64 = fun
+    R: Region
+    text: ptr $Rt (sec/ObjSection R)
+    sym_to_obj: ptr $Rsym slice U32
+    f: ptr $Rf (m/Function $Rm)
+    asm_idx: U32
+    src: ptr $Rs slice U8
+-> () with [
+    /mem/Read Rsym
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/Read Rs
+    /mem/ReadWrite Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    base_off = text.bytes.len ()
+    ares = local x86/parse/assembleBlock R src
+    defer ares.deinit ()
+    unless ares.ok.
+        /ctrl/fail 'GraniteInlineAsm ares.err_msg
+    text.bytes.appendSlice (ares.bytes.slice ())
+    asyms = f.asmSyms asm_idx
+    fxs = ares.fixups.slice ()
+    fi = local USize 0
+    while fi < fxs.len.
+        fx = fxs[fi]
+        snm = src[USize fx.sym_start ..< USize fx.sym_start + USize fx.sym_len]
+        found_sym = local (opt U32) null
+        si = local USize 0
+        while si < asyms.len.
+            anm = f.asmBytes asyms[si].name_start asyms[si].name_len
+            when /str/eql snm anm.
+                found_sym <- sym_to_obj[asyms[si].sym.toUSize ()]
+                break
+            si <- si + 1
+        osym = found_sym orelse /ctrl/fail 'GraniteInlineAsm "unbound symbol placeholder in x86_64 inline assembly"
+        rkind : sec/ObjRelocKind = match fx.kind.
+            .rel32_call | .rel32_jmp => .plt32
+            .rip_rel32 => .pc32
+        text.relocs.append sec/ObjReloc{
+            .offset = U64 (base_off + USize fx.offset)
+            .sym_idx = osym
+            .addend = I64 fx.addend
+            .kind = rkind
+        }
+        fi <- fi + 1
+
+private emitInlineAsmX64 = fun
+    R: Region
+    text: ptr $Rt (sec/ObjSection R)
+    ectx: ptr $Re (EmitCtx R)
+    sym_to_obj: ptr $Rsym slice U32
+    alloc: ptr $Ra (vr/AllocResult R)
+    f: ptr $Rf (m/Function $Rm)
+    ix: m/Inst
+-> () with [
+    /mem/Read Rsym
+    /mem/Read Ra
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/Read Re
+    /mem/ReadWrite Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    asm_idx = ix.aux_u32
+    desc = f.inline_asms[USize asm_idx]
+    ops = f.asmOperands asm_idx
+    args = f.instArgs ix
+
+    used_gpr = local desc.clobber_gpr_mask
+    used_fpr = local desc.clobber_fpr_mask
+    assigned = local (/mem/ArrayList R U8).empty
+    defer assigned.deinit ()
+    assigned.ensureCapacity ops.len
+
+    ;; Pass 1: reserve all fixed registers first.
+    i0 = local USize 0
+    while i0 < ops.len.
+        op_i = ops[i0]
+        match op_i.kind.
+            .in_fixed_gpr | .out_fixed_gpr => do
+                used_gpr <- used_gpr bor (U64 1 bshl U64 op_i.fixed_reg)
+                assigned.append op_i.fixed_reg
+            .in_fixed_fpr | .out_fixed_fpr => do
+                used_fpr <- used_fpr bor (U64 1 bshl U64 op_i.fixed_reg)
+                assigned.append op_i.fixed_reg
+            _ => assigned.append 0xFF
+        i0 <- i0 + 1
+
+    ;; Pass 2: assign non-fixed `.reg` / `.freg` operands and build input parallel moves.
+    in_moves = local (/mem/ArrayList R vr/ParallelMove).empty
+    defer in_moves.deinit ()
+    out_reg = local U8 0xFF
+    out_is_fpr = local false
+    as_sl = assigned.slice ()
+    i1 = local USize 0
+    while i1 < ops.len.
+        op_i = ops[i1]
+        match op_i.kind.
+            .in_gpr => do
+                r = pickFreeAsmRegX64 used_gpr false
+                used_gpr <- used_gpr bor (U64 1 bshl U64 r)
+                as_sl[i1] <- r
+                in_moves.append vr/ParallelMove{ .ty = op_i.ty, .src = alloc.locOf args[USize op_i.arg_index], .dst = vr/locReg .gpr r }
+            .in_fpr => do
+                r = pickFreeAsmRegX64 used_fpr true
+                used_fpr <- used_fpr bor (U64 1 bshl U64 r)
+                as_sl[i1] <- r
+                in_moves.append vr/ParallelMove{ .ty = op_i.ty, .src = alloc.locOf args[USize op_i.arg_index], .dst = vr/locReg .fpr r }
+            .in_fixed_gpr => in_moves.append vr/ParallelMove{ .ty = op_i.ty, .src = alloc.locOf args[USize op_i.arg_index], .dst = vr/locReg .gpr op_i.fixed_reg }
+            .in_fixed_fpr => in_moves.append vr/ParallelMove{ .ty = op_i.ty, .src = alloc.locOf args[USize op_i.arg_index], .dst = vr/locReg .fpr op_i.fixed_reg }
+            .out_gpr => do
+                r = pickFreeAsmRegX64 used_gpr false
+                used_gpr <- used_gpr bor (U64 1 bshl U64 r)
+                as_sl[i1] <- r
+                out_reg <- r
+                out_is_fpr <- false
+            .out_fpr => do
+                r = pickFreeAsmRegX64 used_fpr true
+                used_fpr <- used_fpr bor (U64 1 bshl U64 r)
+                as_sl[i1] <- r
+                out_reg <- r
+                out_is_fpr <- true
+            .out_fixed_gpr => do
+                out_reg <- op_i.fixed_reg
+                out_is_fpr <- false
+            .out_fixed_fpr => do
+                out_reg <- op_i.fixed_reg
+                out_is_fpr <- true
+        i1 <- i1 + 1
+
+    when in_moves.len () > 0.
+        emitParallelMoves R text ectx (in_moves.slice ())
+
+    tmpl = f.asmBytes desc.template_start desc.template_len
+    expanded = local (/mem/ArrayList R U8).empty
+    defer expanded.deinit ()
+    substituteAsmTemplateX64 R f tmpl ops as_sl @expanded
+    emitAssembledBlockX64 R text sym_to_obj f asm_idx (expanded.slice ())
+
+    when ix.res0.isValid () and out_reg != 0xFF.
+        if out_is_fpr.
+            storeFprFrom text ectx alloc out_reg ix.res0 ix.ty
+        else
+            storeGprFrom text ectx alloc out_reg ix.res0
 
 private emitCtrlMetaInst = fun
     R: Region
@@ -1893,7 +2129,7 @@ private emitInstruction = fun
         emitIntBitInst text ectx alloc ix
     else if op_code <= 55.
         emitFloatConvInst text ectx alloc f ix
-    else if op_code <= 67.
+    else if op_code <= 67 or op_code >= 79.
         emitMemAtomicInst R text ectx sym_to_obj alloc mod f ix
     else
         emitCtrlMetaInst R text ectx sym_to_obj alloc mod f bid next_blk_opt ix
@@ -1932,6 +2168,7 @@ public prepareIntoObj = fun
     out_rodata_idx.* <- rodata_idx
     is_pic = tgt/isPic mod.target
     is_win64 = mod.target.os == .windows
+    is_darwin = mod.target.os == .macos
     is_coff = tgt/objFormat mod.target == .coff
 
     ;; Register all module symbols in `obj.syms` and build `SymId -> ObjSym` map.
@@ -1950,6 +2187,9 @@ public prepareIntoObj = fun
     when is_win64 and has_tls.
         tls_index_sym <- obj.getOrAddSym "_tls_index" .data .import false
     out_tls_index_sym.* <- tls_index_sym
+    tlv_bootstrap_sym = local U32 0xFFFFFFFF
+    when is_darwin and has_tls.
+        tlv_bootstrap_sym <- obj.getOrAddSym "_tlv_bootstrap" .func .import false
 
     ;; Emit static data objects (`.rodata`, `.data`, `.bss`, `.tdata`, `.tbss`, custom sections).
     ds = mod.data.slice ()
@@ -1971,31 +2211,57 @@ public prepareIntoObj = fun
             .bss => obj.getOrCreateSection ".bss" .bss d.align
             .tdata => obj.getOrCreateSection ".tdata" .tdata d.align
             .tbss => obj.getOrCreateSection ".tbss" .tbss d.align
+            .init_array => obj.getOrCreateSection ".init_array" .init_array 8
             .custom => if d.section_name.isValid ().
                 obj.getOrCreateSection (mod.getStr d.section_name) .custom_ro d.align
             else
                 rodata_idx
-        sp = obj.getSectionPtr sec_idx
-        off = sp.alignTo d.align 0
         oid = sym_to_obj[d.sym.toUSize ()]
-        if d.kind == .bss or d.kind == .tbss.
-            sp.zero_len <- sp.zero_len + d.zero_len
-            obj.defineSym oid sec_idx off d.zero_len
+        if is_darwin and (d.kind == .tdata or d.kind == .tbss).
+            ;; macOS native TLV: place storage in `__thread_data`/`__thread_bss` under `<name>$tlv$init`
+            ;; and expose the 24-byte `tlv_descriptor` in `__thread_vars` under the TLS symbol itself.
+            sp_init = obj.getSectionPtr sec_idx
+            init_off = sp_init.alignTo d.align 0
+            init_sz = if d.kind == .tbss. d.zero_len else U64 (mod.dataBytes (ids/DataId.fromUSize di)).len
+            if d.kind == .tbss.
+                sp_init.zero_len <- sp_init.zero_len + d.zero_len
+            else
+                sp_init.bytes.appendSlice (mod.dataBytes (ids/DataId.fromUSize di))
+            inm = local (/mem/ArrayList R U8).empty
+            inm.appendSlice (mod.symName d.sym)
+            inm.appendSlice "$tlv$init"
+            init_oid = obj.getOrAddSym (inm.slice ()) .data .internal false
+            inm.deinit ()
+            obj.defineSym init_oid sec_idx init_off init_sz
+            tlv_sec = obj.getOrCreateSection "__thread_vars" .tlv_vars 8
+            sp_tlv = obj.getSectionPtr tlv_sec
+            tlv_off = sp_tlv.alignTo 8 0
+            z24 = local [U8 0] ** 24
+            sp_tlv.bytes.appendSlice (@z24)[0 ..< 24]
+            sp_tlv.relocs.append sec/ObjReloc{ .offset = tlv_off, .sym_idx = tlv_bootstrap_sym, .addend = 0, .kind = .abs64 }
+            sp_tlv.relocs.append sec/ObjReloc{ .offset = tlv_off + 16, .sym_idx = init_oid, .addend = 0, .kind = .abs64 }
+            obj.defineSym oid tlv_sec tlv_off 24
         else
-            bs = mod.dataBytes (ids/DataId.fromUSize di)
-            sp.bytes.appendSlice bs
-            obj.defineSym oid sec_idx off (U64 bs.len)
-            rels = mod.dataRelocs (ids/DataId.fromUSize di)
-            ri = local USize 0
-            while ri < rels.len.
-                r = rels[ri]
-                sp.relocs.append sec/ObjReloc{
-                    .offset = off + U64 r.offset
-                    .sym_idx = sym_to_obj[r.target.toUSize ()]
-                    .addend = r.addend
-                    .kind = if r.kind == .abs64. .abs64 else .pc32
-                }
-                ri <- ri + 1
+            sp = obj.getSectionPtr sec_idx
+            off = sp.alignTo d.align 0
+            if d.kind == .bss or d.kind == .tbss.
+                sp.zero_len <- sp.zero_len + d.zero_len
+                obj.defineSym oid sec_idx off d.zero_len
+            else
+                bs = mod.dataBytes (ids/DataId.fromUSize di)
+                sp.bytes.appendSlice bs
+                obj.defineSym oid sec_idx off (U64 bs.len)
+                rels = mod.dataRelocs (ids/DataId.fromUSize di)
+                ri = local USize 0
+                while ri < rels.len.
+                    r = rels[ri]
+                    sp.relocs.append sec/ObjReloc{
+                        .offset = off + U64 r.offset
+                        .sym_idx = sym_to_obj[r.target.toUSize ()]
+                        .addend = r.addend
+                        .kind = if r.kind == .abs64. .abs64 else .pc32
+                    }
+                    ri <- ri + 1
         di <- di + 1
 
 ;;; Prepares shared object file sections, symbols, and static data for staged `x86_64` compilation.
@@ -2042,9 +2308,38 @@ public compileFuncWithPipeline = fun
 
     is_pic = tgt/isPic mod.target
     is_win64 = mod.target.os == .windows
+    is_darwin = mod.target.os == .macos
     is_coff = tgt/objFormat mod.target == .coff
-    bank_cfg = if is_win64. abi_w64/win64RegBankConfig () else abi/sysvRegBankConfig ()
+    bank_cfg = local (if is_win64. abi_w64/win64RegBankConfig () else abi/sysvRegBankConfig ())
+    when is_darwin. bank_cfg.tls_is_call <- true
     f = mod.getFuncPtr fid
+
+    ;; Naked functions emit raw assembled `.inline_asm` blocks directly with zero prologue/epilogue.
+    when f.is_naked.
+        local_text = local (sec/ObjSection Rs).empty
+        defer local_text.deinit ()
+        when f.entry.isValid () and f.entry.toUSize () < f.blockCount ().
+            cur_i = local f.blocks[f.entry.toUSize ()].first
+            while cur_i.isValid ().
+                ix = f.getInst cur_i
+                when ix.op == .inline_asm.
+                    desc = f.inline_asms[USize ix.aux_u32]
+                    tmpl = f.asmBytes desc.template_start desc.template_len
+                    emitAssembledBlockX64 Rs @local_text sym_to_obj f ix.aux_u32 tmpl
+                cur_i <- ix.next
+        out.func_idx <- fid.raw ()
+        out.func_sym_idx <- sym_to_obj[f.sym.toUSize ()]
+        out.code_size <- /instr/castWrap U32 (local_text.bytes.len ())
+        out.text_bytes.appendSlice (local_text.bytes.slice ())
+        out.text_relocs.appendSlice (local_text.relocs.slice ())
+        out.cfi <- eh/FuncCfi{
+            .func_sym_idx = out.func_sym_idx
+            .func_size = out.code_size
+            .push_fp_end = 0
+            .set_fp_end = 0
+            .save_end_off = 0
+        }
+        return out
 
     ;; Compute CFG once and share across verify, optimize, Braun-Hack regalloc, slot coloring, and emission.
     when verify_ir.
@@ -2070,6 +2365,7 @@ public compileFuncWithPipeline = fun
     ectx = local (EmitCtx Rs){
         .is_pic = is_pic
         .is_win64 = is_win64
+        .is_darwin = is_darwin
         .scr_fpr0 = if is_win64. abi_w64/win64_scratch_fpr0 else abi/scratch_fpr0
         .scr_fpr1 = if is_win64. abi_w64/win64_scratch_fpr1 else abi/scratch_fpr1
         .tls_index_sym = tls_index_sym

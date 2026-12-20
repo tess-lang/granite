@@ -1,0 +1,617 @@
+;;; Pure-Tess freestanding GNU and BSD static library (`.a`) archiver.
+;;;
+;;; Parses defined global/weak symbols directly from ELF64, Mach-O 64, and COFF/PE64
+;;; object buffers and emits deterministic GNU (`/` + `//`) or BSD/Darwin
+;;; (`__.SYMDEF SORTED` + `#1/<len>`) archives with zero external `ar` dependency.
+
+tgt = ~/target
+sec = ~/obj/section
+
+;;; Archive format variant (`gnu` for ELF64/COFF, `bsd` for Mach-O 64).
+public ArchiveFormat = enum [/attr/backing U8] {
+    .gnu = 0
+    .bsd = 1
+}
+
+;;; Returns the canonical archive format for `target`.
+public formatForTarget = fun target: tgt/Target -> ArchiveFormat.
+    if target.os == .macos. .bsd else .gnu
+
+;;; Input object member for archive emission.
+public ArchiveMember = fun Rn: Region, Rb: Region -> Type.
+    struct {
+        ;;; Member archive filename (basename, e.g. `"foo.o"`).
+        .name: ptr Rn slice U8
+        ;;; Raw relocatable object file bytes (`.o` / `.obj`).
+        .bytes: ptr Rb slice U8
+    }
+
+private SymEntry = struct {
+    .name_start: U32 = 0
+    .name_len: U32 = 0
+    .member_idx: U32 = 0
+}
+
+private rdU16Le = fun bs: ptr $Rb slice U8, off: USize -> U16 with [/mem/Read Rb].
+    U16 bs[off] bor (U16 bs[off + 1] bshl 8)
+
+private rdU32Le = fun bs: ptr $Rb slice U8, off: USize -> U32 with [/mem/Read Rb].
+    U32 bs[off]
+        bor (U32 bs[off + 1] bshl 8)
+        bor (U32 bs[off + 2] bshl 16)
+        bor (U32 bs[off + 3] bshl 24)
+
+private rdU64Le = fun bs: ptr $Rb slice U8, off: USize -> U64 with [/mem/Read Rb].
+    U64 (rdU32Le bs off) bor (U64 (rdU32Le bs (off + 4)) bshl 32)
+
+private pushU32Be = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 ((v bshr 24) band 0xFF))
+        out.append (/instr/castWrap U8 ((v bshr 16) band 0xFF))
+        out.append (/instr/castWrap U8 ((v bshr 8) band 0xFF))
+        out.append (/instr/castWrap U8 (v band 0xFF))
+
+private appendCStrSlice = fun
+    bs: ptr $Rb slice U8
+    start: USize
+    limit: USize
+    pool: ptr $Rp (/mem/ArrayList $R U8)
+-> opt (struct { .start: U32, .len: U32 }) with [
+    /mem/Read Rb
+    /mem/ReadWrite Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when start >= limit or limit > bs.len. return null
+    end = local start
+    while end < limit and bs[end] != 0.
+        end <- end + 1
+    when end == start. return null
+    s0 = /instr/castWrap U32 (pool.len ())
+    pool.appendSlice bs[start ..< end]
+    pool.append 0
+    { .start = s0, .len = /instr/castWrap U32 (end - start) }
+
+private extractElf64Syms = fun
+    bs: ptr $Rb slice U8
+    member_idx: U32
+    pool: ptr $Rp (/mem/ArrayList $R U8)
+    syms: ptr $Rs (/mem/ArrayList R SymEntry)
+-> () with [
+    /mem/Read Rb
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when bs.len < 64. return
+    shoff = /instr/castWrap USize (rdU64Le bs 40)
+    shentsize = USize (rdU16Le bs 58)
+    shnum = USize (rdU16Le bs 60)
+    when shentsize < 64 or shnum == 0. return
+    when shoff > bs.len or shnum > (bs.len - shoff) / shentsize. return
+
+    si = local USize 0
+    while si < shnum.
+        sh = shoff + si * shentsize
+        sh_type = rdU32Le bs (sh + 4)
+        when sh_type == 2.
+            sym_off = /instr/castWrap USize (rdU64Le bs (sh + 24))
+            sym_sz = /instr/castWrap USize (rdU64Le bs (sh + 32))
+            str_idx = USize (rdU32Le bs (sh + 40))
+            entsz = /instr/castWrap USize (rdU64Le bs (sh + 56))
+            when
+                entsz >= 24
+                str_idx < shnum
+                sym_off <= bs.len
+                sym_sz <= bs.len - sym_off
+            .
+                str_sh = shoff + str_idx * shentsize
+                str_off = /instr/castWrap USize (rdU64Le bs (str_sh + 24))
+                str_sz = /instr/castWrap USize (rdU64Le bs (str_sh + 32))
+                when str_off <= bs.len and str_sz <= bs.len - str_off.
+                    count = sym_sz / entsz
+                    str_end = str_off + str_sz
+                    ki = local USize 0
+                    while ki < count.
+                        e = sym_off + ki * entsz
+                        st_name = USize (rdU32Le bs e)
+                        st_info = bs[e + 4]
+                        st_shndx = rdU16Le bs (e + 6)
+                        bind = st_info bshr 4
+                        when (bind == 1 or bind == 2) and st_shndx != 0.
+                            when appendCStrSlice bs (str_off + st_name) str_end pool is val sp.
+                                syms.append SymEntry{
+                                    .name_start = sp.start
+                                    .name_len = sp.len
+                                    .member_idx = member_idx
+                                }
+                        ki <- ki + 1
+        si <- si + 1
+
+private extractMachO64Syms = fun
+    bs: ptr $Rb slice U8
+    member_idx: U32
+    pool: ptr $Rp (/mem/ArrayList $R U8)
+    syms: ptr $Rs (/mem/ArrayList R SymEntry)
+-> () with [
+    /mem/Read Rb
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when bs.len < 32. return
+    ncmds = USize (rdU32Le bs 16)
+    pos = local USize 32
+    ci = local USize 0
+    while ci < ncmds and pos + 8 <= bs.len.
+        cmd = rdU32Le bs pos
+        cmdsize = USize (rdU32Le bs (pos + 4))
+        when cmdsize < 8 or cmdsize > bs.len - pos. break
+        when cmd == 0x02 and cmdsize >= 24.
+            symoff = USize (rdU32Le bs (pos + 8))
+            nsyms = USize (rdU32Le bs (pos + 12))
+            stroff = USize (rdU32Le bs (pos + 16))
+            strsize = USize (rdU32Le bs (pos + 20))
+            when
+                symoff <= bs.len
+                nsyms <= (bs.len - symoff) / 16
+                stroff <= bs.len
+                strsize <= bs.len - stroff
+            .
+                str_end = stroff + strsize
+                ki = local USize 0
+                while ki < nsyms.
+                    e = symoff + ki * 16
+                    n_strx = USize (rdU32Le bs e)
+                    n_type = bs[e + 4]
+                    n_val = rdU64Le bs (e + 8)
+                    is_stab = n_type band 0xE0 != 0
+                    is_ext = n_type band 0x01 != 0
+                    ty_bits = n_type band 0x0E
+                    is_def = ty_bits == 0x0E or (ty_bits == 0x00 and n_val != 0)
+                    when not is_stab and is_ext and is_def and n_strx < strsize.
+                        when appendCStrSlice bs (stroff + n_strx) str_end pool is val sp.
+                            syms.append SymEntry{
+                                .name_start = sp.start
+                                .name_len = sp.len
+                                .member_idx = member_idx
+                            }
+                    ki <- ki + 1
+        pos <- pos + cmdsize
+        ci <- ci + 1
+
+private extractCoff64Syms = fun
+    bs: ptr $Rb slice U8
+    member_idx: U32
+    pool: ptr $Rp (/mem/ArrayList $R U8)
+    syms: ptr $Rs (/mem/ArrayList R SymEntry)
+-> () with [
+    /mem/Read Rb
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when bs.len < 20. return
+    sym_ptr = USize (rdU32Le bs 8)
+    num_syms = USize (rdU32Le bs 12)
+    when num_syms == 0 or sym_ptr > bs.len or num_syms > (bs.len - sym_ptr) / 18. return
+    str_off = sym_ptr + num_syms * 18
+    str_end = if str_off + 4 <= bs.len. do
+        ssz = USize (rdU32Le bs str_off)
+        if ssz <= bs.len - str_off. str_off + ssz else bs.len
+    else bs.len
+
+    ki = local USize 0
+    while ki < num_syms.
+        e = sym_ptr + ki * 18
+        val_u32 = rdU32Le bs (e + 8)
+        sec_num = /refl/bitCast I16 (rdU16Le bs (e + 12))
+        sclass = bs[e + 16]
+        naux = USize bs[e + 17]
+        ;; `IMAGE_SYM_CLASS_EXTERNAL` (2) with defined section (> 0) or tentative common symbol (0 + nonzero size).
+        when sclass == 2 and (sec_num > 0 or (sec_num == 0 and val_u32 > 0)).
+            z0 = rdU32Le bs e
+            if z0 == 0.
+                soff = USize (rdU32Le bs (e + 4))
+                when soff >= 4 and str_off + soff < str_end.
+                    when appendCStrSlice bs (str_off + soff) str_end pool is val sp.
+                        syms.append SymEntry{
+                            .name_start = sp.start
+                            .name_len = sp.len
+                            .member_idx = member_idx
+                        }
+            else
+                nlen = local USize 0
+                while nlen < 8 and bs[e + nlen] != 0.
+                    nlen <- nlen + 1
+                when nlen > 0.
+                    s0 = /instr/castWrap U32 (pool.len ())
+                    pool.appendSlice bs[e ..< e + nlen]
+                    pool.append 0
+                    syms.append SymEntry{
+                        .name_start = s0
+                        .name_len = /instr/castWrap U32 nlen
+                        .member_idx = member_idx
+                    }
+        ki <- ki + 1 + naux
+
+private extractObjectSyms = fun
+    bs: ptr $Rb slice U8
+    member_idx: U32
+    pool: ptr $Rp (/mem/ArrayList $R U8)
+    syms: ptr $Rs (/mem/ArrayList R SymEntry)
+-> () with [
+    /mem/Read Rb
+    /mem/ReadWrite Rp
+    /mem/ReadWrite Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when
+        bs.len >= 64
+        bs[0] == 0x7F
+        bs[1] == U8 'E'
+        bs[2] == U8 'L'
+        bs[3] == U8 'F'
+        bs[4] == 2
+    .
+        extractElf64Syms bs member_idx pool syms
+        return
+    when bs.len >= 32 and rdU32Le bs 0 == 0xFEEDFACF.
+        extractMachO64Syms bs member_idx pool syms
+        return
+    when bs.len >= 20.
+        mach = rdU16Le bs 0
+        when mach == 0x8664 or mach == 0xAA64.
+            extractCoff64Syms bs member_idx pool syms
+
+private appendPaddedField = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    s: ptr $Rs slice U8
+    width: USize
+-> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    n = if s.len < width. s.len else width
+    i = local USize 0
+    while i < n.
+        out.append s[i]
+        i <- i + 1
+    while i < width.
+        out.append (U8 ' ')
+        i <- i + 1
+
+private appendDecimalPadded = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    v: U64
+    width: USize
+-> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    buf = local [U8 0] ** 24
+    s = /str/formatUInt (@buf)[0 ..< 24] v catch unreachable
+    appendPaddedField out s width
+
+private writeArHeader = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    name: ptr $Rn slice U8
+    mode: ptr 'Constant slice U8
+    size: U64
+-> () with [/mem/Read Rn, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    appendPaddedField out name 16
+    appendPaddedField out "0" 12
+    appendPaddedField out "0" 6
+    appendPaddedField out "0" 6
+    appendPaddedField out mode 8
+    appendDecimalPadded out size 10
+    out.append (U8 '`')
+    out.append (U8 '\n')
+
+private symNameSlice = fun pool: ptr $Rp slice U8, e: SymEntry -> ptr Rp slice U8 with [/mem/Read Rp].
+    s = USize e.name_start
+    pool[s ..< s + USize e.name_len]
+
+private cmpBytes = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> I32 with [
+    /mem/Read Ra
+    /mem/Read Rb
+].
+    n = if a.len < b.len. a.len else b.len
+    i = local USize 0
+    while i < n.
+        when a[i] < b[i]. return -1
+        when a[i] > b[i]. return 1
+        i <- i + 1
+    if a.len < b.len. -1
+    else if a.len > b.len. 1
+    else 0
+
+private sortSyms = fun pool: ptr $Rp slice U8, syms: ptr $Rs slice SymEntry -> ()
+    with [/mem/Read Rp, /mem/ReadWrite Rs].
+        ;; Iterative bottom-up heapsort (`O(n log n)`, zero recursion or extra allocation).
+        n = syms.len
+        when n <= 1. return
+        siftDown = fun root0: USize, end: USize -> () with [/mem/Read Rp, /mem/ReadWrite Rs].
+            root = local root0
+            while root * 2 + 1 < end.
+                child = local root * 2 + 1
+                when child + 1 < end.
+                    c_nm = symNameSlice pool syms[child]
+                    r_nm = symNameSlice pool syms[child + 1]
+                    c_cmp = cmpBytes c_nm r_nm
+                    when c_cmp < 0 or (c_cmp == 0 and syms[child].member_idx < syms[child + 1].member_idx).
+                        child <- child + 1
+                rt_nm = symNameSlice pool syms[root]
+                ch_nm = symNameSlice pool syms[child]
+                rcmp = cmpBytes rt_nm ch_nm
+                if rcmp < 0 or (rcmp == 0 and syms[root].member_idx < syms[child].member_idx).
+                    tmp = syms[root]
+                    syms[root] <- syms[child]
+                    syms[child] <- tmp
+                    root <- child
+                else
+                    break
+
+        start = local n / 2
+        while start > 0.
+            start <- start - 1
+            siftDown start n
+        end = local n
+        while end > 1.
+            end <- end - 1
+            tmp = syms[0]
+            syms[0] <- syms[end]
+            syms[end] <- tmp
+            siftDown 0 end
+
+private emitGnuArchive = fun
+    R: Region
+    members: ptr $Rm slice (ArchiveMember $Rn $Rb)
+    pool: ptr $Rp slice U8
+    syms: ptr $Rs slice SymEntry
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rn
+    /mem/Read Rb
+    /mem/Read Rp
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ;; Build GNU `//` long filename table for names longer than 15 bytes (`name + "/"` > 16).
+    long_tab = local (/mem/ArrayList R U8).empty
+    defer long_tab.deinit ()
+    long_offs = local (/mem/ArrayList R U32).empty
+    defer long_offs.deinit ()
+    long_offs.ensureCapacity members.len
+    mi = local USize 0
+    while mi < members.len.
+        nm = members[mi].name
+        if nm.len > 15.
+            long_offs.append (/instr/castWrap U32 (long_tab.len ()))
+            long_tab.appendSlice nm
+            long_tab.append (U8 '/')
+            long_tab.append (U8 '\n')
+        else
+            long_offs.append 0xFFFFFFFF
+        mi <- mi + 1
+
+    ;; Precompute exact byte offset of each member header.
+    pos = local U64 8
+    sym_payload_sz = local U64 0
+    when syms.len > 0.
+        sym_payload_sz <- 4 + U64 syms.len * 4
+        si = local USize 0
+        while si < syms.len.
+            sym_payload_sz <- sym_payload_sz + U64 syms[si].name_len + 1
+            si <- si + 1
+        pos <- pos + 60 + sym_payload_sz + (sym_payload_sz band 1)
+
+    when long_tab.len () > 0.
+        lt_sz = U64 (long_tab.len ())
+        pos <- pos + 60 + lt_sz + (lt_sz band 1)
+
+    member_offs = local (/mem/ArrayList R U32).empty
+    defer member_offs.deinit ()
+    member_offs.ensureCapacity members.len
+    mi2 = local USize 0
+    while mi2 < members.len.
+        member_offs.append (/instr/castWrap U32 pos)
+        msz = U64 members[mi2].bytes.len
+        pos <- pos + 60 + msz + (msz band 1)
+        mi2 <- mi2 + 1
+
+    out.appendSlice "!<arch>\n"
+
+    ;; GNU `/` symbol index member.
+    when syms.len > 0.
+        writeArHeader out "/" "0" sym_payload_sz
+        pushU32Be out (/instr/castWrap U32 syms.len)
+        offs_sl = member_offs.slice ()
+        si2 = local USize 0
+        while si2 < syms.len.
+            pushU32Be out offs_sl[USize syms[si2].member_idx]
+            si2 <- si2 + 1
+        si3 = local USize 0
+        while si3 < syms.len.
+            out.appendSlice (symNameSlice pool syms[si3])
+            out.append 0
+            si3 <- si3 + 1
+        when sym_payload_sz band 1 != 0. out.append (U8 '\n')
+
+    ;; GNU `//` extended filename table member.
+    when long_tab.len () > 0.
+        lt_sz = U64 (long_tab.len ())
+        writeArHeader out "//" "0" lt_sz
+        out.appendSlice (long_tab.slice ())
+        when lt_sz band 1 != 0. out.append (U8 '\n')
+
+    ;; Object members.
+    lo_sl = long_offs.slice ()
+    nbuf = local [U8 0] ** 24
+    mi3 = local USize 0
+    while mi3 < members.len.
+        nm = members[mi3].name
+        bs = members[mi3].bytes
+        name_hdr = local (/mem/ArrayList R U8).empty
+        if lo_sl[mi3] == 0xFFFFFFFF.
+            name_hdr.appendSlice nm
+            name_hdr.append (U8 '/')
+        else
+            name_hdr.append (U8 '/')
+            name_hdr.appendSlice (/str/formatUInt (@nbuf)[0 ..< 24] (U64 lo_sl[mi3]) catch unreachable)
+        writeArHeader out (name_hdr.slice ()) "100644" (U64 bs.len)
+        name_hdr.deinit ()
+        out.appendSlice bs
+        when bs.len band 1 != 0. out.append (U8 '\n')
+        mi3 <- mi3 + 1
+
+private bsdAlignedNameLen = fun header_off: U64, raw_name_len: USize -> USize.
+    ;; Choose `#1/<name_len>` (`>= raw_name_len + 1`) so `header_off + 60 + name_len` is 8-byte aligned
+    ;; as required by Apple `ld64` for Mach-O 64 object members.
+    min_end = header_off + 60 + U64 raw_name_len + 1
+    rem = min_end band 7
+    aligned_end = if rem == 0. min_end else min_end + (8 - rem)
+    /instr/castWrap USize (aligned_end - (header_off + 60))
+
+private writeBsdExtendedHeader = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    name: ptr $Rn slice U8
+    mode: ptr 'Constant slice U8
+    data_len: U64
+-> () with [/mem/Read Rn, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    hdr_off = U64 (out.len ())
+    nfield = bsdAlignedNameLen hdr_off name.len
+    nbuf = local [U8 0] ** 24
+    hname = local (/mem/ArrayList R U8).empty
+    defer hname.deinit ()
+    hname.appendSlice "#1/"
+    hname.appendSlice (/str/formatUInt (@nbuf)[0 ..< 24] (U64 nfield) catch unreachable)
+    writeArHeader out (hname.slice ()) mode (U64 nfield + data_len)
+    out.appendSlice name
+    pad = nfield - name.len
+    pi = local USize 0
+    while pi < pad.
+        out.append 0
+        pi <- pi + 1
+
+private emitBsdArchive = fun
+    R: Region
+    members: ptr $Rm slice (ArchiveMember $Rn $Rb)
+    pool: ptr $Rp slice U8
+    syms_in: ptr $Rs slice SymEntry
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rn
+    /mem/Read Rb
+    /mem/Read Rp
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ;; Sort symbols lexicographically for `__.SYMDEF SORTED`.
+    syms = local (/mem/ArrayList R SymEntry).empty
+    defer syms.deinit ()
+    syms.appendSlice syms_in
+    sortSyms pool (syms.slice ())
+    s_sl = syms.slice ()
+
+    ;; Build ranlib string table (padded to 8-byte boundary).
+    strtab = local (/mem/ArrayList R U8).empty
+    defer strtab.deinit ()
+    str_offs = local (/mem/ArrayList R U32).empty
+    defer str_offs.deinit ()
+    str_offs.ensureCapacity s_sl.len
+    si = local USize 0
+    while si < s_sl.len.
+        str_offs.append (/instr/castWrap U32 (strtab.len ()))
+        strtab.appendSlice (symNameSlice pool s_sl[si])
+        strtab.append 0
+        si <- si + 1
+    while strtab.len () band 7 != 0.
+        strtab.append 0
+
+    ;; Precompute exact byte offset of each object member header.
+    symdef_name = "__.SYMDEF SORTED"
+    symdef_nfield = bsdAlignedNameLen 8 symdef_name.len
+    symdef_data_len = 4 + U64 s_sl.len * 8 + 4 + U64 (strtab.len ())
+    symdef_ar_sz = U64 symdef_nfield + symdef_data_len
+    pos = local 8 + 60 + symdef_ar_sz + (symdef_ar_sz band 1)
+
+    member_offs = local (/mem/ArrayList R U32).empty
+    defer member_offs.deinit ()
+    member_offs.ensureCapacity members.len
+    mi = local USize 0
+    while mi < members.len.
+        member_offs.append (/instr/castWrap U32 pos)
+        nf = bsdAlignedNameLen pos members[mi].name.len
+        asz = U64 nf + U64 members[mi].bytes.len
+        pos <- pos + 60 + asz + (asz band 1)
+        mi <- mi + 1
+
+    out.appendSlice "!<arch>\n"
+
+    ;; `__.SYMDEF SORTED` ranlib member.
+    writeBsdExtendedHeader out symdef_name "0" symdef_data_len
+    sec/pushU32 out (/instr/castWrap U32 (s_sl.len * 8))
+    so_sl = str_offs.slice ()
+    mo_sl = member_offs.slice ()
+    si2 = local USize 0
+    while si2 < s_sl.len.
+        sec/pushU32 out so_sl[si2]
+        sec/pushU32 out mo_sl[USize s_sl[si2].member_idx]
+        si2 <- si2 + 1
+    sec/pushU32 out (/instr/castWrap U32 (strtab.len ()))
+    out.appendSlice (strtab.slice ())
+    when symdef_ar_sz band 1 != 0. out.append (U8 '\n')
+
+    ;; Object members.
+    mi2 = local USize 0
+    while mi2 < members.len.
+        nm = members[mi2].name
+        bs = members[mi2].bytes
+        hdr_off = U64 (out.len ())
+        nf = bsdAlignedNameLen hdr_off nm.len
+        asz = U64 nf + U64 bs.len
+        writeBsdExtendedHeader out nm "100644" (U64 bs.len)
+        out.appendSlice bs
+        when asz band 1 != 0. out.append (U8 '\n')
+        mi2 <- mi2 + 1
+
+;;; Emits a complete static library archive (`.a`) into `out` from `members`.
+public emitArchive = fun
+    R: Region
+    format: ArchiveFormat
+    members: ptr $Rm slice (ArchiveMember $Rn $Rb)
+    out: ptr $Ro (/mem/ArrayList R U8)
+-> () with [
+    /mem/Read Rm
+    /mem/Read Rn
+    /mem/Read Rb
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    pool = local (/mem/ArrayList R U8).empty
+    defer pool.deinit ()
+    syms = local (/mem/ArrayList R SymEntry).empty
+    defer syms.deinit ()
+
+    i = local USize 0
+    while i < members.len.
+        extractObjectSyms members[i].bytes (/instr/castWrap U32 i) @pool @syms
+        i <- i + 1
+
+    match format.
+        .gnu => emitGnuArchive R members (pool.slice ()) (syms.slice ()) out
+        .bsd => emitBsdArchive R members (pool.slice ()) (syms.slice ()) out

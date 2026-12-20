@@ -549,6 +549,8 @@ private parseFunc = fun
             .trap => do
                 proto.aux_u32 <- /instr/castWrap U32 (p.readU64 ())
             .unreachable => ()
+            .frame_addr | .return_addr => ()
+            .inline_asm => /ctrl/fail 'ParseError "inline_asm is not supported in text IR parsing"
             .dbg_value => do
                 dn = parsePrefixedU32 (p.readWord ()) "dv"
                 dvid = dmap.get dn orelse /ctrl/fail 'ParseError "unknown debug var"

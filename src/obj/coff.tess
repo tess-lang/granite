@@ -57,13 +57,14 @@ private coffStdSecName = fun kind: sec/SectionKind -> opt ptr 'Constant slice U8
         .tbss => ".tls$"
         .pdata => ".pdata"
         .xdata => ".xdata"
+        .init_array => ".CRT$XCU"
         _ => null
 
 private coffSecChars = fun kind: sec/SectionKind, align: U32 -> U32.
     af = coffAlignFlag align
     match kind.
         .text => IMAGE_SCN_CNT_CODE bor IMAGE_SCN_MEM_EXECUTE bor IMAGE_SCN_MEM_READ bor af
-        .rodata | .pdata | .xdata | .custom_ro => IMAGE_SCN_CNT_INITIALIZED_DATA bor IMAGE_SCN_MEM_READ bor af
+        .rodata | .pdata | .xdata | .custom_ro | .init_array => IMAGE_SCN_CNT_INITIALIZED_DATA bor IMAGE_SCN_MEM_READ bor af
         .data | .tdata | .custom_rw => IMAGE_SCN_CNT_INITIALIZED_DATA bor IMAGE_SCN_MEM_READ bor IMAGE_SCN_MEM_WRITE bor af
         .bss | .tbss => IMAGE_SCN_CNT_UNINITIALIZED_DATA bor IMAGE_SCN_MEM_READ bor IMAGE_SCN_MEM_WRITE bor af
         .debug => IMAGE_SCN_CNT_INITIALIZED_DATA bor IMAGE_SCN_MEM_READ bor IMAGE_SCN_MEM_DISCARDABLE bor af

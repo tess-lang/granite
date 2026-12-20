@@ -1,0 +1,159 @@
+;;; Freestanding unit tests for Granite inline assembly, naked functions,
+;;; frame/return address intrinsics, native Mach-O 64 TLV, constructor sections,
+;;; and Darwin AArch64 variadic calls.
+
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile
+
+private test_heap = shared (array 6291456 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        t/expect. fl.initSlice test_heap[0 ..< 6291456]
+        fl.run body
+
+test x64_inline_asm_naked_and_frame_ops = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+
+        tramp_sym = mod.declareSymbol "my_tramp" .func .import false
+
+        ;; 1. Regular function using `frame_addr`, `return_addr`, and `.inline_asm` (`syscall`).
+        fid = mod.addFunc "sys_write_wrapper" .export .sysv_x64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+        entry = b.createBlock ()
+        p0 = b.addBlockParam entry .i64
+        p1 = b.addBlockParam entry .i64
+        b.switchTo entry
+
+        _ = b.frameAddr ()
+        _ = b.returnAddr ()
+        ops = local (array 3 m/AsmOperand) [
+            m/AsmOperand{ .kind = .in_fixed_gpr, .fixed_reg = 0, .arg_index = 0, .ty = .i64 }
+            m/AsmOperand{ .kind = .in_fixed_gpr, .fixed_reg = 7, .arg_index = 1, .ty = .i64 }
+            m/AsmOperand{ .kind = .out_fixed_gpr, .fixed_reg = 0, .ty = .i64 }
+        ]
+        empty_syms = /mem/emptySlice 'Constant m/AsmSymRef
+        aidx = fp.addInlineAsm "syscall" (@ops)[0 ..< 3] empty_syms ((U64 1 bshl 1) bor (U64 1 bshl 11)) 0 true true
+        in_args = local [p0, p1]
+        rv = b.inlineAsm .i64 aidx (@in_args)[0 ..< 2]
+        _ = b.ret rv
+
+        ;; 2. Naked function calling external symbol `{t}` via inline asm.
+        nfid = mod.addFunc "naked_entry" .export .sysv_x64
+        nfp = mod.getFuncPtr nfid
+        nfp.is_naked <- true
+        nb = local (bld/FuncBuilder 'Shared).init nfp
+        ne = nb.createBlock ()
+        nb.switchTo ne
+        sn = nfp.pushAsmName "t"
+        syms = local [m/AsmSymRef{ .name_start = sn.start, .name_len = sn.len, .sym = tramp_sym }]
+        empty_ops = /mem/emptySlice 'Constant m/AsmOperand
+        naidx = nfp.addInlineAsm "xor ebp, ebp\nmov rdi, rsp\ncall {t}\nud2\n" empty_ops (@syms)[0 ..< 1] 0 0 true true
+        empty_vals = /mem/emptySlice 'Constant ids/ValueId
+        _ = nb.inlineAsm .void_ty naidx empty_vals
+        _ = nb.unreachableInst ()
+
+        ;; 3. ELF `.init_array` constructor entry.
+        _ = mod.addInitArrayEntry "ctor_entry" (mod.getFuncPtr fid).sym
+
+        cout = local comp/compileModule 'Shared @mod comp/CompileOptions{
+            .opt_level = .basic
+            .verify_ir = true
+            .emit_disasm = true
+        }
+        defer cout.deinit ()
+        t/expect. cout.isOk ()
+        t/expect. /str/contains (cout.disasm.slice ()) "syscall"
+        t/expect. /str/contains (cout.disasm.slice ()) "ud2"
+        t/expect. /str/contains (cout.obj_bytes.slice ()) ".init_array"
+
+test macho64_native_tlv_init_array_and_darwin_varargs = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        ;; Test both `aarch64` macOS and `x86_64` macOS TLV + `__mod_init_func`.
+        arches = local (array 2 tgt/Arch) [.aarch64, .x86_64]
+        ai = local USize 0
+        while ai < 2.
+            target = tgt/Target{ .arch = arches[ai], .os = .macos, .code_model = .pic }
+            mod = local (m/Module 'Shared).init target
+            cc = tgt/defaultCallConv target
+
+            _ = mod.addDataZero "my_tls_slot" .export true 8 16
+            tls_sym = mod.declareSymbol "my_tls_slot" .data .export true
+            open_sym = mod.declareSymbol "open" .func .import false
+
+            fid = mod.addFunc "read_tls_and_open" .export cc
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder 'Shared).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .ptr }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            entry = b.createBlock ()
+            p_path = b.addBlockParam entry .ptr
+            b.switchTo entry
+
+            tp = b.tlsAddr tls_sym
+            _ = b.frameAddr ()
+            _ = b.returnAddr ()
+            v_ps = local [
+                tgt/AbiParam{ .ty = .ptr }
+                tgt/AbiParam{ .ty = .i32 }
+                tgt/AbiParam{ .ty = .i32 }
+            ]
+            vsig = mod.addVariadicCallSig (@v_ps)[0 ..< 3] tgt/AbiParam{ .ty = .i32 } 2
+            cargs = local [p_path, b.iconst .i32 0x201, b.iconst .i32 420]
+            _ = b.callWithSig .i32 open_sym (@cargs)[0 ..< 3] vsig null
+            v = b.load .i64 tp 0 8
+            _ = b.ret v
+
+            _ = mod.addInitArrayEntry "mac_ctor" fp.sym
+
+            cout = local comp/compileModule 'Shared @mod comp/CompileOptions{
+                .opt_level = .basic
+                .verify_ir = true
+            }
+            t/expect. cout.isOk ()
+            bs = cout.obj_bytes.slice ()
+            t/expect. /str/contains bs "__thread_vars"
+            t/expect. /str/contains bs "__thread_bss"
+            t/expect. /str/contains bs "__tlv_bootstrap"
+            t/expect. /str/contains bs "my_tls_slot$tlv$init"
+            t/expect. /str/contains bs "__mod_init_func"
+            cout.deinit ()
+            mod.deinit ()
+            ai <- ai + 1
+
+test coff64_init_array_section = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+        fid = mod.addFunc "win_ctor" .internal .win64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        e = b.createBlock ()
+        b.switchTo e
+        _ = b.ret null
+        _ = mod.addInitArrayEntry "win_ctor_ptr" fp.sym
+        cout = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true }
+        defer cout.deinit ()
+        t/expect. cout.isOk ()
+        t/expect. /str/contains (cout.obj_bytes.slice ()) ".CRT$XCU"

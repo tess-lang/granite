@@ -430,6 +430,19 @@ public formatFunc = fun
                         out.append (U8 ' ')
                         writeU64 out (U64 ix.aux_u32)
                     .unreachable => ()
+                    .frame_addr | .return_addr => ()
+                    .inline_asm => do
+                        out.appendSlice " asm#"
+                        writeU64 out (U64 ix.aux_u32)
+                        args = f.instArgs ix
+                        when args.len > 0.
+                            out.append (U8 '(')
+                            ai = local USize 0
+                            while ai < args.len.
+                                when ai > 0. out.appendSlice ", "
+                                writeVal out v_disp args[ai]
+                                ai <- ai + 1
+                            out.append (U8 ')')
                     .dbg_value => do
                         out.appendSlice " dv"
                         writeU64 out (U64 ix.aux_u32)

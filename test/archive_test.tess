@@ -1,0 +1,154 @@
+;;; Freestanding unit tests for the pure-Tess GNU and BSD `.a` archiver
+;;; across ELF64 (`x86_64` Linux), COFF/PE64 (`x86_64` Windows), and Mach-O 64 (`aarch64` macOS).
+
+t = /testing
+tgt = ~/target
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile
+arch = ~/obj/archive
+
+private test_heap = shared (array 4194304 U8) undefined
+
+private withHeap = fun body: fun () -> () with [
+    /mem/Alloc 'Shared
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+] -> ()
+    with [/mem/ReadWrite 'Shared, /ctrl/Err].
+        fl = local (/mem/FreeListAllocator 'Shared).empty
+        t/expect. fl.initSlice test_heap[0 ..< 4194304]
+        fl.run body
+
+private readU32Be = fun bs: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    (U32 bs[off] bshl 24)
+        bor (U32 bs[off + 1] bshl 16)
+        bor (U32 bs[off + 2] bshl 8)
+        bor U32 bs[off + 3]
+
+private readU32Le = fun bs: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    U32 bs[off]
+        bor (U32 bs[off + 1] bshl 8)
+        bor (U32 bs[off + 2] bshl 16)
+        bor (U32 bs[off + 3] bshl 24)
+
+private compileSingleFuncObj = fun
+    R: Region
+    target: tgt/Target
+    fn_name: ptr 'Constant slice U8
+    ret_val: U64
+-> /mem/ArrayList R U8 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    mod = local (m/Module R).init target
+    defer mod.deinit ()
+    cc = tgt/defaultCallConv target
+    fid = mod.addFunc fn_name .export cc
+    fp = mod.getFuncPtr fid
+    b = local (bld/FuncBuilder R).init fp
+    b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+    entry = b.createBlock ()
+    b.switchTo entry
+    _ = b.ret (b.iconst .i64 ret_val)
+    cout = local comp/compileModule R @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true }
+    defer cout.deinit ()
+    t/expect. cout.isOk ()
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.appendSlice (cout.obj_bytes.slice ())
+    out
+
+test gnu_elf64_archive_short_and_long_names = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
+        o1 = local compileSingleFuncObj 'Shared target "alpha_fn" 11
+        defer o1.deinit ()
+        o2 = local compileSingleFuncObj 'Shared target "beta_fn" 22
+        defer o2.deinit ()
+
+        members = local (array 2 (arch/ArchiveMember 'Constant 'Shared)) [
+            (arch/ArchiveMember 'Constant 'Shared){ .name = "short.o", .bytes = o1.slice () }
+            (arch/ArchiveMember 'Constant 'Shared){ .name = "very_long_member_object_name.o", .bytes = o2.slice () }
+        ]
+        ar = local (/mem/ArrayList 'Shared U8).empty
+        defer ar.deinit ()
+        arch/emitArchive 'Shared .gnu (@members)[0 ..< 2] @ar
+        bs = ar.slice ()
+
+        t/expect. bs.len > 68
+        t/expect. /str/startsWith bs "!<arch>\n"
+        ;; First member is GNU `/` symbol index with 2 exported symbols.
+        t/expect. bs[8] == U8 '/' and bs[9] == U8 ' '
+        t/expect. readU32Be bs 68 == 2
+        off0 = USize (readU32Be bs 72)
+        off1 = USize (readU32Be bs 76)
+        t/expect. off0 > 68 and off0 < bs.len
+        t/expect. off1 > off0 and off1 < bs.len
+        ;; Member 0 header uses inline short name `short.o/`.
+        t/expect. /str/startsWith bs[off0 ..< off0 + 8] "short.o/"
+        ;; Member 1 header references the `//` extended name table at offset 0 (`/0`).
+        t/expect. /str/startsWith bs[off1 ..< off1 + 2] "/0"
+        t/expect. /str/contains bs "alpha_fn"
+        t/expect. /str/contains bs "beta_fn"
+        t/expect. /str/contains bs "very_long_member_object_name.o/\n"
+
+test gnu_win64_coff_archive_symbol_index = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
+        o1 = local compileSingleFuncObj 'Shared target "win_sym_one" 1
+        defer o1.deinit ()
+        o2 = local compileSingleFuncObj 'Shared target "win_sym_two_very_long_name" 2
+        defer o2.deinit ()
+
+        members = local (array 2 (arch/ArchiveMember 'Constant 'Shared)) [
+            (arch/ArchiveMember 'Constant 'Shared){ .name = "one.obj", .bytes = o1.slice () }
+            (arch/ArchiveMember 'Constant 'Shared){ .name = "two.obj", .bytes = o2.slice () }
+        ]
+        ar = local (/mem/ArrayList 'Shared U8).empty
+        defer ar.deinit ()
+        arch/emitArchive 'Shared (arch/formatForTarget target) (@members)[0 ..< 2] @ar
+        bs = ar.slice ()
+
+        t/expect. /str/startsWith bs "!<arch>\n"
+        t/expect. readU32Be bs 68 == 2
+        t/expect. /str/contains bs "win_sym_one"
+        t/expect. /str/contains bs "win_sym_two_very_long_name"
+
+test bsd_macho_archive_sorted_symdef_and_alignment = fun () -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap. fun ().
+        target = tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
+        o1 = local compileSingleFuncObj 'Shared target "zeta_fn" 100
+        defer o1.deinit ()
+        o2 = local compileSingleFuncObj 'Shared target "alpha_fn" 200
+        defer o2.deinit ()
+
+        members = local (array 2 (arch/ArchiveMember 'Constant 'Shared)) [
+            (arch/ArchiveMember 'Constant 'Shared){ .name = "z.o", .bytes = o1.slice () }
+            (arch/ArchiveMember 'Constant 'Shared){ .name = "a.o", .bytes = o2.slice () }
+        ]
+        ar = local (/mem/ArrayList 'Shared U8).empty
+        defer ar.deinit ()
+        arch/emitArchive 'Shared (arch/formatForTarget target) (@members)[0 ..< 2] @ar
+        bs = ar.slice ()
+
+        t/expect. /str/startsWith bs "!<arch>\n"
+        ;; First member uses BSD `#1/<len>` extended name for `__.SYMDEF SORTED`.
+        t/expect. /str/startsWith bs[8 ..< 11] "#1/"
+        t/expect. /str/contains bs "__.SYMDEF SORTED"
+        ;; Locate `__.SYMDEF SORTED` data payload (aligned to 8 bytes after 68-byte header).
+        ;; Header at 8 -> 8 + 60 = 68; `__.SYMDEF SORTED` (16 bytes + NUL -> 20 bytes) -> payload at 88.
+        t/expect. bs[88] == 16 and bs[89] == 0 and bs[90] == 0 and bs[91] == 0
+        ran0_strx = USize (readU32Le bs 92)
+        ran0_off = USize (readU32Le bs 96)
+        ran1_strx = USize (readU32Le bs 100)
+        ran1_off = USize (readU32Le bs 104)
+        str_base : USize = 112
+        ;; `_alpha_fn` must sort before `_zeta_fn` despite coming from member 1.
+        t/expect. /str/startsWith bs[str_base + ran0_strx ..< str_base + ran0_strx + 9] "_alpha_fn"
+        t/expect. /str/startsWith bs[str_base + ran1_strx ..< str_base + ran1_strx + 8] "_zeta_fn"
+        t/expect. ran0_off > ran1_off
+        ;; Verify Mach-O magic (`0xFEEDFACF`) sits at an 8-byte aligned offset inside both members.
+        t/expect. readU32Le bs (ran1_off + 60 + 4) == 0xFEEDFACF or readU32Le bs (ran1_off + 60 + 8) == 0xFEEDFACF
+        t/expect. /str/contains bs "z.o"
+        t/expect. /str/contains bs "a.o"

@@ -22,8 +22,10 @@ private PLATFORM_MACOS : U32 = 1
 
 private S_REGULAR : U32 = 0x0
 private S_ZEROFILL : U32 = 0x1
+private S_MOD_INIT_FUNC_POINTERS : U32 = 0x9
 private S_THREAD_LOCAL_REGULAR : U32 = 0x11
 private S_THREAD_LOCAL_ZEROFILL : U32 = 0x12
+private S_THREAD_LOCAL_VARIABLES : U32 = 0x13
 private S_ATTR_PURE_INSTRUCTIONS : U32 = 0x80000000
 private S_ATTR_SOME_INSTRUCTIONS : U32 = 0x00000400
 private S_ATTR_DEBUG : U32 = 0x02000000
@@ -87,6 +89,8 @@ private machoSectName = fun kind: sec/SectionKind, name: ptr $Rn slice U8 -> ptr
             .bss => "__bss"
             .tdata => "__thread_data"
             .tbss => "__thread_bss"
+            .tlv_vars => "__thread_vars"
+            .init_array => "__mod_init_func"
             .eh_frame => "__eh_frame"
             .custom_ro => "__tess_meta"
             _ => "__tess_data"
@@ -97,6 +101,8 @@ private machoSecFlags = fun kind: sec/SectionKind -> U32.
         .bss => S_ZEROFILL
         .tdata => S_THREAD_LOCAL_REGULAR
         .tbss => S_THREAD_LOCAL_ZEROFILL
+        .tlv_vars => S_THREAD_LOCAL_VARIABLES
+        .init_array => S_MOD_INIT_FUNC_POINTERS
         .debug => S_REGULAR bor S_ATTR_DEBUG
         _ => S_REGULAR
 
@@ -150,11 +156,11 @@ private appendMachoReloc = fun
             .arm64_add_abs_lo12_nc => 4
             .arm64_adr_got_page => 5
             .arm64_ld64_got_lo12_nc => 6
-            .arm64_tlsle_hi12 => 8
-            .arm64_tlsle_lo12 => 9
+            .arm64_tlsle_hi12 | .macho_arm64_tlvp_page21 => 8
+            .arm64_tlsle_lo12 | .macho_arm64_tlvp_pageoff12 => 9
             _ => 0
         pcrel : U32 = match rel.kind.
-            .arm64_call26 | .arm64_jump26 | .arm64_adr_prel_pg_hi21 | .arm64_adr_got_page | .arm64_tlsle_hi12 => 1
+            .arm64_call26 | .arm64_jump26 | .arm64_adr_prel_pg_hi21 | .arm64_adr_got_page | .arm64_tlsle_hi12 | .macho_arm64_tlvp_page21 => 1
             _ => 0
         len_log2 : U32 = if rel.kind == .abs64. 3 else 2
         sec/pushU32 out (/instr/castWrap U32 rel.offset)
@@ -166,7 +172,7 @@ private appendMachoReloc = fun
             .pc32 => 1
             .plt32 => 2
             .gotpcrel => 3
-            .gottpoff => 9
+            .gottpoff | .macho_x64_tlv => 9
             _ => 0
         pcrel : U32 = if rel.kind == .abs64 or rel.kind == .abs32. 0 else 1
         len_log2 : U32 = if rel.kind == .abs64. 3 else 2

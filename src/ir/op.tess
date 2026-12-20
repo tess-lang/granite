@@ -22,6 +22,7 @@ public DataKind = enum [/attr/backing U8] {
     .tdata = 3
     .tbss = 4
     .custom = 5
+    .init_array = 6
 }
 
 ;;; Static data relocation kind.
@@ -202,6 +203,11 @@ public Opcode = enum [/attr/backing U8] {
     .dbg_value = 76
     .dbg_declare = 77
     .frame_note = 78
+
+    ;; Low-level machine introspection & inline assembly
+    .frame_addr = 79
+    .return_addr = 80
+    .inline_asm = 81
 }
 
 ;;; Returns `true` if `op` terminates a basic block.
@@ -222,7 +228,7 @@ public hasSideEffects = fun op: Opcode -> Bool.
         .sdiv | .udiv | .srem | .urem => true
         .load | .store | .memcpy | .memfill => true
         .atomic_load | .atomic_store | .atomic_rmw | .atomic_cas | .fence => true
-        .call | .call_indirect => true
+        .call | .call_indirect | .inline_asm => true
         .jmp | .br_if | .br_table | .ret | .trap | .unreachable => true
         .dbg_value | .dbg_declare | .frame_note => true
         _ => false
@@ -315,11 +321,14 @@ public opcodeName = fun op: Opcode -> ptr 'Constant slice U8.
         .dbg_value => "dbg_value"
         .dbg_declare => "dbg_declare"
         .frame_note => "frame_note"
+        .frame_addr => "frame_addr"
+        .return_addr => "return_addr"
+        .inline_asm => "inline_asm"
 
 ;;; Parses an `Opcode` from its canonical `.tssa` mnemonic.
 public parseOpcode = fun s: ptr $Rs slice U8 -> opt Opcode with [/mem/Read Rs].
     i = local U8 0
-    while i <= 78.
+    while i <= 81.
         op : Opcode = /unsafe/eraseAction (/refl/bitCast Opcode i)
         when /str/eql s (opcodeName op). return op
         i <- i + 1
@@ -400,6 +409,7 @@ public dataKindName = fun k: DataKind -> ptr 'Constant slice U8.
         .tdata => "tdata"
         .tbss => "tbss"
         .custom => "custom"
+        .init_array => "init_array"
 
 ;;; Parses a `DataKind` from its canonical text name.
 public parseDataKind = fun s: ptr $Rs slice U8 -> opt DataKind with [/mem/Read Rs].
@@ -409,6 +419,7 @@ public parseDataKind = fun s: ptr $Rs slice U8 -> opt DataKind with [/mem/Read R
     when /str/eql s "tdata". return .tdata
     when /str/eql s "tbss". return .tbss
     when /str/eql s "custom". return .custom
+    when /str/eql s "init_array". return .init_array
     null
 
 ;;; Returns the canonical text name of an `AtomicRmwOp`.
