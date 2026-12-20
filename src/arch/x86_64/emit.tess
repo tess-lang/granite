@@ -1199,6 +1199,8 @@ private emitIntBitInst = fun
             if ix.ty == .i64.
                 emitX86 text (x86/Instruction.binary .bsr (rOp (abi/gpr64 abi/scratch_gpr1)) (rOp (abi/gpr64 abi/scratch_gpr0)))
                 emitX86 text (x86/Instruction.binary .xor (rOp (abi/gpr64 abi/scratch_gpr1)) (iOp 63))
+                ;; `xor` clobbers `ZF` from `bsr` (setting `ZF=1` when MSB is set), so re-test the original operand.
+                emitX86 text (x86/Instruction.binary .test (rOp (abi/gpr64 abi/scratch_gpr0)) (rOp (abi/gpr64 abi/scratch_gpr0)))
                 loadImm64 text abi/scratch_gpr0 64
                 emitX86 text (x86/Instruction.binary .cmove (rOp (abi/gpr64 abi/scratch_gpr1)) (rOp (abi/gpr64 abi/scratch_gpr0)))
             else
@@ -1210,6 +1212,7 @@ private emitIntBitInst = fun
                 emitX86 text (x86/Instruction.binary .xor (rOp (abi/gpr32 abi/scratch_gpr1)) (iOp 31))
                 when bits < 32.
                     emitX86 text (x86/Instruction.binary .sub (rOp (abi/gpr32 abi/scratch_gpr1)) (iOp (I64 (32 - bits))))
+                emitX86 text (x86/Instruction.binary .test (rOp (abi/gpr32 abi/scratch_gpr0)) (rOp (abi/gpr32 abi/scratch_gpr0)))
                 loadImm64 text abi/scratch_gpr0 (U64 bits)
                 emitX86 text (x86/Instruction.binary .cmove (rOp (abi/gpr32 abi/scratch_gpr1)) (rOp (abi/gpr32 abi/scratch_gpr0)))
             storeGprFrom text ectx alloc abi/scratch_gpr1 ix.res0
