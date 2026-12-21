@@ -13,7 +13,7 @@ prs = ~/ir/parse
 pipe = ~/opt/pipeline
 comp = ~/compile
 
-private lib_version = "0.3.0"
+private lib_version = "0.4.0"
 
 ;;; Opaque handle to an SSA compilation module (`GrModule*`).
 public GrModule = newtype Opaque
