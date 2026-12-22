@@ -12,7 +12,7 @@ coff = ~/obj/coff
 
 private test_heap = shared (array 6291456 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -71,11 +71,11 @@ private buildWin64Sample = fun R: Region -> m/Module R
         _ = b.ret res
         mod
 
-test win64_coff_header_seh_and_determinism = fun () -> () with [
+test win64_coff_header_seh_and_determinism = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         m1 = local buildWin64Sample 'Shared
         defer m1.deinit ()
         c1 = local comp/compileModule 'Shared @m1 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
@@ -102,11 +102,11 @@ test win64_coff_header_seh_and_determinism = fun () -> () with [
         t/expect. c2.isOk ()
         t/expect. /mem/eql (c1.obj_bytes.slice ()) (c2.obj_bytes.slice ())
 
-test aarch64_windows_coff_machine_header = fun () -> () with [
+test aarch64_windows_coff_machine_header = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         target = tgt/Target{ .arch = .aarch64, .os = .windows, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
@@ -129,11 +129,11 @@ test aarch64_windows_coff_machine_header = fun () -> () with [
         t/expectEqual (U16 0xAA64) (readU16Le bs 0)
         t/expect. /str/contains bs "arm_win_add"
 
-test coff_extended_relocations_overflow_header = fun () -> () with [
+test coff_extended_relocations_overflow_header = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         target = tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
         obj = local (sec/ObjFile 'Shared).init target
         defer obj.deinit ()

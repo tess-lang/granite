@@ -14,7 +14,7 @@ comp = ~/compile
 
 private test_heap = shared (array 1048576 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -24,11 +24,11 @@ private withHeap = fun body: fun () -> () with [
         t/expect. fl.initSlice test_heap[0 ..< 1048576]
         fl.run body
 
-test parallel_move_cycle_and_spill_resolution = fun () -> () with [
+test parallel_move_cycle_and_spill_resolution = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Simultaneous 3-cycle `r0 <- r2, r1 <- r0, r2 <- r1` plus spill-to-spill `s1 <- s0`.
         mvs = local [
             vr/ParallelMove{ .ty = .i64, .src = vr/locReg .gpr 2, .dst = vr/locReg .gpr 0 }
@@ -63,11 +63,11 @@ test parallel_move_cycle_and_spill_resolution = fun () -> () with [
         t/expectEqual (I64 200) regs[2]
         t/expectEqual (I64 999) spills[1]
 
-test parallel_move_cycle_with_spill_to_spill = fun () -> () with [
+test parallel_move_cycle_with_spill_to_spill = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Mixed reg + spill-to-spill cycle: `s0 <- r0, s1 <- s0, r0 <- s1` must not clobber cycle-break scratch.
         mvs = local [
             vr/ParallelMove{ .ty = .i64, .src = vr/locReg .gpr 0, .dst = vr/locSpill .gpr 0 }
@@ -97,11 +97,11 @@ test parallel_move_cycle_with_spill_to_spill = fun () -> () with [
         t/expectEqual (I64 11) spills[0]
         t/expectEqual (I64 22) spills[1]
 
-test braun_hack_high_register_pressure_and_call_spilling = fun () -> () with [
+test braun_hack_high_register_pressure_and_call_spilling = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mod = local (m/Module 'Shared).init tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
         defer mod.deinit ()
 
@@ -151,11 +151,11 @@ test braun_hack_high_register_pressure_and_call_spilling = fun () -> () with [
         t/expect. co.isOk ()
         t/expect. co.disasm.len () > 0
 
-test x86_64_elf64_emit_header_and_determinism = fun () -> () with [
+test x86_64_elf64_emit_header_and_determinism = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         buildDemo = fun R: Region -> m/Module R with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             mod = local (m/Module R).init tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .pic }
             unwind defer mod.deinit ()
@@ -203,11 +203,11 @@ test x86_64_elf64_emit_header_and_determinism = fun () -> () with [
         t/expect. c2.isOk ()
         t/expect. /mem/eql (c1.obj_bytes.slice ()) (c2.obj_bytes.slice ())
 
-test x86_64_staged_reverse_order_matches_compile_module = fun () -> () with [
+test x86_64_staged_reverse_order_matches_compile_module = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         buildSwitchPair = fun R: Region -> m/Module R with [
             /mem/ReadWrite R
             /mem/Alloc R
@@ -295,9 +295,9 @@ test x86_64_staged_reverse_order_matches_compile_module = fun () -> () with [
         t/expect. out_stg.isOk ()
         t/expect. /mem/eql (out_seq.obj_bytes.slice ()) (out_stg.obj_bytes.slice ())
 
-test debug_ops_preserve_identical_machine_code_and_collect_ranges = fun () -> ()
+test debug_ops_preserve_identical_machine_code_and_collect_ranges = fun -> ()
     with [/mem/ReadWrite 'Shared, /ctrl/Err].
-        withHeap. fun ().
+        withHeap fun.
             buildMod = fun R: Region, with_dbg: Bool -> m/Module R
                 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                     mod = local (m/Module R).init tgt/Target{ .arch = .x86_64, .os = .linux }

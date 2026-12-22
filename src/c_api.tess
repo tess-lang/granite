@@ -138,9 +138,9 @@ private OwnedBuf = struct {
 }
 
 private runCAlloc = fun
-    body: fun () -> $O with [/mem/Alloc 'C, /ctrl/Err, ...$Rest]
+    body: fun -> $O with [/mem/Alloc 'C, /ctrl/Err, ...$Rest]
 -> opt O with [/mem/ReadWrite 'C, /host/Interop, ...Rest].
-    /c/c_allocator.run. fun ().
+    /c/c_allocator.run fun.
         (body ()) catch null
 
 private sliceFromCIn = fun p: opt ptr 'CIn buffer U8, len: USize -> ptr 'CIn slice U8.
@@ -207,7 +207,7 @@ private toSourceLoc = fun loc: GrSourceLoc -> op/SourceLoc.
 
 private allocBufferFromList = fun src: ptr $Rs (/mem/ArrayList 'C U8) -> opt ptr 'C GrBuffer
     with [/mem/Read Rs, /mem/ReadWrite 'C, /host/Interop].
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             p = /mem/create 'C OwnedBuf
             p.* <- OwnedBuf{}
             sl = src.slice ()
@@ -221,7 +221,7 @@ private allocBufferFromList = fun src: ptr $Rs (/mem/ArrayList 'C U8) -> opt ptr
 
 ;;; Returns the NUL-terminated `libgranite` version string.
 public gr_version = external "c"/"gr_version"
-    fun () -> /c/NonNullConstCStr.
+    fun -> /c/NonNullConstCStr.
         lib_version.ptr
 
 ;;; Returns a default `GrTarget` for the requested architecture, OS, and code model.
@@ -238,7 +238,7 @@ public gr_target_default_cc = external "c"/"gr_target_default_cc"
 public gr_module_new = external "c"/"gr_module_new"
     fun target: GrTarget -> opt ptr 'C GrModule with [/mem/ReadWrite 'C, /host/Interop].
         t = toTarget target
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             p = /mem/create 'C (m/Module 'C)
             p.* <- (m/Module 'C).init t
             p
@@ -251,7 +251,7 @@ public gr_module_free = external "c"/"gr_module_free"
     fun mod: opt ptr 'C GrModule -> () with [/mem/ReadWrite 'C, /host/Interop].
         when mod is val raw.
             mp = castMod raw
-            _ = runCAlloc. fun ().
+            _ = runCAlloc fun.
                 mp.deinit ()
                 /mem/destroy mp
                 ()
@@ -261,7 +261,7 @@ public gr_module_parse = external "c"/"gr_module_parse"
     fun src_ptr: opt ptr 'CIn buffer U8, src_len: USize -> opt ptr 'C GrModule
     with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         src = sliceFromCIn src_ptr src_len
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             parsed = prs/parseModule 'C src
             p = /mem/create 'C (m/Module 'C)
             p.* <- parsed
@@ -276,7 +276,7 @@ public gr_module_format = external "c"/"gr_module_format"
     with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return null
         mp = castMod raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             p = /mem/create 'C OwnedBuf
             p.* <- OwnedBuf{}
             unwind defer do
@@ -299,7 +299,7 @@ public gr_module_verify = external "c"/"gr_module_verify"
             .message = "null GrModule pointer".ptr
         }
         mp = castMod raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             r = ver/verifyModule 'C mp
             GrVerifyResult{
                 .err = GrVerifyError r.err
@@ -320,7 +320,7 @@ public gr_module_optimize = external "c"/"gr_module_optimize"
         raw = mod orelse return false
         mp = castMod raw
         lv = pipe/OptLevel level
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             pipe/optimizeModule 'C mp lv
             true
         res orelse false
@@ -335,7 +335,7 @@ public gr_module_compile_object_ex = external "c"/"gr_module_compile_object_ex"
         mp = castMod raw
         lv = pipe/OptLevel level
         dl = tgt/DebugInfoLevel debug_level
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             co = local comp/compileModule 'C mp comp/CompileOptions{ .opt_level = lv, .verify_ir = true, .emit_disasm = false, .debug_info = dl }
             defer co.deinit ()
             unless co.isOk (). return null
@@ -364,7 +364,7 @@ public gr_module_disasm = external "c"/"gr_module_disasm"
         raw = mod orelse return null
         mp = castMod raw
         lv = pipe/OptLevel level
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             co = local comp/compileModule 'C mp comp/CompileOptions{ .opt_level = lv, .verify_ir = true, .emit_disasm = true }
             defer co.deinit ()
             unless co.isOk (). return null
@@ -398,7 +398,7 @@ public gr_module_declare_symbol = external "c"/"gr_module_declare_symbol"
         raw = mod orelse return 0xFFFFFFFF
         mp = castMod raw
         nm = cstrSliceIn name
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (mp.declareSymbol nm (op/SymKind kind) (op/Linkage linkage) is_tls).raw ()
         res orelse 0xFFFFFFFF
 
@@ -409,7 +409,7 @@ public gr_module_add_source_file = external "c"/"gr_module_add_source_file"
         raw = mod orelse return 0xFFFFFFFF
         mp = castMod raw
         p = cstrSliceIn path
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (mp.addSourceFile p).raw ()
         res orelse 0xFFFFFFFF
 
@@ -424,7 +424,7 @@ public gr_module_add_agg_layout = external "c"/"gr_module_add_agg_layout"
     -> U32 with [/mem/Read 'CIn, /mem/ReadWrite 'C, /host/Interop].
         raw = mod orelse return 0xFFFFFFFF
         mp = castMod raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             tmp = local (/mem/ArrayList 'C tgt/AggField).empty
             defer tmp.deinit ()
             when fields is val fp, fields_len > 0.
@@ -453,7 +453,7 @@ public gr_module_add_data = external "c"/"gr_module_add_data"
         mp = castMod raw
         nm = cstrSliceIn name
         bs = sliceFromCIn bytes bytes_len
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             rs = local (/mem/ArrayList 'C m/DataReloc).empty
             defer rs.deinit ()
             when relocs is val rp, relocs_len > 0.
@@ -483,7 +483,7 @@ public gr_module_add_data_zero = external "c"/"gr_module_add_data_zero"
         raw = mod orelse return 0xFFFFFFFF
         mp = castMod raw
         nm = cstrSliceIn name
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (mp.addDataZero nm (op/Linkage linkage) is_tls align zero_len).raw ()
         res orelse 0xFFFFFFFF
 
@@ -498,7 +498,7 @@ public gr_module_add_func = external "c"/"gr_module_add_func"
         raw = mod orelse return 0xFFFFFFFF
         mp = castMod raw
         nm = cstrSliceIn name
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (mp.addFunc nm (op/Linkage linkage) (tgt/CallConv cc)).raw ()
         res orelse 0xFFFFFFFF
 
@@ -511,7 +511,7 @@ public gr_builder_new = external "c"/"gr_builder_new"
         mp = castMod raw
         when USize func_id >= mp.funcs.len (). return null
         fp = mp.getFuncPtr (ids/FuncId.fromRaw func_id)
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             p = /mem/create 'C (bld/FuncBuilder 'C)
             p.* <- (bld/FuncBuilder 'C).init fp
             p
@@ -524,7 +524,7 @@ public gr_builder_free = external "c"/"gr_builder_free"
     fun builder: opt ptr 'C GrBuilder -> () with [/mem/ReadWrite 'C, /host/Interop].
         when builder is val raw.
             bp = castBld raw
-            _ = runCAlloc. fun ().
+            _ = runCAlloc fun.
                 /mem/destroy bp
                 ()
 
@@ -559,7 +559,7 @@ public gr_builder_set_display_name = external "c"/"gr_builder_set_display_name"
         when nm.len == 0. return false
         mp = castMod m_raw
         bp = castBld b_raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             bp.setDisplayName (mp.intern nm)
             true
         res orelse false
@@ -582,7 +582,7 @@ public gr_builder_add_debug_var = external "c"/"gr_builder_add_debug_var"
         when nm.len == 0. return 0xFFFFFFFF
         mp = castMod m_raw
         bp = castBld b_raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             vid = bp.addDebugVar m/DebugVar{
                 .name = mp.intern nm
                 .ty = tgt/Type ty
@@ -599,7 +599,7 @@ public gr_build_dbg_value = external "c"/"gr_build_dbg_value"
     with [/mem/ReadWrite 'C, /host/Interop].
         b_raw = builder orelse return false
         bp = castBld b_raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             _ = bp.dbgValue (ids/VarId.fromRaw var_id) (ids/ValueId.fromRaw val_id)
             true
         res orelse false
@@ -610,7 +610,7 @@ public gr_build_dbg_declare = external "c"/"gr_build_dbg_declare"
     with [/mem/ReadWrite 'C, /host/Interop].
         b_raw = builder orelse return false
         bp = castBld b_raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             _ = bp.dbgDeclare (ids/VarId.fromRaw var_id) (ids/SlotId.fromRaw slot_id) byte_off
             true
         res orelse false
@@ -621,7 +621,7 @@ public gr_build_frame_note = external "c"/"gr_build_frame_note"
     with [/mem/ReadWrite 'C, /host/Interop].
         b_raw = builder orelse return false
         bp = castBld b_raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             _ = bp.frameNote (op/FrameNoteKind kind) tag (/mem/emptySlice 'Constant ids/ValueId)
             true
         res orelse false
@@ -632,7 +632,7 @@ public gr_builder_add_abi_param = external "c"/"gr_builder_add_abi_param"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return false
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             bp.addAbiParam (toAbiParam param)
             true
         res orelse false
@@ -649,7 +649,7 @@ public gr_builder_create_block = external "c"/"gr_builder_create_block"
     fun builder: opt ptr 'C GrBuilder -> U32 with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.createBlock ()).raw ()
         res orelse 0xFFFFFFFF
 
@@ -666,7 +666,7 @@ public gr_builder_add_block_param = external "c"/"gr_builder_add_block_param"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.addBlockParam (ids/BlockId.fromRaw block_id) (tgt/Type ty)).raw ()
         res orelse 0xFFFFFFFF
 
@@ -676,7 +676,7 @@ public gr_builder_add_slot = external "c"/"gr_builder_add_slot"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.addStackSlot size align ids/StrId.invalid).raw ()
         res orelse 0xFFFFFFFF
 
@@ -686,7 +686,7 @@ public gr_build_iconst = external "c"/"gr_build_iconst"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.iconst (tgt/Type ty) val_bits).raw ()
         res orelse 0xFFFFFFFF
 
@@ -696,7 +696,7 @@ public gr_build_fconst32 = external "c"/"gr_build_fconst32"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.fconst32 val_f32).raw ()
         res orelse 0xFFFFFFFF
 
@@ -706,7 +706,7 @@ public gr_build_fconst64 = external "c"/"gr_build_fconst64"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.fconst64 val_f64).raw ()
         res orelse 0xFFFFFFFF
 
@@ -716,7 +716,7 @@ public gr_build_unary = external "c"/"gr_build_unary"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.unary (op/Opcode opcode) (tgt/Type ty) (ids/ValueId.fromRaw a)).raw ()
         res orelse 0xFFFFFFFF
 
@@ -726,7 +726,7 @@ public gr_build_binary = external "c"/"gr_build_binary"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.binary (op/Opcode opcode) (tgt/Type ty) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
         res orelse 0xFFFFFFFF
 
@@ -736,7 +736,7 @@ public gr_build_binary_ovf = external "c"/"gr_build_binary_ovf"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return GrOvfPair{}
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             p = bp.binaryOvf (op/Opcode opcode) (tgt/Type ty) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)
             GrOvfPair{ .val = p.val.raw (), .overflow = p.overflow.raw () }
         res orelse GrOvfPair{}
@@ -747,7 +747,7 @@ public gr_build_icmp = external "c"/"gr_build_icmp"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.icmp (op/IcmpCond cond) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
         res orelse 0xFFFFFFFF
 
@@ -757,7 +757,7 @@ public gr_build_fcmp = external "c"/"gr_build_fcmp"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.fcmp (op/FcmpCond cond) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
         res orelse 0xFFFFFFFF
 
@@ -767,7 +767,7 @@ public gr_build_select = external "c"/"gr_build_select"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.select (tgt/Type ty) (ids/ValueId.fromRaw cond) (ids/ValueId.fromRaw t_val) (ids/ValueId.fromRaw f_val)).raw ()
         res orelse 0xFFFFFFFF
 
@@ -777,7 +777,7 @@ public gr_build_slot_addr = external "c"/"gr_build_slot_addr"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.slotAddr (ids/SlotId.fromRaw slot_id) byte_off).raw ()
         res orelse 0xFFFFFFFF
 
@@ -787,7 +787,7 @@ public gr_build_sym_addr = external "c"/"gr_build_sym_addr"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.symAddr (ids/SymId.fromRaw sym_id)).raw ()
         res orelse 0xFFFFFFFF
 
@@ -797,7 +797,7 @@ public gr_build_load = external "c"/"gr_build_load"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.load (tgt/Type ty) (ids/ValueId.fromRaw addr) byte_off align).raw ()
         res orelse 0xFFFFFFFF
 
@@ -807,7 +807,7 @@ public gr_build_store = external "c"/"gr_build_store"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return false
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             _ = bp.store (ids/ValueId.fromRaw addr) (ids/ValueId.fromRaw val_id) byte_off align
             true
         res orelse false
@@ -824,7 +824,7 @@ public gr_build_call = external "c"/"gr_build_call"
         raw = builder orelse return 0xFFFFFFFF
         bp = castBld raw
         av = valSliceIn args args_len
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             (bp.call (tgt/Type ret_ty) (ids/SymId.fromRaw callee_sym) av).raw ()
         res orelse 0xFFFFFFFF
 
@@ -839,7 +839,7 @@ public gr_build_jmp = external "c"/"gr_build_jmp"
         raw = builder orelse return false
         bp = castBld raw
         av = valSliceIn args args_len
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             _ = bp.jmp (ids/BlockId.fromRaw target_block) av
             true
         res orelse false
@@ -860,7 +860,7 @@ public gr_build_br_if = external "c"/"gr_build_br_if"
         bp = castBld raw
         ta = valSliceIn then_args then_len
         ea = valSliceIn else_args else_len
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             _ = bp.brIf (ids/ValueId.fromRaw cond) (ids/BlockId.fromRaw then_block) ta (ids/BlockId.fromRaw else_block) ea
             true
         res orelse false
@@ -877,7 +877,7 @@ public gr_build_br_table = external "c"/"gr_build_br_table"
         raw = builder orelse return false
         bp = castBld raw
         ts = blkSliceIn targets targets_len
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             jtid = bp.fn_ptr.addJumpTable (ids/BlockId.fromRaw default_block) ts
             _ = bp.brTable (ids/ValueId.fromRaw index) jtid
             true
@@ -890,7 +890,7 @@ public gr_build_ret = external "c"/"gr_build_ret"
         raw = builder orelse return false
         bp = castBld raw
         v_opt : opt ids/ValueId = if has_val. ids/ValueId.fromRaw val_id else null
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             _ = bp.ret v_opt
             true
         res orelse false
@@ -901,7 +901,7 @@ public gr_build_trap = external "c"/"gr_build_trap"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return false
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             _ = bp.trapInst code
             true
         res orelse false
@@ -912,7 +912,7 @@ public gr_build_unreachable = external "c"/"gr_build_unreachable"
     with [/mem/ReadWrite 'C, /host/Interop].
         raw = builder orelse return false
         bp = castBld raw
-        res = runCAlloc. fun ().
+        res = runCAlloc fun.
             _ = bp.unreachableInst ()
             true
         res orelse false
@@ -951,7 +951,7 @@ public gr_buffer_free = external "c"/"gr_buffer_free"
     fun buf: opt ptr 'C GrBuffer -> () with [/mem/ReadWrite 'C, /host/Interop].
         when buf is val raw.
             bp = castBuf raw
-            _ = runCAlloc. fun ().
+            _ = runCAlloc fun.
                 bp.bytes.deinit ()
                 /mem/destroy bp
                 ()

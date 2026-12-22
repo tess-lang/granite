@@ -39,7 +39,7 @@ public win64_scratch_fpr0 : U8 = 4
 public win64_scratch_fpr1 : U8 = 5
 
 ;;; Returns the Braun-Hack `RegBankConfig` for Microsoft Win64 (`windows-x86_64`).
-public win64RegBankConfig = fun () -> vr/RegBankConfig.
+public win64RegBankConfig = fun -> vr/RegBankConfig.
     vr/RegBankConfig{
         ;; Caller-saved allocatable GPRs: rax(0), rcx(1), rdx(2), r8(8), r9(9) (`r10`, `r11` scratch)
         .gpr_caller_mask = (U64 1 bshl 0) bor (U64 1 bshl 1) bor (U64 1 bshl 2) bor (U64 1 bshl 8) bor (U64 1 bshl 9)

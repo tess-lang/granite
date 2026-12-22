@@ -431,11 +431,11 @@ private buildOracleModule = fun R: Region, target: tgt/Target -> m/Module R
 
         mod
 
-public main = fun () -> () with [/host/Interop].
+public main = fun -> () with [/host/Interop].
     :'Work do
         do
-            (/mem/systemAllocator 'Work).run. fun ().
-                (/fs/hostFsWrite 'Work).run. fun ().
+            (/mem/systemAllocator 'Work).run fun.
+                (/fs/hostFsWrite 'Work).run fun.
                     out_dir : ptr 'Constant slice U8 = if /host/argsCount () > 0.
                         /host/arg 0
                     else

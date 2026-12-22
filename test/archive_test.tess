@@ -10,7 +10,7 @@ arch = ~/obj/archive
 
 private test_heap = shared (array 4194304 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -56,8 +56,8 @@ private compileSingleFuncObj = fun
     out.appendSlice (cout.obj_bytes.slice ())
     out
 
-test gnu_elf64_archive_short_and_long_names = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test gnu_elf64_archive_short_and_long_names = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         target = tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
         o1 = local compileSingleFuncObj 'Shared target "alpha_fn" 11
         defer o1.deinit ()
@@ -90,8 +90,8 @@ test gnu_elf64_archive_short_and_long_names = fun () -> () with [/mem/ReadWrite 
         t/expect. /str/contains bs "beta_fn"
         t/expect. /str/contains bs "very_long_member_object_name.o/\n"
 
-test gnu_win64_coff_archive_symbol_index = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test gnu_win64_coff_archive_symbol_index = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         target = tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
         o1 = local compileSingleFuncObj 'Shared target "win_sym_one" 1
         defer o1.deinit ()
@@ -112,11 +112,11 @@ test gnu_win64_coff_archive_symbol_index = fun () -> () with [/mem/ReadWrite 'Sh
         t/expect. /str/contains bs "win_sym_one"
         t/expect. /str/contains bs "win_sym_two_very_long_name"
 
-test bsd_macho_archive_sorted_symdef_and_alignment = fun () -> () with [
+test bsd_macho_archive_sorted_symdef_and_alignment = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         target = tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
         o1 = local compileSingleFuncObj 'Shared target "zeta_fn" 100
         defer o1.deinit ()

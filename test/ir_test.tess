@@ -12,7 +12,7 @@ prs = ~/ir/parse
 
 private test_heap = shared (array 524288 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -22,8 +22,8 @@ private withHeap = fun body: fun () -> () with [
         t/expect. fl.initSlice test_heap[0 ..< 524288]
         fl.run body
 
-test builder_and_verify_loop_sum = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test builder_and_verify_loop_sum = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         mod = local (m/Module 'Shared).init tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
         defer mod.deinit ()
 
@@ -65,8 +65,8 @@ test builder_and_verify_loop_sum = fun () -> () with [/mem/ReadWrite 'Shared, /c
         res = ver/verifyModule 'Shared @mod
         t/expect. ver/isOk res
 
-test verify_rejects_dominance_violation = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test verify_rejects_dominance_violation = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         mod = local (m/Module 'Shared).init tgt/Target{}
         defer mod.deinit ()
 
@@ -99,11 +99,11 @@ test verify_rejects_dominance_violation = fun () -> () with [/mem/ReadWrite 'Sha
         res = ver/verifyModule 'Shared @mod
         t/expect. res.err == .dominance_violation
 
-test verify_rejects_branch_arg_and_type_mismatches = fun () -> () with [
+test verify_rejects_branch_arg_and_type_mismatches = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Wrong branch argument count.
         mod1 = local (m/Module 'Shared).init tgt/Target{}
         defer mod1.deinit ()
@@ -141,8 +141,8 @@ test verify_rejects_branch_arg_and_type_mismatches = fun () -> () with [
         _ = b3.iconst .i32 7
         t/expect. (ver/verifyModule 'Shared @mod3).err == .missing_terminator
 
-test format_parse_roundtrip_identity = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test format_parse_roundtrip_identity = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         mod = local (m/Module 'Shared).init tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
         defer mod.deinit ()
 

@@ -23,7 +23,7 @@ public calleeFpr = fun i: USize -> U8.
 
 ;;; Returns the Braun-Hack `RegBankConfig` for `aarch64` (AAPCS64 / Darwin AAPCS64).
 ;;; Reserves `x16`/`x17` (scratch), `x18` (platform register on Darwin/Windows), `x29` (FP), `x30` (LR), `sp`.
-public aarch64RegBankConfig = fun () -> vr/RegBankConfig.
+public aarch64RegBankConfig = fun -> vr/RegBankConfig.
     vr/RegBankConfig{
         ;; Caller-saved GPRs: x0..x15 (bits 0..15)
         .gpr_caller_mask = 0xFFFF

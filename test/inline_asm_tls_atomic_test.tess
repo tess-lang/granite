@@ -12,7 +12,7 @@ comp = ~/compile
 
 private test_heap = shared (array 6291456 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -22,8 +22,8 @@ private withHeap = fun body: fun () -> () with [
         t/expect. fl.initSlice test_heap[0 ..< 6291456]
         fl.run body
 
-test x64_inline_asm_naked_and_frame_ops = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test x64_inline_asm_naked_and_frame_ops = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         target = tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
@@ -84,11 +84,11 @@ test x64_inline_asm_naked_and_frame_ops = fun () -> () with [/mem/ReadWrite 'Sha
         t/expect. /str/contains (cout.disasm.slice ()) "ud2"
         t/expect. /str/contains (cout.obj_bytes.slice ()) ".init_array"
 
-test macho64_native_tlv_init_array_and_darwin_varargs = fun () -> () with [
+test macho64_native_tlv_init_array_and_darwin_varargs = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         ;; Test both `aarch64` macOS and `x86_64` macOS TLV + `__mod_init_func`.
         arches = local (array 2 tgt/Arch) [.aarch64, .x86_64]
         ai = local USize 0
@@ -141,8 +141,8 @@ test macho64_native_tlv_init_array_and_darwin_varargs = fun () -> () with [
             mod.deinit ()
             ai <- ai + 1
 
-test coff64_init_array_section = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test coff64_init_array_section = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         target = tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()

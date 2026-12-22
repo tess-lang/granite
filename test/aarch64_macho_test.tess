@@ -11,7 +11,7 @@ comp = ~/compile
 
 private test_heap = shared (array 1048576 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -85,11 +85,11 @@ private buildArm64Sample = fun R: Region, target: tgt/Target -> m/Module R
         _ = b.ret r
         mod
 
-test aarch64_elf64_emit_disasm_and_determinism = fun () -> () with [
+test aarch64_elf64_emit_disasm_and_determinism = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
         m1 = local buildArm64Sample 'Shared target
         defer m1.deinit ()
@@ -118,8 +118,8 @@ test aarch64_elf64_emit_disasm_and_determinism = fun () -> () with [
         t/expect. c2.isOk ()
         t/expect. /mem/eql (c1.obj_bytes.slice ()) (c2.obj_bytes.slice ())
 
-test aarch64_macho64_emit_and_header = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test aarch64_macho64_emit_and_header = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         target = tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
         m1 = local buildArm64Sample 'Shared target
         defer m1.deinit ()
@@ -140,8 +140,8 @@ test aarch64_macho64_emit_and_header = fun () -> () with [/mem/ReadWrite 'Shared
         t/expect. /str/contains bs "_arm_kernel"
         t/expect. /str/contains bs "_ext_sink"
 
-test x86_64_macho64_emit_and_header = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test x86_64_macho64_emit_and_header = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         target = tgt/Target{ .arch = .x86_64, .os = .macos, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
@@ -167,11 +167,11 @@ test x86_64_macho64_emit_and_header = fun () -> () with [/mem/ReadWrite 'Shared,
         t/expectEqual (U32 0) (readU32Le bs 24)
         t/expect. /str/contains bs "_mac_add"
 
-test aarch64_large_frame_spill_load_preserves_scratch_gpr0 = fun () -> () with [
+test aarch64_large_frame_spill_load_preserves_scratch_gpr0 = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
@@ -223,11 +223,11 @@ test aarch64_large_frame_spill_load_preserves_scratch_gpr0 = fun () -> () with [
         t/expect. /str/contains dis "adr x17, "
         t/expect. /str/contains dis "br x16"
 
-test aarch64_macho64_underscore_symbol_and_abs64_addend = fun () -> () with [
+test aarch64_macho64_underscore_symbol_and_abs64_addend = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         target = tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
@@ -262,11 +262,11 @@ test aarch64_macho64_underscore_symbol_and_abs64_addend = fun () -> () with [
         needle = local [U8 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0]
         t/expect. /str/contains bs (@needle)[0 ..< 8]
 
-test aarch64_large_frame_byval_struct_call_preserves_scratch_gpr0 = fun () -> () with [
+test aarch64_large_frame_byval_struct_call_preserves_scratch_gpr0 = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
@@ -306,11 +306,11 @@ test aarch64_large_frame_byval_struct_call_preserves_scratch_gpr0 = fun () -> ()
         t/expect. /str/contains dis "str x9, [x17]"
         t/expect. /str/contains dis "ldur x9, [x16, #8]"
 
-test aarch64_large_frame_spill_cycle_preserves_scratch_gpr0 = fun () -> () with [
+test aarch64_large_frame_spill_cycle_preserves_scratch_gpr0 = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
@@ -363,11 +363,11 @@ test aarch64_large_frame_spill_cycle_preserves_scratch_gpr0 = fun () -> () with 
         t/expect. not /str/contains dis "str x17, [x16]"
         t/expect. /str/contains dis "str x17, [x9]"
 
-test aarch64_large_frame_ovf_spill_preserves_res1 = fun () -> () with [
+test aarch64_large_frame_ovf_spill_preserves_res1 = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
@@ -409,11 +409,11 @@ test aarch64_large_frame_ovf_spill_preserves_res1 = fun () -> () with [
         t/expect. /str/contains dis "stur x17, [x29, #"
         t/expect. /str/contains dis "ldur x17, [x29, #"
 
-test aarch64_staged_reverse_order_matches_compile_module = fun () -> () with [
+test aarch64_staged_reverse_order_matches_compile_module = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         buildArmSwitchPair = fun R: Region, target: tgt/Target -> m/Module R
             with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 mod = local (m/Module R).init target

@@ -11,7 +11,7 @@ ids = ~/ir/ids
 
 private test_heap = shared (array 2097152 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -101,8 +101,8 @@ private buildSampleDebugMod = fun targ: tgt/Target, cc: tgt/CallConv -> m/Module
         _ = b.ret sum
         md
 
-test elf64_dwarf_trace_and_tess_dbg_tiers = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test elf64_dwarf_trace_and_tess_dbg_tiers = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         t_x64 = tgt/Target{ .arch = .x86_64, .os = .linux }
 
         ;; `.none` mode omits DWARF and `.tess_dbg` sections.
@@ -157,8 +157,8 @@ test elf64_dwarf_trace_and_tess_dbg_tiers = fun () -> () with [/mem/ReadWrite 'S
         t/expect. containsBytes b2 "Heap"
         t/expect. /mem/eql b2 (o2b.obj_bytes.slice ())
 
-test macho64_aarch64_dwarf_and_tess_dbg = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test macho64_aarch64_dwarf_and_tess_dbg = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         md = local buildSampleDebugMod tgt/Target{ .arch = .aarch64, .os = .macos } .aapcs64
         defer md.deinit ()
         obj = local comp/compileModule 'Shared @md comp/CompileOptions{ .debug_info = .full }
@@ -174,8 +174,8 @@ test macho64_aarch64_dwarf_and_tess_dbg = fun () -> () with [/mem/ReadWrite 'Sha
         t/expect. containsBytes bs "TDBG"
         t/expect. containsBytes bs "TTRC"
 
-test coff_win64_codeview_and_tess_dbg = fun () -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
-    withHeap. fun ().
+test coff_win64_codeview_and_tess_dbg = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
         md = local buildSampleDebugMod tgt/Target{ .arch = .x86_64, .os = .windows } .win64
         defer md.deinit ()
         obj = local comp/compileModule 'Shared @md comp/CompileOptions{ .debug_info = .full }

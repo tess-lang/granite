@@ -2,7 +2,7 @@
 
 private invalid_raw : U32 = 0xFFFFFFFF
 
-private makeId = fun () -> Type.
+private makeId = fun -> Type.
     newtype U32 with
         use /ops/Eq.derive Self
         invalid = Self invalid_raw

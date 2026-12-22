@@ -15,7 +15,7 @@ pipe = ~/opt/pipeline
 
 private test_heap = shared (array 524288 U8) undefined
 
-private withHeap = fun body: fun () -> () with [
+private withHeap = fun body: fun -> () with [
     /mem/Alloc 'Shared
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -42,11 +42,11 @@ private countOpcode = fun f: ptr $Rf (m/Function $Rm), opc: op/Opcode -> USize w
         bi <- bi + 1
     total
 
-test cfg_dominators_loop_depth_and_critical_edge_split = fun () -> () with [
+test cfg_dominators_loop_depth_and_critical_edge_split = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mod = local (m/Module 'Shared).init tgt/Target{}
         defer mod.deinit ()
 
@@ -94,11 +94,11 @@ test cfg_dominators_loop_depth_and_critical_edge_split = fun () -> () with [
         t/expect. splits >= 1
         t/expect. ver/isOk (ver/verifyModule 'Shared @mod)
 
-test constant_fold_and_branch_simplification = fun () -> () with [
+test constant_fold_and_branch_simplification = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mod = local (m/Module 'Shared).init tgt/Target{}
         defer mod.deinit ()
 
@@ -141,11 +141,11 @@ test constant_fold_and_branch_simplification = fun () -> () with [
         t/expectEqual (USize 0) (countOpcode fp .mul)
         t/expectEqual (USize 0) (countOpcode fp .br_if)
 
-test gvn_and_dce_eliminate_redundant_expressions = fun () -> () with [
+test gvn_and_dce_eliminate_redundant_expressions = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mod = local (m/Module 'Shared).init tgt/Target{}
         defer mod.deinit ()
 
@@ -181,11 +181,11 @@ test gvn_and_dce_eliminate_redundant_expressions = fun () -> () with [
         t/expectEqual (USize 0) (countOpcode fp .mul)
         t/expectEqual (USize 0) (countOpcode fp .sub)
 
-test mem2reg_promotes_scalar_loop_slot_and_preserves_escaped_slot = fun () -> () with [
+test mem2reg_promotes_scalar_loop_slot_and_preserves_escaped_slot = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
 ].
-    withHeap. fun ().
+    withHeap fun.
         mod = local (m/Module 'Shared).init tgt/Target{}
         defer mod.deinit ()
 

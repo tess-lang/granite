@@ -37,7 +37,7 @@ public scratch_fpr0 : U8 = 14
 public scratch_fpr1 : U8 = 15
 
 ;;; Returns the Braun-Hack `RegBankConfig` for System V AMD64 (`x86_64`).
-public sysvRegBankConfig = fun () -> vr/RegBankConfig.
+public sysvRegBankConfig = fun -> vr/RegBankConfig.
     vr/RegBankConfig{
         ;; Caller-saved allocatable GPRs: rax(0), rcx(1), rdx(2), rsi(6), rdi(7), r8(8), r9(9)
         .gpr_caller_mask = (U64 1 bshl 0) bor (U64 1 bshl 1) bor (U64 1 bshl 2) bor (U64 1 bshl 6) bor (U64 1 bshl 7) bor (U64 1 bshl 8) bor (U64 1 bshl 9)
