@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.5.0)'
+        required: true
+        default: 'v0.5.0'
+
+permissions:
+  contents: write
+
+env:
+  TESS_TOOLCHAIN: latest
+
+jobs:
+  build:
+    name: Build C Library (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            shared_ext: so
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+            shared_ext: so
+          - target: macos-aarch64
+            os: macos-latest
+            shared_ext: dylib
+          - target: windows-x86_64
+            os: windows-latest
+            shared_ext: ''
+
+    steps:
+      - name: Checkout granite
+        uses: actions/checkout@v4
+        with:
+          path: granite
+
+      - name: Checkout mica
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/mica
+          path: mica
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Tess toolchain via tessup (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TESSUP_TOOLCHAIN: ${{ env.TESS_TOOLCHAIN }}
+        run: |
+          (curl -fsSL https://tess-lang.dev/install.sh || curl -fsSL https://raw.githubusercontent.com/tess-lang/tessup/main/scripts/install.sh) | sh -s -- --no-modify-path --version "$TESSUP_TOOLCHAIN"
+          echo "$HOME/.tess/bin" >> "$GITHUB_PATH"
+          "$HOME/.tess/bin/tess" version
+
+      - name: Install Tess toolchain via tessup (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TESSUP_NO_MODIFY_PATH: '1'
+          TESSUP_TOOLCHAIN: ${{ env.TESS_TOOLCHAIN }}
+        run: |
+          irm https://tess-lang.dev/install.ps1 | iex
+          "$HOME\.tess\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$HOME\.tess\bin\tess.exe" version
+
+      - name: Build, verify & package libgranite (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        working-directory: granite
+        run: |
+          VER="${{ steps.tag.outputs.value }}"
+          TARGET="${{ matrix.target }}"
+          EXT="${{ matrix.shared_ext }}"
+          PKG="granite-${VER}-${TARGET}"
+
+          tess build libs -Dmode=release-safe
+          tess build test-c -Dmode=release-safe
+
+          STAGE="tess-out/release/stage/${PKG}"
+          OUT="tess-out/release/dist"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "${STAGE}/lib" "${STAGE}/include" "$OUT"
+
+          cp tess-out/lib/libgranite.a "tess-out/lib/libgranite.${EXT}" "${STAGE}/lib/"
+          cp tess-out/include/granite.h "${STAGE}/include/"
+          cp LICENSE README.md "${STAGE}/"
+
+          tar -C tess-out/release/stage -czf "${OUT}/${PKG}.tar.gz" "${PKG}"
+
+          if [ "$TARGET" = "linux-x86_64" ]; then
+            cp tess-out/include/granite.h "${OUT}/"
+          fi
+
+          cd "$OUT"
+          for f in *; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$f" > "${f}.sha256"
+            else
+              shasum -a 256 "$f" > "${f}.sha256"
+            fi
+          done
+          ls -la
+
+      - name: Build, verify & package granite (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: granite
+        env:
+          CC: gcc
+        run: |
+          VER="${{ steps.tag.outputs.value }}"
+          TARGET="${{ matrix.target }}"
+          PKG="granite-${VER}-${TARGET}"
+
+          tess build libs -Dmode=release-safe
+          tess build test-c -Dmode=release-safe
+
+          STAGE="tess-out/release/stage/${PKG}"
+          OUT="tess-out/release/dist"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "${STAGE}/lib" "${STAGE}/include" "$OUT"
+
+          cp tess-out/lib/granite.lib "${STAGE}/lib/"
+          cp tess-out/include/granite.h "${STAGE}/include/"
+          cp LICENSE README.md "${STAGE}/"
+
+          pwsh -NoProfile -Command "Compress-Archive -Path 'tess-out/release/stage/${PKG}' -DestinationPath '${OUT}/${PKG}.zip' -Force"
+
+          cd "$OUT"
+          sha256sum "${PKG}.zip" > "${PKG}.zip.sha256"
+          ls -la
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: granite-${{ matrix.target }}
+          path: granite/tess-out/release/dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.value }}
+          generate_release_notes: true
+          files: artifacts/*
