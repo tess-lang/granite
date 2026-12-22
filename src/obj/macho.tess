@@ -48,7 +48,7 @@ private MachoSecInfo = struct {
     .is_zerofill: Bool = false
 }
 
-private copyFixed16 = fun s: ptr $Rs slice U8 -> array 16 U8 with [/mem/Read Rs].
+private copyFixed16 = fun s: str $Rs -> array 16 U8 with [/mem/Read Rs].
     out = local [U8 0] ** 16
     n = if s.len < 16. s.len else USize 16
     i = local USize 0
@@ -65,13 +65,13 @@ private log2Align = fun al: U32 -> U32.
         p <- p + 1
     p
 
-private machoSegName = fun kind: sec/SectionKind -> ptr 'Constant slice U8.
+private machoSegName = fun kind: sec/SectionKind -> str 'Constant.
     match kind.
         .text | .rodata | .eh_frame | .custom_ro => "__TEXT"
         .debug => "__DWARF"
         _ => "__DATA"
 
-private machoSectName = fun kind: sec/SectionKind, name: ptr $Rn slice U8 -> ptr 'Constant slice U8
+private machoSectName = fun kind: sec/SectionKind, name: str $Rn -> str 'Constant
     with [/mem/Read Rn].
         when /str/eql name ".data.rel.ro". return "__const"
         when kind == .debug.
@@ -106,7 +106,7 @@ private machoSecFlags = fun kind: sec/SectionKind -> U32.
         .debug => S_REGULAR bor S_ATTR_DEBUG
         _ => S_REGULAR
 
-private addMachoStr = fun tab: ptr $Rt (/mem/ArrayList $R U8), s: ptr $Rs slice U8, add_underscore: Bool -> U32
+private addMachoStr = fun tab: ptr $Rt (/mem/ArrayList $R U8), s: str $Rs, add_underscore: Bool -> U32
     with [/mem/Read Rs, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         off = /instr/castWrap U32 (tab.len ())
         ;; Mach-O prefixes every external C/Tess symbol with `_`, even when the symbol name already begins with `_`.

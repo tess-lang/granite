@@ -7,11 +7,11 @@ m = ~/ir/module
 
 private Parser = fun R: Region, Rs: Region -> Type.
     newtype struct {
-        .src: ptr Rs slice U8
+        .src: str Rs
         .pos: USize = 0
         .line: U32 = 1
     } with
-        init = fun src: ptr Rs slice U8 -> Self. Self{ .src = src }
+        init = fun src: str Rs -> Self. Self{ .src = src }
 
         eof = fun self: ptr $R2 Self -> Bool with [/mem/Read R2, /mem/Read Rs].
             self.pos >= self.src.len
@@ -56,7 +56,7 @@ private Parser = fun R: Region, Rs: Region -> Type.
                 return true
             false
 
-        readWord = fun self: ptr $R2 Self -> ptr Rs slice U8 with [/mem/ReadWrite R2, /mem/Read Rs].
+        readWord = fun self: ptr $R2 Self -> str Rs with [/mem/ReadWrite R2, /mem/Read Rs].
             self.skipWs ()
             start = self.pos
             while self.pos < self.src.len.
@@ -66,7 +66,7 @@ private Parser = fun R: Region, Rs: Region -> Type.
                 self.pos <- self.pos + 1
             self.src[start ..< self.pos]
 
-        readSym = fun self: ptr $R2 Self -> ptr Rs slice U8 with [
+        readSym = fun self: ptr $R2 Self -> str Rs with [
             /mem/ReadWrite R2
             /mem/Read Rs
             /ctrl/Err
@@ -132,7 +132,7 @@ private Parser = fun R: Region, Rs: Region -> Type.
             else
                 /str/parseU64 w catch /ctrl/fail 'ParseError "invalid unsigned integer"
 
-private parsePrefixedU32 = fun w: ptr $Rs slice U8, pfx: ptr 'Constant slice U8 -> U32
+private parsePrefixedU32 = fun w: str $Rs, pfx: str 'Constant -> U32
     with [/mem/Read Rs, /ctrl/Err].
         unless /str/startsWith w pfx and w.len > pfx.len.
             /ctrl/fail 'ParseError "expected prefixed numeric identifier"
@@ -194,7 +194,7 @@ private parseBlockRef = fun
             p.expectByte (U8 ')')
     bid
 
-private lookupVal = fun vmap: ptr $Rv (/mem/HashMap $R U32 ids/ValueId), w: ptr $Rs slice U8 -> ids/ValueId
+private lookupVal = fun vmap: ptr $Rv (/mem/HashMap $R U32 ids/ValueId), w: str $Rs -> ids/ValueId
     with [/mem/Read Rv, /mem/Read R, /mem/Read Rs, /ctrl/Err].
         vn = parsePrefixedU32 w "v"
         vmap.get vn orelse /ctrl/fail 'ParseError "unknown SSA value reference"
@@ -669,7 +669,7 @@ private parseData = fun
         _ = mod.addDataBytes sym_name lk kind al (bytes.slice ()) (rels.slice ())
 
 ;;; Parses a `.tssa` module source buffer into a fresh `Module R`.
-public parseModule = fun R: Region, src: ptr $Rs slice U8 -> m/Module R
+public parseModule = fun R: Region, src: str $Rs -> m/Module R
     with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         p = local (Parser R Rs).init src
         mod = local (m/Module R).init tgt/Target{}

@@ -47,7 +47,7 @@ private coffAlignFlag = fun al: U32 -> U32.
     else if al >= 2. IMAGE_SCN_ALIGN_2BYTES
     else IMAGE_SCN_ALIGN_1BYTES
 
-private coffStdSecName = fun kind: sec/SectionKind -> opt ptr 'Constant slice U8.
+private coffStdSecName = fun kind: sec/SectionKind -> opt str 'Constant.
     match kind.
         .text => ".text"
         .rodata => ".rdata"
@@ -89,7 +89,7 @@ private coffRelocType = fun arch: tgt/Arch, kind: sec/ObjRelocKind -> U16.
             .arm64_ld64_got_lo12_nc => IMAGE_REL_ARM64_PAGEOFFSET_12L
             _ => IMAGE_REL_ARM64_PAGEOFFSET_12A
 
-private addCoffStr = fun strtab: ptr $Rs (/mem/ArrayList $R U8), s: ptr $Rn slice U8 -> U32
+private addCoffStr = fun strtab: ptr $Rs (/mem/ArrayList $R U8), s: str $Rn -> U32
     with [/mem/Read Rn, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         off = /instr/castWrap U32 (strtab.len ())
         strtab.appendSlice s
@@ -117,7 +117,7 @@ private CoffSecMeta = struct {
     .chars: U32 = 0
 }
 
-private encodeSecName8 = fun strtab: ptr $Rs (/mem/ArrayList $R U8), name: ptr $Rn slice U8 -> array 8 U8
+private encodeSecName8 = fun strtab: ptr $Rs (/mem/ArrayList $R U8), name: str $Rn -> array 8 U8
     with [/mem/Read Rn, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         out = local [U8 0] ** 8
         if name.len <= 8.

@@ -122,7 +122,7 @@ public typeBitWidth = fun ty: Type -> U32.
     typeByteSize ty * 8
 
 ;;; Returns the canonical text spelling of `ty` (e.g. `"i64"`, `"f32"`, `"ptr"`).
-public typeName = fun ty: Type -> ptr 'Constant slice U8.
+public typeName = fun ty: Type -> str 'Constant.
     match ty.
         .void_ty => "void"
         .i8 => "i8"
@@ -135,7 +135,7 @@ public typeName = fun ty: Type -> ptr 'Constant slice U8.
         .v128 => "v128"
 
 ;;; Parses a scalar SSA `Type` from its canonical text spelling.
-public parseTypeName = fun s: ptr $Rs slice U8 -> opt Type with [/mem/Read Rs].
+public parseTypeName = fun s: str $Rs -> opt Type with [/mem/Read Rs].
     when /str/eql s "void". return .void_ty
     when /str/eql s "i8". return .i8
     when /str/eql s "i16". return .i16
@@ -148,7 +148,7 @@ public parseTypeName = fun s: ptr $Rs slice U8 -> opt Type with [/mem/Read Rs].
     null
 
 ;;; Returns the canonical text spelling of `cc`.
-public callConvName = fun cc: CallConv -> ptr 'Constant slice U8.
+public callConvName = fun cc: CallConv -> str 'Constant.
     match cc.
         .sysv_x64 => "sysv_x64"
         .win64 => "win64"
@@ -157,7 +157,7 @@ public callConvName = fun cc: CallConv -> ptr 'Constant slice U8.
         .tess_fast => "tess_fast"
 
 ;;; Parses a `CallConv` from its canonical text spelling.
-public parseCallConv = fun s: ptr $Rs slice U8 -> opt CallConv with [/mem/Read Rs].
+public parseCallConv = fun s: str $Rs -> opt CallConv with [/mem/Read Rs].
     when /str/eql s "sysv_x64". return .sysv_x64
     when /str/eql s "win64". return .win64
     when /str/eql s "aapcs64". return .aapcs64

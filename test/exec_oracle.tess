@@ -436,7 +436,7 @@ public main = fun -> () with [/host/Interop].
         do
             (/mem/systemAllocator 'Work).run fun.
                 (/fs/hostFsWrite 'Work).run fun.
-                    out_dir : ptr 'Constant slice U8 = if /host/argsCount () > 0.
+                    out_dir : str 'Constant = if /host/argsCount () > 0.
                         /host/arg 0
                     else
                         "tess-out/tmp/x86_64_exec"

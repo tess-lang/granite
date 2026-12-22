@@ -21,9 +21,9 @@ public formatForTarget = fun target: tgt/Target -> ArchiveFormat.
 public ArchiveMember = fun Rn: Region, Rb: Region -> Type.
     struct {
         ;;; Member archive filename (basename, e.g. `"foo.o"`).
-        .name: ptr Rn slice U8
+        .name: str Rn
         ;;; Raw relocatable object file bytes (`.o` / `.obj`).
-        .bytes: ptr Rb slice U8
+        .bytes: str Rb
     }
 
 private SymEntry = struct {
@@ -32,16 +32,16 @@ private SymEntry = struct {
     .member_idx: U32 = 0
 }
 
-private rdU16Le = fun bs: ptr $Rb slice U8, off: USize -> U16 with [/mem/Read Rb].
+private rdU16Le = fun bs: str $Rb, off: USize -> U16 with [/mem/Read Rb].
     U16 bs[off] bor (U16 bs[off + 1] bshl 8)
 
-private rdU32Le = fun bs: ptr $Rb slice U8, off: USize -> U32 with [/mem/Read Rb].
+private rdU32Le = fun bs: str $Rb, off: USize -> U32 with [/mem/Read Rb].
     U32 bs[off]
         bor (U32 bs[off + 1] bshl 8)
         bor (U32 bs[off + 2] bshl 16)
         bor (U32 bs[off + 3] bshl 24)
 
-private rdU64Le = fun bs: ptr $Rb slice U8, off: USize -> U64 with [/mem/Read Rb].
+private rdU64Le = fun bs: str $Rb, off: USize -> U64 with [/mem/Read Rb].
     U64 (rdU32Le bs off) bor (U64 (rdU32Le bs (off + 4)) bshl 32)
 
 private pushU32Be = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
@@ -52,11 +52,11 @@ private pushU32Be = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
         out.append (/instr/castWrap U8 (v band 0xFF))
 
 private appendCStrSlice = fun
-    bs: ptr $Rb slice U8
+    bs: str $Rb
     start: USize
     limit: USize
     pool: ptr $Rp (/mem/ArrayList $R U8)
--> opt (struct { .start: U32, .len: U32 }) with [
+-> opt struct { .start: U32, .len: U32 } with [
     /mem/Read Rb
     /mem/ReadWrite Rp
     /mem/ReadWrite R
@@ -74,7 +74,7 @@ private appendCStrSlice = fun
     { .start = s0, .len = /instr/castWrap U32 (end - start) }
 
 private extractElf64Syms = fun
-    bs: ptr $Rb slice U8
+    bs: str $Rb
     member_idx: U32
     pool: ptr $Rp (/mem/ArrayList $R U8)
     syms: ptr $Rs (/mem/ArrayList R SymEntry)
@@ -132,7 +132,7 @@ private extractElf64Syms = fun
         si <- si + 1
 
 private extractMachO64Syms = fun
-    bs: ptr $Rb slice U8
+    bs: str $Rb
     member_idx: U32
     pool: ptr $Rp (/mem/ArrayList $R U8)
     syms: ptr $Rs (/mem/ArrayList R SymEntry)
@@ -186,7 +186,7 @@ private extractMachO64Syms = fun
         ci <- ci + 1
 
 private extractCoff64Syms = fun
-    bs: ptr $Rb slice U8
+    bs: str $Rb
     member_idx: U32
     pool: ptr $Rp (/mem/ArrayList $R U8)
     syms: ptr $Rs (/mem/ArrayList R SymEntry)
@@ -243,7 +243,7 @@ private extractCoff64Syms = fun
         ki <- ki + 1 + naux
 
 private extractObjectSyms = fun
-    bs: ptr $Rb slice U8
+    bs: str $Rb
     member_idx: U32
     pool: ptr $Rp (/mem/ArrayList $R U8)
     syms: ptr $Rs (/mem/ArrayList R SymEntry)
@@ -275,7 +275,7 @@ private extractObjectSyms = fun
 
 private appendPaddedField = fun
     out: ptr $Ro (/mem/ArrayList $R U8)
-    s: ptr $Rs slice U8
+    s: str $Rs
     width: USize
 -> () with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     n = if s.len < width. s.len else width
@@ -298,8 +298,8 @@ private appendDecimalPadded = fun
 
 private writeArHeader = fun
     out: ptr $Ro (/mem/ArrayList $R U8)
-    name: ptr $Rn slice U8
-    mode: ptr 'Constant slice U8
+    name: str $Rn
+    mode: str 'Constant
     size: U64
 -> () with [/mem/Read Rn, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     appendPaddedField out name 16
@@ -311,11 +311,11 @@ private writeArHeader = fun
     out.append (U8 '`')
     out.append (U8 '\n')
 
-private symNameSlice = fun pool: ptr $Rp slice U8, e: SymEntry -> ptr Rp slice U8 with [/mem/Read Rp].
+private symNameSlice = fun pool: str $Rp, e: SymEntry -> str Rp with [/mem/Read Rp].
     s = USize e.name_start
     pool[s ..< s + USize e.name_len]
 
-private cmpBytes = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> I32 with [
+private cmpBytes = fun a: str $Ra, b: str $Rb -> I32 with [
     /mem/Read Ra
     /mem/Read Rb
 ].
@@ -329,7 +329,7 @@ private cmpBytes = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> I32 with [
     else if a.len > b.len. 1
     else 0
 
-private sortSyms = fun pool: ptr $Rp slice U8, syms: ptr $Rs slice SymEntry -> ()
+private sortSyms = fun pool: str $Rp, syms: ptr $Rs slice SymEntry -> ()
     with [/mem/Read Rp, /mem/ReadWrite Rs].
         ;; Iterative bottom-up heapsort (`O(n log n)`, zero recursion or extra allocation).
         n = syms.len
@@ -370,7 +370,7 @@ private sortSyms = fun pool: ptr $Rp slice U8, syms: ptr $Rs slice SymEntry -> (
 private emitGnuArchive = fun
     R: Region
     members: ptr $Rm slice (ArchiveMember $Rn $Rb)
-    pool: ptr $Rp slice U8
+    pool: str $Rp
     syms: ptr $Rs slice SymEntry
     out: ptr $Ro (/mem/ArrayList R U8)
 -> () with [
@@ -482,8 +482,8 @@ private bsdAlignedNameLen = fun header_off: U64, raw_name_len: USize -> USize.
 
 private writeBsdExtendedHeader = fun
     out: ptr $Ro (/mem/ArrayList $R U8)
-    name: ptr $Rn slice U8
-    mode: ptr 'Constant slice U8
+    name: str $Rn
+    mode: str 'Constant
     data_len: U64
 -> () with [/mem/Read Rn, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     hdr_off = U64 (out.len ())
@@ -504,7 +504,7 @@ private writeBsdExtendedHeader = fun
 private emitBsdArchive = fun
     R: Region
     members: ptr $Rm slice (ArchiveMember $Rn $Rb)
-    pool: ptr $Rp slice U8
+    pool: str $Rp
     syms_in: ptr $Rs slice SymEntry
     out: ptr $Ro (/mem/ArrayList R U8)
 -> () with [

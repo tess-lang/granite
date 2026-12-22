@@ -1702,7 +1702,7 @@ private pickFreeAsmRegX64 = fun used_mask: U64, is_fpr: Bool -> U8.
         0
     else
         ;; Prefer caller-saved GPRs (`rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11`).
-        cands = local (array 9 U8) [0, 1, 2, 6, 7, 8, 9, 10, 11]
+        cands = local (array _ U8) [0, 1, 2, 6, 7, 8, 9, 10, 11]
         i = local USize 0
         while i < 9.
             r = cands[i]
@@ -1713,9 +1713,9 @@ private pickFreeAsmRegX64 = fun used_mask: U64, is_fpr: Bool -> U8.
 private substituteAsmTemplateX64 = fun
     R: Region
     f: ptr $Rf (m/Function $Rm)
-    tmpl: ptr $Rt slice U8
+    tmpl: str $Rt
     ops: ptr $Rop slice m/AsmOperand
-    assigned_regs: ptr $Rar slice U8
+    assigned_regs: str $Rar
     out: ptr $Ro (/mem/ArrayList R U8)
 -> () with [
     /mem/Read Rf
@@ -1762,7 +1762,7 @@ private emitAssembledBlockX64 = fun
     sym_to_obj: ptr $Rsym slice U32
     f: ptr $Rf (m/Function $Rm)
     asm_idx: U32
-    src: ptr $Rs slice U8
+    src: str $Rs
 -> () with [
     /mem/Read Rsym
     /mem/Read Rf

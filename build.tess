@@ -78,7 +78,7 @@ private buildLibGranite = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build
 
 private runTestTarget = fun
     ctx: ptr $R (/build/BuildCtx R)
-    target: ptr $Rt slice U8
+    target: str $Rt
 -> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()
@@ -128,7 +128,7 @@ private testWasm = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
 private checkHeaderClean = fun
     ctx: ptr $R (/build/BuildCtx R)
-    hdr_path: ptr $Rp slice U8
+    hdr_path: str $Rp
 -> () with [/mem/Read Rp, ...(/build/NativeBuildEffects R)].
     data = /fs/readFile R hdr_path
     defer when data.len > 0. /mem/free data
@@ -222,7 +222,7 @@ private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBui
         defer r2.deinit ()
         ctx.runChecked @r2 "shared C11 consumer failed"
 
-    cxx_bin : opt ptr 'Constant slice U8 = if ctx.hasTool "c++". "c++"
+    cxx_bin : opt str 'Constant = if ctx.hasTool "c++". "c++"
         else if ctx.hasTool "g++". "g++"
         else if ctx.hasTool "clang++". "clang++"
         else null
@@ -248,7 +248,7 @@ private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBui
 
 private checkTarget = fun
     ctx: ptr $R (/build/BuildCtx R)
-    target: ptr $Rt slice U8
+    target: str $Rt
 -> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()

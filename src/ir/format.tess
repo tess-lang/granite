@@ -35,7 +35,7 @@ private writeHexU64 = fun out: ptr $Ro (/mem/ArrayList $Ra U8), v: U64 -> ()
             n <- n - 1
             out.append buf[n]
 
-private writeQuoted = fun out: ptr $Ro (/mem/ArrayList $Ra U8), s: ptr $Rs slice U8 -> ()
+private writeQuoted = fun out: ptr $Ro (/mem/ArrayList $Ra U8), s: str $Rs -> ()
     with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite Ra, /mem/Alloc Ra, /ctrl/Err].
         out.append (U8 '"')
         i = local USize 0

@@ -20,13 +20,13 @@ private withHeap = fun body: fun -> () with [
         t/expect. fl.initSlice test_heap[0 ..< 4194304]
         fl.run body
 
-private readU32Be = fun bs: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+private readU32Be = fun bs: str $R, off: USize -> U32 with [/mem/Read R].
     (U32 bs[off] bshl 24)
         bor (U32 bs[off + 1] bshl 16)
         bor (U32 bs[off + 2] bshl 8)
         bor U32 bs[off + 3]
 
-private readU32Le = fun bs: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+private readU32Le = fun bs: str $R, off: USize -> U32 with [/mem/Read R].
     U32 bs[off]
         bor (U32 bs[off + 1] bshl 8)
         bor (U32 bs[off + 2] bshl 16)
@@ -35,7 +35,7 @@ private readU32Le = fun bs: ptr $R slice U8, off: USize -> U32 with [/mem/Read R
 private compileSingleFuncObj = fun
     R: Region
     target: tgt/Target
-    fn_name: ptr 'Constant slice U8
+    fn_name: str 'Constant
     ret_val: U64
 -> /mem/ArrayList R U8 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     mod = local (m/Module R).init target

@@ -21,7 +21,7 @@ private withHeap = fun body: fun -> () with [
         t/expect. fl.initSlice test_heap[0 ..< 2097152]
         fl.run body
 
-private containsBytes = fun hay: ptr $Rh slice U8, needle: ptr $Rn slice U8 -> Bool
+private containsBytes = fun hay: str $Rh, needle: str $Rn -> Bool
     with [/mem/Read Rh, /mem/Read Rn].
         when needle.len == 0. return true
         when needle.len > hay.len. return false

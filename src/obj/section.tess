@@ -139,13 +139,13 @@ public ObjFile = fun R: Region -> Type.
             self.syms.deinit ()
             self.sym_buckets.deinit ()
 
-        internName = fun self: ptr $R2 Self, s: ptr $Rs slice U8 -> U32
+        internName = fun self: ptr $R2 Self, s: str $Rs -> U32
             with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 start = /instr/castWrap U32 (self.names.len ())
                 self.names.appendSlice s
                 start
 
-        getName = fun self: ptr $R2 Self, start: U32, len: U32 -> ptr R slice U8 with [
+        getName = fun self: ptr $R2 Self, start: U32, len: U32 -> str R with [
             /mem/Read R2
             /mem/Read R
         ].
@@ -153,14 +153,14 @@ public ObjFile = fun R: Region -> Type.
             e = s + USize len
             (self.names.slice ())[s ..< e]
 
-        sectionName = fun self: ptr $R2 Self, sec_idx: U32 -> ptr R slice U8 with [
+        sectionName = fun self: ptr $R2 Self, sec_idx: U32 -> str R with [
             /mem/Read R2
             /mem/Read R
         ].
             sec = self.sections[USize sec_idx]
             self.getName sec.name_start sec.name_len
 
-        symName = fun self: ptr $R2 Self, sym_idx: U32 -> ptr R slice U8 with [
+        symName = fun self: ptr $R2 Self, sym_idx: U32 -> str R with [
             /mem/Read R2
             /mem/Read R
         ].
@@ -168,7 +168,7 @@ public ObjFile = fun R: Region -> Type.
             self.getName sym.name_start sym.name_len
 
         ;;; Finds an existing section by exact name or creates a new one.
-        getOrCreateSection = fun self: ptr $R2 Self, name: ptr $Rn slice U8, kind: SectionKind, align: U32 -> U32
+        getOrCreateSection = fun self: ptr $R2 Self, name: str $Rn, kind: SectionKind, align: U32 -> U32
             with [/mem/Read Rn, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 i = local USize 0
                 while i < self.sections.len ().
@@ -221,7 +221,7 @@ public ObjFile = fun R: Region -> Type.
         ;;; Finds a symbol by name or adds a new undefined/imported symbol entry in O(1) amortized time.
         getOrAddSym = fun
             self: ptr $R2 Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             kind: op/SymKind
             linkage: op/Linkage
             is_tls: Bool
@@ -283,7 +283,7 @@ public pushU64 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
         pushU32 out (/instr/castWrap U32 (v bshr 32))
 
 ;;; Patches a little-endian `U32` at byte offset `off` inside `buf`.
-public patchU32 = fun buf: ptr $Rb slice U8, off: USize, v: U32 -> () with [/mem/Write Rb].
+public patchU32 = fun buf: str $Rb, off: USize, v: U32 -> () with [/mem/Write Rb].
     buf[off] <- /instr/castWrap U8 (v band 0xFF)
     buf[off + 1] <- /instr/castWrap U8 ((v bshr 8) band 0xFF)
     buf[off + 2] <- /instr/castWrap U8 ((v bshr 16) band 0xFF)

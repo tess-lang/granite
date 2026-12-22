@@ -308,7 +308,7 @@ public Function = fun R: Region -> Type.
 
         addInlineAsm = fun
             self: ptr $R2 Self
-            template: ptr $Rt slice U8
+            template: str $Rt
             ops: ptr $Rop slice AsmOperand
             syms: ptr $Rsy slice AsmSymRef
             clobber_gpr_mask: U64
@@ -345,13 +345,13 @@ public Function = fun R: Region -> Type.
             }
             idx
 
-        pushAsmName = fun self: ptr $R2 Self, name: ptr $Rn slice U8 -> struct { .start: U32, .len: U32 }
+        pushAsmName = fun self: ptr $R2 Self, name: str $Rn -> struct { .start: U32, .len: U32 }
             with [/mem/Read Rn, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 s = /instr/castWrap U32 (self.asm_template_bytes.len ())
                 self.asm_template_bytes.appendSlice name
                 { .start = s, .len = /instr/castWrap U32 name.len }
 
-        asmBytes = fun self: ptr $R2 Self, start: U32, len: U32 -> ptr R slice U8 with [
+        asmBytes = fun self: ptr $R2 Self, start: U32, len: U32 -> str R with [
             /mem/Read R2
             /mem/Read R
         ].
@@ -693,29 +693,29 @@ public Module = fun R: Region -> Type.
             self.debug_ev_ops.deinit ()
             self.debug_eff_tags.deinit ()
 
-        intern = fun self: ptr $R2 Self, s: ptr $Rs slice U8 -> ids/StrId
+        intern = fun self: ptr $R2 Self, s: str $Rs -> ids/StrId
             with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 id = self.strings.intern s
                 ids/StrId.fromRaw (U32 id)
 
-        getStr = fun self: ptr $R2 Self, id: ids/StrId -> ptr R slice U8 with [
+        getStr = fun self: ptr $R2 Self, id: ids/StrId -> str R with [
             /mem/Read R2
             /mem/Read R
         ].
             self.strings.get (/mem/InternId (id.raw ()))
 
-        symName = fun self: ptr $R2 Self, sym: ids/SymId -> ptr R slice U8 with [
+        symName = fun self: ptr $R2 Self, sym: ids/SymId -> str R with [
             /mem/Read R2
             /mem/Read R
         ].
             self.getStr self.symbols[sym.toUSize ()].name
 
-        lookupSymbol = fun self: ptr $R2 Self, name: ptr $Rs slice U8 -> opt ids/SymId
+        lookupSymbol = fun self: ptr $R2 Self, name: str $Rs -> opt ids/SymId
             with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 sid = self.intern name
                 self.sym_by_name.get (sid.raw ())
 
-        declareSymbol = fun self: ptr $R2 Self, name: ptr $Rs slice U8, kind: op/SymKind, linkage: op/Linkage, is_tls: Bool -> ids/SymId
+        declareSymbol = fun self: ptr $R2 Self, name: str $Rs, kind: op/SymKind, linkage: op/Linkage, is_tls: Bool -> ids/SymId
             with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 nid = self.intern name
                 when self.sym_by_name.get (nid.raw ()) is val existing.
@@ -734,7 +734,7 @@ public Module = fun R: Region -> Type.
                 self.sym_by_name.put (nid.raw ()) id
                 id
 
-        addFunc = fun self: ptr $R2 Self, name: ptr $Rs slice U8, linkage: op/Linkage, cc: tgt/CallConv -> ids/FuncId
+        addFunc = fun self: ptr $R2 Self, name: str $Rs, linkage: op/Linkage, cc: tgt/CallConv -> ids/FuncId
             with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 sym = self.declareSymbol name .func linkage false
                 fid = ids/FuncId.fromUSize (self.funcs.len ())
@@ -748,7 +748,7 @@ public Module = fun R: Region -> Type.
         ].
             self.funcs.getPtr (fid.toUSize ()) catch unreachable
 
-        addSourceFile = fun self: ptr $R2 Self, path: ptr $Rp slice U8 -> ids/FileId
+        addSourceFile = fun self: ptr $R2 Self, path: str $Rp -> ids/FileId
             with [/mem/Read Rp, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 sid = self.intern path
                 fs = self.source_files.slice ()
@@ -760,11 +760,11 @@ public Module = fun R: Region -> Type.
                 self.source_files.append sid
                 fid
 
-        setCompDir = fun self: ptr $R2 Self, dir: ptr $Rd slice U8 -> ()
+        setCompDir = fun self: ptr $R2 Self, dir: str $Rd -> ()
             with [/mem/Read Rd, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.comp_dir <- self.intern dir
 
-        setSymPrefix = fun self: ptr $R2 Self, prefix: ptr $Rp slice U8 -> ()
+        setSymPrefix = fun self: ptr $R2 Self, prefix: str $Rp -> ()
             with [/mem/Read Rp, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.sym_prefix <- self.intern prefix
 
@@ -878,11 +878,11 @@ public Module = fun R: Region -> Type.
 
         addDataBytes = fun
             self: ptr $R2 Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             linkage: op/Linkage
             kind: op/DataKind
             align: U32
-            bytes: ptr $Rb slice U8
+            bytes: str $Rb
             relocs: ptr $Rr slice DataReloc
         -> ids/DataId with [
             /mem/Read Rn
@@ -916,7 +916,7 @@ public Module = fun R: Region -> Type.
 
         addDataZero = fun
             self: ptr $R2 Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             linkage: op/Linkage
             is_tls: Bool
             align: U32
@@ -943,11 +943,11 @@ public Module = fun R: Region -> Type.
 
         addCustomSection = fun
             self: ptr $R2 Self
-            name: ptr $Rn slice U8
-            section_name: ptr $Rs slice U8
+            name: str $Rn
+            section_name: str $Rs
             linkage: op/Linkage
             align: U32
-            bytes: ptr $Rb slice U8
+            bytes: str $Rb
             relocs: ptr $Rr slice DataReloc
         -> ids/DataId with [
             /mem/Read Rn
@@ -967,7 +967,7 @@ public Module = fun R: Region -> Type.
         ;;; Registers a startup constructor entry (`init_array` / `__mod_init_func` / `.CRT$XCU`) pointing to `fn_sym`.
         addInitArrayEntry = fun
             self: ptr $R2 Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             fn_sym: ids/SymId
         -> ids/DataId with [
             /mem/Read Rn
@@ -980,7 +980,7 @@ public Module = fun R: Region -> Type.
             rels = local [DataReloc{ .offset = 0, .target = fn_sym, .addend = 0, .kind = .abs64 }]
             self.addDataBytes name .internal .init_array 8 (@z8)[0 ..< 8] (@rels)[0 ..< 1]
 
-        dataBytes = fun self: ptr $R2 Self, did: ids/DataId -> ptr R slice U8 with [
+        dataBytes = fun self: ptr $R2 Self, did: ids/DataId -> str R with [
             /mem/Read R2
             /mem/Read R
         ].

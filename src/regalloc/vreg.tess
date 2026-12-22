@@ -245,7 +245,7 @@ private alignUpI32 = fun v: I32, al: I32 -> I32.
 
 private classifySlotRef = fun
     slots: ptr $Rsl slice m/StackSlot
-    slot_kind: ptr $Rs slice U8
+    slot_kind: str $Rs
     slot_blk: ptr $Rb slice U32
     val_slot: ptr $Rv slice U32
     v: ids/ValueId

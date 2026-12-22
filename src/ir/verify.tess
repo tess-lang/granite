@@ -31,13 +31,13 @@ public VerifyResult = struct {
     .func: ids/FuncId = ids/FuncId.invalid
     .block: ids/BlockId = ids/BlockId.invalid
     .inst: ids/InstId = ids/InstId.invalid
-    .msg: ptr 'Constant slice U8 = ""
+    .msg: str 'Constant = ""
 }
 
 ;;; Returns `true` when verification succeeded with zero errors.
 public isOk = fun r: VerifyResult -> Bool. r.err == .ok
 
-private failRes = fun err: VerifyError, fid: ids/FuncId, bid: ids/BlockId, iid: ids/InstId, msg: ptr 'Constant slice U8 -> VerifyResult.
+private failRes = fun err: VerifyError, fid: ids/FuncId, bid: ids/BlockId, iid: ids/InstId, msg: str 'Constant -> VerifyResult.
     VerifyResult{ .err = err, .func = fid, .block = bid, .inst = iid, .msg = msg }
 
 private checkValueDominates = fun

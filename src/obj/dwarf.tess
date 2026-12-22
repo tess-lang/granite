@@ -93,7 +93,7 @@ private endAbbrevEntry = fun out: ptr $Ro (/mem/ArrayList $R U8) -> ()
 
 private addDebugStr = fun
     strtab: ptr $Rs (/mem/ArrayList $R U8)
-    s: ptr $Rsrc slice U8
+    s: str $Rsrc
 -> U32 with [/mem/Read Rsrc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     off = /instr/castWrap U32 (strtab.len ())
     strtab.appendSlice s
@@ -359,7 +359,7 @@ public emitDwarf4 = fun
     ln_sec.bytes.append 14
     ln_sec.bytes.append 13
     ;; Standard opcode lengths for opcodes 1..12
-    std_lens = local (array 12 U8) [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+    std_lens = local (array _ U8) [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
     ln_sec.bytes.appendSlice (@std_lens)[0 ..< 12]
     ;; Include directories (empty)
     ln_sec.bytes.append 0
@@ -484,7 +484,7 @@ public emitDwarf4 = fun
         emitBaseTy = fun
             info_s: ptr $Ri (sec/ObjSection R)
             str_b: ptr $Rs (/mem/ArrayList R U8)
-            name: ptr 'Constant slice U8
+            name: str 'Constant
             enc: U8
             sz: U8
         -> U32 with [

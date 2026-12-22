@@ -15,7 +15,7 @@ public dbg_version : U32 = 1
 
 private appendCString = fun
     strtab: ptr $Rs (/mem/ArrayList $R U8)
-    s: ptr $Rsrc slice U8
+    s: str $Rsrc
 -> U32 with [/mem/Read Rsrc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     off = /instr/castWrap U32 (strtab.len ())
     strtab.appendSlice s

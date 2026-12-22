@@ -83,7 +83,7 @@ private ElfShdr = struct {
     .sh_entsize: U64 = 0
 }
 
-private addStr = fun tab: ptr $Rt (/mem/ArrayList $R U8), s: ptr $Rs slice U8 -> U32
+private addStr = fun tab: ptr $Rt (/mem/ArrayList $R U8), s: str $Rs -> U32
     with [/mem/Read Rs, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         off = /instr/castWrap U32 (tab.len ())
         tab.appendSlice s

@@ -44,7 +44,7 @@ test x64_inline_asm_naked_and_frame_ops = fun -> () with [/mem/ReadWrite 'Shared
 
         _ = b.frameAddr ()
         _ = b.returnAddr ()
-        ops = local (array 3 m/AsmOperand) [
+        ops = local (array _ m/AsmOperand) [
             m/AsmOperand{ .kind = .in_fixed_gpr, .fixed_reg = 0, .arg_index = 0, .ty = .i64 }
             m/AsmOperand{ .kind = .in_fixed_gpr, .fixed_reg = 7, .arg_index = 1, .ty = .i64 }
             m/AsmOperand{ .kind = .out_fixed_gpr, .fixed_reg = 0, .ty = .i64 }
@@ -90,7 +90,7 @@ test macho64_native_tlv_init_array_and_darwin_varargs = fun -> () with [
 ].
     withHeap fun.
         ;; Test both `aarch64` macOS and `x86_64` macOS TLV + `__mod_init_func`.
-        arches = local (array 2 tgt/Arch) [.aarch64, .x86_64]
+        arches = local (array _ tgt/Arch) [.aarch64, .x86_64]
         ai = local USize 0
         while ai < 2.
             target = tgt/Target{ .arch = arches[ai], .os = .macos, .code_model = .pic }

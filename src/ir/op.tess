@@ -240,7 +240,7 @@ public isOverflowOp = fun op: Opcode -> Bool.
         _ => false
 
 ;;; Returns the canonical mnemonic name of `op` for `.tssa` printing and parsing.
-public opcodeName = fun op: Opcode -> ptr 'Constant slice U8.
+public opcodeName = fun op: Opcode -> str 'Constant.
     match op.
         .iconst => "iconst"
         .fconst => "fconst"
@@ -326,7 +326,7 @@ public opcodeName = fun op: Opcode -> ptr 'Constant slice U8.
         .inline_asm => "inline_asm"
 
 ;;; Parses an `Opcode` from its canonical `.tssa` mnemonic.
-public parseOpcode = fun s: ptr $Rs slice U8 -> opt Opcode with [/mem/Read Rs].
+public parseOpcode = fun s: str $Rs -> opt Opcode with [/mem/Read Rs].
     i = local U8 0
     while i <= 81.
         op : Opcode = /unsafe/eraseAction (/refl/bitCast Opcode i)
@@ -335,7 +335,7 @@ public parseOpcode = fun s: ptr $Rs slice U8 -> opt Opcode with [/mem/Read Rs].
     null
 
 ;;; Returns the canonical text name of an `IcmpCond`.
-public icmpName = fun c: IcmpCond -> ptr 'Constant slice U8.
+public icmpName = fun c: IcmpCond -> str 'Constant.
     match c.
         .eq => "eq"
         .ne => "ne"
@@ -349,7 +349,7 @@ public icmpName = fun c: IcmpCond -> ptr 'Constant slice U8.
         .uge => "uge"
 
 ;;; Parses an `IcmpCond` from its canonical text name.
-public parseIcmp = fun s: ptr $Rs slice U8 -> opt IcmpCond with [/mem/Read Rs].
+public parseIcmp = fun s: str $Rs -> opt IcmpCond with [/mem/Read Rs].
     i = local U8 0
     while i <= 9.
         c : IcmpCond = /unsafe/eraseAction (/refl/bitCast IcmpCond i)
@@ -358,7 +358,7 @@ public parseIcmp = fun s: ptr $Rs slice U8 -> opt IcmpCond with [/mem/Read Rs].
     null
 
 ;;; Returns the canonical text name of an `FcmpCond`.
-public fcmpName = fun c: FcmpCond -> ptr 'Constant slice U8.
+public fcmpName = fun c: FcmpCond -> str 'Constant.
     match c.
         .oeq => "oeq"
         .one => "one"
@@ -376,7 +376,7 @@ public fcmpName = fun c: FcmpCond -> ptr 'Constant slice U8.
         .uno => "uno"
 
 ;;; Parses an `FcmpCond` from its canonical text name.
-public parseFcmp = fun s: ptr $Rs slice U8 -> opt FcmpCond with [/mem/Read Rs].
+public parseFcmp = fun s: str $Rs -> opt FcmpCond with [/mem/Read Rs].
     i = local U8 0
     while i <= 13.
         c : FcmpCond = /unsafe/eraseAction (/refl/bitCast FcmpCond i)
@@ -385,7 +385,7 @@ public parseFcmp = fun s: ptr $Rs slice U8 -> opt FcmpCond with [/mem/Read Rs].
     null
 
 ;;; Returns the canonical text name of a `Linkage`.
-public linkageName = fun l: Linkage -> ptr 'Constant slice U8.
+public linkageName = fun l: Linkage -> str 'Constant.
     match l.
         .internal => "internal"
         .export => "export"
@@ -393,7 +393,7 @@ public linkageName = fun l: Linkage -> ptr 'Constant slice U8.
         .weak => "weak"
 
 ;;; Parses a `Linkage` from its canonical text name.
-public parseLinkage = fun s: ptr $Rs slice U8 -> opt Linkage with [/mem/Read Rs].
+public parseLinkage = fun s: str $Rs -> opt Linkage with [/mem/Read Rs].
     when /str/eql s "internal". return .internal
     when /str/eql s "export". return .export
     when /str/eql s "import". return .import
@@ -401,7 +401,7 @@ public parseLinkage = fun s: ptr $Rs slice U8 -> opt Linkage with [/mem/Read Rs]
     null
 
 ;;; Returns the canonical text name of a `DataKind`.
-public dataKindName = fun k: DataKind -> ptr 'Constant slice U8.
+public dataKindName = fun k: DataKind -> str 'Constant.
     match k.
         .rodata => "rodata"
         .data => "data"
@@ -412,7 +412,7 @@ public dataKindName = fun k: DataKind -> ptr 'Constant slice U8.
         .init_array => "init_array"
 
 ;;; Parses a `DataKind` from its canonical text name.
-public parseDataKind = fun s: ptr $Rs slice U8 -> opt DataKind with [/mem/Read Rs].
+public parseDataKind = fun s: str $Rs -> opt DataKind with [/mem/Read Rs].
     when /str/eql s "rodata". return .rodata
     when /str/eql s "data". return .data
     when /str/eql s "bss". return .bss
@@ -423,7 +423,7 @@ public parseDataKind = fun s: ptr $Rs slice U8 -> opt DataKind with [/mem/Read R
     null
 
 ;;; Returns the canonical text name of an `AtomicRmwOp`.
-public atomicRmwName = fun op: AtomicRmwOp -> ptr 'Constant slice U8.
+public atomicRmwName = fun op: AtomicRmwOp -> str 'Constant.
     match op.
         .xchg => "xchg"
         .add => "add"
@@ -433,7 +433,7 @@ public atomicRmwName = fun op: AtomicRmwOp -> ptr 'Constant slice U8.
         .xor_op => "xor"
 
 ;;; Parses an `AtomicRmwOp` from its canonical text name.
-public parseAtomicRmw = fun s: ptr $Rs slice U8 -> opt AtomicRmwOp with [/mem/Read Rs].
+public parseAtomicRmw = fun s: str $Rs -> opt AtomicRmwOp with [/mem/Read Rs].
     when /str/eql s "xchg". return .xchg
     when /str/eql s "add". return .add
     when /str/eql s "sub". return .sub
@@ -443,7 +443,7 @@ public parseAtomicRmw = fun s: ptr $Rs slice U8 -> opt AtomicRmwOp with [/mem/Re
     null
 
 ;;; Returns the canonical text name of a `MemOrder`.
-public memOrderName = fun mo: MemOrder -> ptr 'Constant slice U8.
+public memOrderName = fun mo: MemOrder -> str 'Constant.
     match mo.
         .relaxed => "relaxed"
         .acquire => "acquire"
@@ -452,7 +452,7 @@ public memOrderName = fun mo: MemOrder -> ptr 'Constant slice U8.
         .seq_cst => "seq_cst"
 
 ;;; Parses a `MemOrder` from its canonical text name.
-public parseMemOrder = fun s: ptr $Rs slice U8 -> opt MemOrder with [/mem/Read Rs].
+public parseMemOrder = fun s: str $Rs -> opt MemOrder with [/mem/Read Rs].
     when /str/eql s "relaxed". return .relaxed
     when /str/eql s "acquire". return .acquire
     when /str/eql s "release". return .release
@@ -461,7 +461,7 @@ public parseMemOrder = fun s: ptr $Rs slice U8 -> opt MemOrder with [/mem/Read R
     null
 
 ;;; Returns the canonical text name of a `FrameNoteKind`.
-public frameNoteKindName = fun k: FrameNoteKind -> ptr 'Constant slice U8.
+public frameNoteKindName = fun k: FrameNoteKind -> str 'Constant.
     match k.
         .safepoint => "safepoint"
         .cont_entry => "cont_entry"
@@ -470,7 +470,7 @@ public frameNoteKindName = fun k: FrameNoteKind -> ptr 'Constant slice U8.
         .ev_slot_bind => "ev_slot_bind"
 
 ;;; Parses a `FrameNoteKind` from its canonical text name.
-public parseFrameNoteKind = fun s: ptr $Rs slice U8 -> opt FrameNoteKind with [/mem/Read Rs].
+public parseFrameNoteKind = fun s: str $Rs -> opt FrameNoteKind with [/mem/Read Rs].
     when /str/eql s "safepoint". return .safepoint
     when /str/eql s "cont_entry". return .cont_entry
     when /str/eql s "cont_suspend". return .cont_suspend

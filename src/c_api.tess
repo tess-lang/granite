@@ -143,13 +143,13 @@ private runCAlloc = fun
     /c/c_allocator.run fun.
         (body ()) catch null
 
-private sliceFromCIn = fun p: opt ptr 'CIn buffer U8, len: USize -> ptr 'CIn slice U8.
+private sliceFromCIn = fun p: opt ptr 'CIn buffer U8, len: USize -> str 'CIn.
     if p is val pv, len > 0.
         /unsafe/eraseAction pv[0 ..< len]
     else
         /mem/emptySlice 'CIn U8
 
-private cstrSliceIn = fun p: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> ptr 'CIn slice U8 with [/mem/Read 'CIn].
+private cstrSliceIn = fun p: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> str 'CIn with [/mem/Read 'CIn].
     raw = p orelse return /mem/emptySlice 'CIn U8
     buf : ptr 'CIn buffer U8 = /unsafe/eraseAction (/refl/bitCast (ptr 'CIn buffer U8) raw)
     n = local USize 0
@@ -171,7 +171,7 @@ private blkSliceIn = fun p: opt ptr 'CIn buffer U32, len: USize -> ptr 'CIn slic
     else
         /mem/emptySlice 'CIn ids/BlockId
 
-private asConstCStr = fun s: ptr 'Constant slice U8 -> /c/NonNullConstCStr.
+private asConstCStr = fun s: str 'Constant -> /c/NonNullConstCStr.
     /unsafe/eraseAction (/refl/bitCast /c/NonNullConstCStr s.ptr)
 
 private castMod = fun raw: ptr $R GrModule -> ptr R (m/Module 'C).

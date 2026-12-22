@@ -17,7 +17,7 @@ public trace_version : U32 = 1
 
 private appendCString = fun
     strtab: ptr $Rs (/mem/ArrayList $R U8)
-    s: ptr $Rsrc slice U8
+    s: str $Rsrc
 -> U32 with [/mem/Read Rsrc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     off = /instr/castWrap U32 (strtab.len ())
     strtab.appendSlice s
@@ -61,8 +61,8 @@ private internTraceStr = fun
     off
 
 private mkSymName = fun
-    pref: ptr $Rp slice U8
-    suffix: ptr 'Constant slice U8
+    pref: str $Rp
+    suffix: str 'Constant
     out: ptr $Rs (/mem/ArrayList $R U8)
 -> () with [/mem/Read Rp, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out.clear ()

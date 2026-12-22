@@ -21,7 +21,7 @@ private withHeap = fun body: fun -> () with [
         t/expect. fl.initSlice test_heap[0 ..< 1048576]
         fl.run body
 
-private readU32Le = fun bs: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+private readU32Le = fun bs: str $R, off: USize -> U32 with [/mem/Read R].
     U32 bs[off] bor (U32 bs[off + 1] bshl 8) bor (U32 bs[off + 2] bshl 16) bor (U32 bs[off + 3] bshl 24)
 
 private buildArm64Sample = fun R: Region, target: tgt/Target -> m/Module R

@@ -1100,9 +1100,9 @@ private pickFreeAsmRegA64 = fun used_mask: U64, is_fpr: Bool -> U8.
 private substituteAsmTemplateA64 = fun
     R: Region
     f: ptr $Rf (m/Function $Rm)
-    tmpl: ptr $Rt slice U8
+    tmpl: str $Rt
     ops: ptr $Rop slice m/AsmOperand
-    assigned_regs: ptr $Rar slice U8
+    assigned_regs: str $Rar
     out: ptr $Ro (/mem/ArrayList R U8)
 -> () with [
     /mem/Read Rf
@@ -1149,7 +1149,7 @@ private emitAssembledBlockA64 = fun
     sym_to_obj: ptr $Rsym slice U32
     f: ptr $Rf (m/Function $Rm)
     asm_idx: U32
-    src: ptr $Rs slice U8
+    src: str $Rs
 -> () with [
     /mem/Read Rsym
     /mem/Read Rf
