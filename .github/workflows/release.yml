@@ -14,9 +14,6 @@ on:
 permissions:
   contents: write
 
-env:
-  TESS_TOOLCHAIN: latest
-
 jobs:
   build:
     name: Build C Library (${{ matrix.target }})
@@ -50,6 +47,24 @@ jobs:
           repository: tess-lang/mica
           path: mica
 
+      - name: Checkout tess
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/tess
+          path: tess
+
+      - name: Checkout base
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/base
+          path: base
+
+      - name: Checkout stage0 seed
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/stage0
+          path: stage0
+
       - name: Determine release tag
         id: tag
         shell: bash
@@ -60,28 +75,10 @@ jobs:
             echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install Tess toolchain via tessup (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          (curl -fsSL https://tess-lang.dev/install.sh || curl -fsSL https://raw.githubusercontent.com/tess-lang/tessup/main/scripts/install.sh) | sh -s -- --no-modify-path --version "$TESS_TOOLCHAIN"
-          echo "$HOME/.tess/bin" >> "$GITHUB_PATH"
-          "$HOME/.tess/bin/tess" version
-
-      - name: Install Tess toolchain via tessup (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          TESSUP_NO_MODIFY_PATH: '1'
-        run: |
-          $env:TESSUP_TOOLCHAIN = $env:TESS_TOOLCHAIN
-          irm https://tess-lang.dev/install.ps1 | iex
-          Remove-Item Env:TESSUP_TOOLCHAIN -ErrorAction SilentlyContinue
-          "$HOME\.tess\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & "$HOME\.tess\bin\tess.exe" version
+      - name: Bootstrap tess-min from Stage 0
+        uses: ./tess/.github/actions/bootstrap-min
+        with:
+          target: ${{ matrix.target }}
 
       - name: Build, verify & package libgranite (Unix)
         if: runner.os != 'Windows'

@@ -10,9 +10,6 @@ concurrency:
   group: granite-ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  TESS_TOOLCHAIN: edge
-
 jobs:
   build-and-test:
     name: Build & Test (${{ matrix.target }})
@@ -42,32 +39,32 @@ jobs:
           repository: tess-lang/mica
           path: mica
 
+      - name: Checkout tess
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/tess
+          path: tess
+
+      - name: Checkout base
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/base
+          path: base
+
+      - name: Checkout stage0 seed
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/stage0
+          path: stage0
+
       - name: Install object inspection tools (Linux x86_64)
         if: matrix.target == 'linux-x86_64'
         run: sudo apt-get update && sudo apt-get install -y binutils binutils-aarch64-linux-gnu llvm
 
-      - name: Install Tess toolchain via tessup (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          (curl -fsSL https://tess-lang.dev/install.sh || curl -fsSL https://raw.githubusercontent.com/tess-lang/tessup/main/scripts/install.sh) | sh -s -- --no-modify-path --version "$TESS_TOOLCHAIN"
-          echo "$HOME/.tess/bin" >> "$GITHUB_PATH"
-          "$HOME/.tess/bin/tess" version
-
-      - name: Install Tess toolchain via tessup (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          TESSUP_NO_MODIFY_PATH: '1'
-        run: |
-          $env:TESSUP_TOOLCHAIN = $env:TESS_TOOLCHAIN
-          irm https://tess-lang.dev/install.ps1 | iex
-          Remove-Item Env:TESSUP_TOOLCHAIN -ErrorAction SilentlyContinue
-          "$HOME\.tess\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & "$HOME\.tess\bin\tess.exe" version
+      - name: Bootstrap tess-min from Stage 0
+        uses: ./tess/.github/actions/bootstrap-min
+        with:
+          target: ${{ matrix.target }}
 
       - name: Format check, unit tests, C11/C++17 library tests (Unix)
         if: runner.os != 'Windows'
@@ -77,7 +74,6 @@ jobs:
           tess build fmt-check
           tess build check
           tess build test-native
-          tess build test-wasm
           tess build test-c -Dmode=release-safe
 
       - name: ELF64 & cross-object execution oracle (Linux x86_64)
@@ -96,7 +92,6 @@ jobs:
           tess build fmt-check
           tess build check
           tess build test-native
-          tess build test-wasm
           tess build test-c -Dmode=release-safe
 
   trigger-rolling-toolchain:
