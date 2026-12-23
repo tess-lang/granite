@@ -103,9 +103,38 @@ jobs:
       - name: Dispatch granite-updated to tess-lang/tess
         env:
           DISPATCH_TOKEN: ${{ secrets.TESS_DISPATCH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           if [ -z "$DISPATCH_TOKEN" ]; then
             echo "::notice::TESS_DISPATCH_TOKEN secret not set; skipping automatic tess edge refresh."
+            exit 0
+          fi
+          should_dispatch="$(python3 - <<'PY'
+          import json, os, urllib.request
+          before = os.environ.get("BEFORE_SHA", "")
+          sha = os.environ.get("GITHUB_SHA", "")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          token = os.environ.get("GITHUB_TOKEN", "")
+          if not before or set(before) == {"0"} or before == sha:
+              print("true"); raise SystemExit(0)
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/compare/{before}...{sha}",
+              headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}", "User-Agent": "tess-dispatch-guard"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  files = json.load(resp).get("files", [])
+              if any(not (f["filename"].startswith(".github/") or f["filename"].endswith(".md") or f["filename"] == "LICENSE") for f in files):
+                  print("true")
+              else:
+                  print("false")
+          except Exception:
+              print("true")
+          PY
+          )"
+          if [ "$should_dispatch" != "true" ]; then
+            echo "::notice::Only CI/docs metadata changed; skipping tess edge refresh."
             exit 0
           fi
           curl -fsSL -X POST \
