@@ -128,7 +128,6 @@ public AllocResult = fun R: Region -> Type.
 
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.val_loc.deinit ()

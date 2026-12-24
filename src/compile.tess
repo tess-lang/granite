@@ -8,7 +8,6 @@ m = ~/ir/module
 ver = ~/ir/verify
 pipe = ~/opt/pipeline
 vr = ~/regalloc/vreg
-sec = ~/obj/section
 cf_mod = ~/obj/compiled_func
 eh = ~/obj/eh_frame
 ttrace = ~/obj/tess_trace
@@ -62,7 +61,6 @@ public CompileOutput = fun R: Region -> Type.
 
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.obj_bytes.deinit ()
@@ -219,7 +217,7 @@ public compileModule = fun
     mod: ptr $Rmod (m/Module $Rm)
     opts: CompileOptions
 -> CompileOutput R with [
-    /mem/ReadWrite Rmod
+    /mem/Read Rmod
     /mem/ReadWrite Rm
     /mem/Alloc Rm
     /mem/ReadWrite R

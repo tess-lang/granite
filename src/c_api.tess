@@ -149,7 +149,7 @@ private sliceFromCIn = fun p: opt ptr 'CIn buffer U8, len: USize -> str 'CIn.
     else
         /mem/emptySlice 'CIn U8
 
-private cstrSliceIn = fun p: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> str 'CIn with [/mem/Read 'CIn].
+private cstrSliceIn = fun p: opt ptr 'CIn buffer [/attr/sentinel 0] U8 -> str 'CIn.
     raw = p orelse return /mem/emptySlice 'CIn U8
     buf : ptr 'CIn buffer U8 = /unsafe/eraseAction (/refl/bitCast (ptr 'CIn buffer U8) raw)
     n = local USize 0
@@ -204,20 +204,6 @@ private toSourceLoc = fun loc: GrSourceLoc -> op/SourceLoc.
         .col = loc.col
         .inlined_at = loc.inlined_at
     }
-
-private allocBufferFromList = fun src: ptr $Rs (/mem/ArrayList 'C U8) -> opt ptr 'C GrBuffer
-    with [/mem/Read Rs, /mem/ReadWrite 'C, /host/Interop].
-        res = runCAlloc fun.
-            p = /mem/create 'C OwnedBuf
-            p.* <- OwnedBuf{}
-            sl = src.slice ()
-            p.logical_len <- sl.len
-            p.bytes.appendSlice sl
-            p.bytes.append 0
-            p
-        if res is val bp.
-            /unsafe/eraseAction (/refl/bitCast (opt ptr 'C GrBuffer) bp)
-        else null
 
 ;;; Returns the NUL-terminated `libgranite` version string.
 public gr_version = external "c"/"gr_version"
@@ -428,9 +414,10 @@ public gr_module_add_agg_layout = external "c"/"gr_module_add_agg_layout"
             tmp = local (/mem/ArrayList 'C tgt/AggField).empty
             defer tmp.deinit ()
             when fields is val fp, fields_len > 0.
+                fslice = /unsafe/eraseAction fp[0 ..< fields_len]
                 i = local USize 0
-                while i < fields_len.
-                    f = /unsafe/eraseAction fp[i]
+                while i < fslice.len.
+                    f = fslice[i]
                     tmp.append tgt/AggField{ .byte_off = f.byte_off, .ty = tgt/Type f.ty }
                     i <- i + 1
             (mp.addAggLayout size align (tmp.slice ())).raw ()
@@ -919,10 +906,7 @@ public gr_build_unreachable = external "c"/"gr_build_unreachable"
 
 ;;; Returns the raw byte pointer of a `GrBuffer*` (read-only), or NULL if `buf` is NULL.
 public gr_buffer_ptr = external "c"/"gr_buffer_ptr"
-    fun buf: opt ptr 'CIn GrBuffer -> opt ptr 'CIn buffer U8 with [
-        /mem/Read 'CIn
-        /mem/Read 'C
-    ].
+    fun buf: opt ptr 'CIn GrBuffer -> opt ptr 'CIn buffer U8 with [/mem/Read 'CIn].
         raw = buf orelse return null
         bp = castBuf raw
         sl = bp.bytes.slice ()
@@ -930,10 +914,7 @@ public gr_buffer_ptr = external "c"/"gr_buffer_ptr"
 
 ;;; Returns the NUL-terminated C string pointer of a text `GrBuffer*`, or `""` if `buf` is NULL.
 public gr_buffer_cstr = external "c"/"gr_buffer_cstr"
-    fun buf: opt ptr 'CIn GrBuffer -> opt ptr 'CIn buffer [/attr/sentinel 0] U8 with [
-        /mem/Read 'CIn
-        /mem/Read 'C
-    ].
+    fun buf: opt ptr 'CIn GrBuffer -> opt ptr 'CIn buffer [/attr/sentinel 0] U8 with [/mem/Read 'CIn].
         raw = buf orelse return null
         bp = castBuf raw
         sl = bp.bytes.slice ()

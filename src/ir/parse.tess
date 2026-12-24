@@ -13,7 +13,7 @@ private Parser = fun R: Region, Rs: Region -> Type.
     } with
         init = fun src: str Rs -> Self. Self{ .src = src }
 
-        eof = fun self: ptr $R2 Self -> Bool with [/mem/Read R2, /mem/Read Rs].
+        eof = fun self: ptr $R2 Self -> Bool with [/mem/Read R2].
             self.pos >= self.src.len
 
         peek = fun self: ptr $R2 Self -> U8 with [/mem/Read R2, /mem/Read Rs].

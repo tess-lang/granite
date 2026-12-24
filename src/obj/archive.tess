@@ -311,7 +311,7 @@ private writeArHeader = fun
     out.append (U8 '`')
     out.append (U8 '\n')
 
-private symNameSlice = fun pool: str $Rp, e: SymEntry -> str Rp with [/mem/Read Rp].
+private symNameSlice = fun pool: str $Rp, e: SymEntry -> str Rp.
     s = USize e.name_start
     pool[s ..< s + USize e.name_len]
 

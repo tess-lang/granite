@@ -2,7 +2,6 @@
 ;;; loop nesting depth) and structural CFG transforms (dead-block pruning, critical-edge splitting).
 
 ids = ~/ir/ids
-op = ~/ir/op
 m = ~/ir/module
 
 public invalid_rpo : U32 = 0xFFFFFFFF
@@ -22,7 +21,6 @@ public CfgInfo = fun R: Region -> Type.
 
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.rpo_order.deinit ()
@@ -46,8 +44,10 @@ public CfgInfo = fun R: Region -> Type.
             /mem/Read R
         ].
             i = bid.toUSize ()
-            s = USize (self.preds_start.slice ())[i]
-            e = s + USize (self.preds_len.slice ())[i]
+            ps = self.preds_start.slice ()
+            pl = self.preds_len.slice ()
+            s = USize ps[i]
+            e = s + USize pl[i]
             (self.preds_pool.slice ())[s ..< e]
 
         ;;; Returns `true` when block `a` dominates block `b` (reflexive: `a == b` is `true`).
@@ -114,10 +114,14 @@ private intersectDom = fun
     f1 = local a_in
     f2 = local b_in
     while f1 != f2.
-        while rpo_num[f1.toUSize ()] > rpo_num[f2.toUSize ()].
-            f1 <- idom[f1.toUSize ()]
-        while rpo_num[f2.toUSize ()] > rpo_num[f1.toUSize ()].
-            f2 <- idom[f2.toUSize ()]
+        i1 = local f1.toUSize ()
+        i2 = local f2.toUSize ()
+        while rpo_num[i1] > rpo_num[i2].
+            f1 <- idom[i1]
+            i1 <- f1.toUSize ()
+        while rpo_num[i2] > rpo_num[i1].
+            f2 <- idom[i2]
+            i2 <- f2.toUSize ()
     f1
 
 private DfsFrame = struct {
@@ -349,7 +353,7 @@ public analyze = fun
 public pruneUnreachableWithCfg = fun
     f: ptr $Rf (m/Function $Rm)
     info: ptr $Rc (CfgInfo $Rcfg)
--> USize with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/Read Rc, /mem/Read Rcfg].
+-> USize with [/mem/Read Rf, /mem/ReadWrite Rm, /mem/Read Rc, /mem/Read Rcfg].
     killed = local USize 0
     nb = f.blockCount ()
     i = local USize 0
@@ -364,7 +368,7 @@ public pruneUnreachableWithCfg = fun
 ;;; Marks all blocks unreachable from `f.entry` as `.dead = true`.
 ;;; Returns the number of newly killed blocks.
 public pruneUnreachable = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
-    with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    with [/mem/Read Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         info = local analyzeWithOpts R f AnalyzeOpts{ .need_dom = false, .need_preds = false, .need_loop_depth = false }
         defer info.deinit ()
         pruneUnreachableWithCfg f @info

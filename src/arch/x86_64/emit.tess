@@ -92,7 +92,6 @@ private EmitCtx = fun R: Region -> Type.
     } with
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.slot_rbp_off.deinit ()
@@ -423,8 +422,9 @@ private emitSymAddrTo = fun
     /mem/Alloc R
     /ctrl/Err
 ].
-    obj_sym = sym_to_obj[sym_id.toUSize ()]
-    sym = mod.symbols[sym_id.toUSize ()]
+    sidx = sym_id.toUSize ()
+    obj_sym = sym_to_obj[sidx]
+    sym = mod.symbols[sidx]
     use_got = ectx.is_pic and not ectx.is_win64 and sym.linkage != .internal
     if use_got.
         emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr64 dst_idx)) (mOp (x86/Mem.ripRel .qword 0)))
@@ -459,7 +459,8 @@ private emitTlsAddrTo = fun
     /mem/Alloc R
     /ctrl/Err
 ].
-    obj_sym = sym_to_obj[sym_id.toUSize ()]
+    sidx = sym_id.toUSize ()
+    obj_sym = sym_to_obj[sidx]
     if ectx.is_win64.
         ;; Win64 implicit TLS: `r11d = _tls_index; dst = gs:[0x58]; dst = [dst + r11*8]; dst += sym@SECREL`.
         emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr32 abi/scratch_gpr1)) (mOp (x86/Mem.ripRel .dword 0)))
@@ -1702,7 +1703,7 @@ private pickFreeAsmRegX64 = fun used_mask: U64, is_fpr: Bool -> U8.
         0
     else
         ;; Prefer caller-saved GPRs (`rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11`).
-        cands = local (array _ U8) [0, 1, 2, 6, 7, 8, 9, 10, 11]
+        cands = (array _ U8) [0, 1, 2, 6, 7, 8, 9, 10, 11]
         i = local USize 0
         while i < 9.
             r = cands[i]
@@ -1790,7 +1791,8 @@ private emitAssembledBlockX64 = fun
         while si < asyms.len.
             anm = f.asmBytes asyms[si].name_start asyms[si].name_len
             when /str/eql snm anm.
-                found_sym <- sym_to_obj[asyms[si].sym.toUSize ()]
+                sidx = asyms[si].sym.toUSize ()
+                found_sym <- sym_to_obj[sidx]
                 break
             si <- si + 1
         osym = found_sym orelse /ctrl/fail 'GraniteInlineAsm "unbound symbol placeholder in x86_64 inline assembly"

@@ -1,9 +1,6 @@
 ;;; Microsoft x64 (Win64 / COFF PE64) ABI configuration, register bank, aggregate classifier,
 ;;; and SEH `.pdata` / `.xdata` unwind info emission helpers.
 
-tgt = ~/target
-ids = ~/ir/ids
-m = ~/ir/module
 vr = ~/regalloc/vreg
 sec = ~/obj/section
 
@@ -88,15 +85,16 @@ public emitWin64Seh = fun
     xdata_sym = obj.getOrAddSym ".xdata" .data .internal false
     obj.defineSym xdata_sym xdata_idx 0 0
 
+    ;; Reusable `UNWIND_CODE` buffer built in reverse chronological order per function (Win64 SEH requirement).
+    codes = local (/mem/ArrayList R U16).empty
+    defer codes.deinit ()
+
     i = local USize 0
     while i < funcs.len.
         sf = funcs[i]
         xd = obj.getSectionPtr xdata_idx
         xd_off = xd.alignTo 4 0
-
-        ;; Build `UNWIND_CODE` array in reverse chronological order (Win64 SEH requirement).
-        codes = local (/mem/ArrayList R U16).empty
-        defer codes.deinit ()
+        codes.clear ()
 
         ;; 1. Stack allocation (`sub rsp, frame_size`) if any.
         when sf.frame_size > 0.

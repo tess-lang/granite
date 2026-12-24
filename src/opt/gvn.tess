@@ -50,11 +50,13 @@ private gvnEql = fun x: GvnEntry, y: GvnEntry -> Bool.
     x.op == y.op and x.ty == y.ty and x.a == y.a and x.b == y.b and x.c == y.c and x.aux_u32 == y.aux_u32 and x.aux_u64 == y.aux_u64
 
 private resolveRemap = fun remap: ptr $Rr slice ids/ValueId, v: ids/ValueId -> ids/ValueId
-    with [/mem/ReadWrite Rr].
+    with [/mem/Read Rr].
         unless v.isValid (). return v
         cur = local v
-        while cur.toUSize () < remap.len.
-            nxt = remap[cur.toUSize ()]
+        while true.
+            ci = cur.toUSize ()
+            when ci >= remap.len. break
+            nxt = remap[ci]
             unless nxt.isValid () and nxt != cur. break
             cur <- nxt
         cur

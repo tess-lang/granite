@@ -46,7 +46,6 @@ private DW_AT_external : U64 = 0x3F
 private DW_AT_frame_base : U64 = 0x40
 private DW_AT_type : U64 = 0x49
 private DW_AT_ranges : U64 = 0x55
-private DW_AT_linkage_name : U64 = 0x6E
 
 ;; DWARF forms
 private DW_FORM_addr : U64 = 0x01
@@ -60,7 +59,6 @@ private DW_FORM_sec_offset : U64 = 0x17
 private DW_FORM_exprloc : U64 = 0x18
 
 ;; DWARF base-type encodings & expression ops
-private DW_ATE_boolean : U8 = 0x02
 private DW_ATE_float : U8 = 0x04
 private DW_ATE_signed : U8 = 0x05
 private DW_ATE_unsigned : U8 = 0x07

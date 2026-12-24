@@ -4,7 +4,6 @@
 
 tgt = ~/target
 ids = ~/ir/ids
-op = ~/ir/op
 m = ~/ir/module
 bld = ~/ir/builder
 comp = ~/compile

@@ -85,7 +85,6 @@ public ObjSection = fun R: Region -> Type.
 
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.bytes.deinit ()
@@ -145,10 +144,7 @@ public ObjFile = fun R: Region -> Type.
                 self.names.appendSlice s
                 start
 
-        getName = fun self: ptr $R2 Self, start: U32, len: U32 -> str R with [
-            /mem/Read R2
-            /mem/Read R
-        ].
+        getName = fun self: ptr $R2 Self, start: U32, len: U32 -> str R with [/mem/Read R2].
             s = USize start
             e = s + USize len
             (self.names.slice ())[s ..< e]

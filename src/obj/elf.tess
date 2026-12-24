@@ -2,10 +2,8 @@
 ;;; supporting `EM_X86_64` (62) and `EM_AARCH64` (183).
 
 tgt = ~/target
-op = ~/ir/op
 sec = ~/obj/section
 
-private SHT_NULL : U32 = 0
 private SHT_PROGBITS : U32 = 1
 private SHT_SYMTAB : U32 = 2
 private SHT_STRTAB : U32 = 3

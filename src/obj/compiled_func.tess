@@ -141,7 +141,6 @@ public CompiledFunc = fun R: Region -> Type.
         ;;; preserving `code_size`, `pc_locs`, `var_locs`, and `frame_notes` for subsequent debug-info emission.
         releaseCodeBuffers = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             when self.text_bytes.len () > 0.
@@ -157,7 +156,6 @@ public CompiledFunc = fun R: Region -> Type.
         ;;; Releases all owned buffers.
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.text_bytes.deinit ()

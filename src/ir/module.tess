@@ -189,7 +189,6 @@ public Block = fun R: Region -> Type.
 
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.params.deinit ()
@@ -266,21 +265,19 @@ public Function = fun R: Region -> Type.
             /mem/Read R2
             /mem/Read R
         ].
-            (self.values.slice ())[v.toUSize ()].ty
+            vs = self.values.slice ()
+            vi = v.toUSize ()
+            vs[vi].ty
 
         getInst = fun self: ptr $R2 Self, id: ids/InstId -> Inst with [/mem/Read R2, /mem/Read R].
-            (self.insts.slice ())[id.toUSize ()]
+            insts = self.insts.slice ()
+            ii = id.toUSize ()
+            insts[ii]
 
-        getInstPtr = fun self: ptr $R2 Self, id: ids/InstId -> ptr R Inst with [
-            /mem/Read R2
-            /mem/Read R
-        ].
+        getInstPtr = fun self: ptr $R2 Self, id: ids/InstId -> ptr R Inst with [/mem/Read R2].
             @((self.insts.slice ())[id.toUSize ()])
 
-        getBlockPtr = fun self: ptr $R2 Self, bid: ids/BlockId -> ptr R (Block R) with [
-            /mem/Read R2
-            /mem/Read R
-        ].
+        getBlockPtr = fun self: ptr $R2 Self, bid: ids/BlockId -> ptr R (Block R) with [/mem/Read R2].
             @((self.blocks.slice ())[bid.toUSize ()])
 
         blockParams = fun self: ptr $R2 Self, bid: ids/BlockId -> ptr R slice ids/ValueId with [
@@ -289,10 +286,7 @@ public Function = fun R: Region -> Type.
         ].
             self.blocks[bid.toUSize ()].params.slice ()
 
-        instArgs = fun self: ptr $R2 Self, ix: Inst -> ptr R slice ids/ValueId with [
-            /mem/Read R2
-            /mem/Read R
-        ].
+        instArgs = fun self: ptr $R2 Self, ix: Inst -> ptr R slice ids/ValueId with [/mem/Read R2].
             s = USize ix.args_start
             e = s + USize ix.args_len
             (self.arg_pool.slice ())[s ..< e]
@@ -351,10 +345,7 @@ public Function = fun R: Region -> Type.
                 self.asm_template_bytes.appendSlice name
                 { .start = s, .len = /instr/castWrap U32 name.len }
 
-        asmBytes = fun self: ptr $R2 Self, start: U32, len: U32 -> str R with [
-            /mem/Read R2
-            /mem/Read R
-        ].
+        asmBytes = fun self: ptr $R2 Self, start: U32, len: U32 -> str R with [/mem/Read R2].
             s = USize start
             (self.asm_template_bytes.slice ())[s ..< s + USize len]
 
@@ -466,7 +457,7 @@ public Function = fun R: Region -> Type.
 
         ;;; Appends an unlinked instruction to the end of block `bid`.
         appendInst = fun self: ptr $R2 Self, bid: ids/BlockId, iid: ids/InstId -> ()
-            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+            with [/mem/Read R2, /mem/ReadWrite R].
                 bp = self.getBlockPtr bid
                 ip = self.getInstPtr iid
                 ip.block <- bid
@@ -482,7 +473,7 @@ public Function = fun R: Region -> Type.
 
         ;;; Inserts unlinked instruction `iid` immediately before `before_id`.
         insertInstBefore = fun self: ptr $R2 Self, before_id: ids/InstId, iid: ids/InstId -> ()
-            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+            with [/mem/Read R2, /mem/ReadWrite R].
                 bip = self.getInstPtr before_id
                 bid = bip.block
                 prev_id = bip.prev
@@ -499,7 +490,7 @@ public Function = fun R: Region -> Type.
 
         ;;; Inserts unlinked instruction `iid` immediately after `after_id`.
         insertInstAfter = fun self: ptr $R2 Self, after_id: ids/InstId, iid: ids/InstId -> ()
-            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+            with [/mem/Read R2, /mem/ReadWrite R].
                 aip = self.getInstPtr after_id
                 bid = aip.block
                 next_id = aip.next
@@ -516,7 +507,7 @@ public Function = fun R: Region -> Type.
 
         ;;; Unlinks `iid` from its basic block and marks it removed.
         removeInst = fun self: ptr $R2 Self, iid: ids/InstId -> ()
-            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+            with [/mem/Read R2, /mem/ReadWrite R].
                 ip = self.getInstPtr iid
                 when ip.removed or not ip.block.isValid (). return
                 bid = ip.block
@@ -537,7 +528,7 @@ public Function = fun R: Region -> Type.
 
         ;;; Replaces every operand use of `old_v` with `new_v` across all live instructions.
         replaceAllUses = fun self: ptr $R2 Self, old_v: ids/ValueId, new_v: ids/ValueId -> ()
-            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+            with [/mem/Read R2, /mem/ReadWrite R].
                 when old_v == new_v. return
                 bs = self.blocks.slice ()
                 bi = local USize 0
@@ -562,7 +553,7 @@ public Function = fun R: Region -> Type.
 
         ;;; Applies a batch value remapping table across all live blocks in one linear O(n_insts) pass.
         applyValueRemap = fun self: ptr $R2 Self, remap: ptr $Rm slice ids/ValueId -> ()
-            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/ReadWrite Rm].
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/ReadWrite Rm].
                 resolve = fun v: ids/ValueId -> ids/ValueId with [/mem/ReadWrite Rm].
                     unless v.isValid (). return v
                     cur = local v

@@ -21,17 +21,19 @@ private signExtendType = fun ty: tgt/Type, v: U64 -> I64.
         _ => /refl/bitCast I64 v
 
 private resolveRemap = fun remap: ptr $Rr slice ids/ValueId, v: ids/ValueId -> ids/ValueId
-    with [/mem/ReadWrite Rr].
+    with [/mem/Read Rr].
         unless v.isValid (). return v
         cur = local v
-        while cur.toUSize () < remap.len.
-            nxt = remap[cur.toUSize ()]
+        while true.
+            ci = cur.toUSize ()
+            when ci >= remap.len. break
+            nxt = remap[ci]
             unless nxt.isValid () and nxt != cur. break
             cur <- nxt
         cur
 
 private getConstInt = fun f: ptr $Rf (m/Function $Rm), remap: ptr $Rr slice ids/ValueId, v_in: ids/ValueId -> opt U64
-    with [/mem/Read Rf, /mem/Read Rm, /mem/ReadWrite Rr].
+    with [/mem/Read Rf, /mem/Read Rm, /mem/Read Rr].
         v = resolveRemap remap v_in
         when not v.isValid () or v.toUSize () >= f.valueCount (). return null
         vd = f.values[v.toUSize ()]
@@ -58,7 +60,7 @@ private evalIcmp = fun cond: op/IcmpCond, ty: tgt/Type, a_u: U64, b_u: U64 -> Bo
         .uge => au >= bu
 
 private rewriteToIconst = fun f: ptr $Rf (m/Function $Rm), iid: ids/InstId, ty: tgt/Type, v: U64 -> ()
-    with [/mem/ReadWrite Rf, /mem/ReadWrite Rm].
+    with [/mem/Read Rf, /mem/ReadWrite Rm].
         ip = f.getInstPtr iid
         ip.op <- .iconst
         ip.ty <- ty
@@ -81,7 +83,7 @@ public foldFuncWithCfg = fun
     f: ptr $Rf (m/Function $Rm)
     info: ptr $Rc (cfg/CfgInfo $Rcfg)
 -> FoldResult with [
-    /mem/ReadWrite Rf
+    /mem/Read Rf
     /mem/ReadWrite Rm
     /mem/Read Rc
     /mem/Read Rcfg
@@ -317,7 +319,7 @@ public foldFuncWithCfg = fun
 ;;; Folds constant integer/comparison expressions, algebraic identities, copy chains,
 ;;; and constant `br_if` terminators across `f` in O(n_insts) time.
 public foldFunc = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
-    with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    with [/mem/Read Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         info = local cfg/analyzeWithOpts R f cfg/AnalyzeOpts{ .need_dom = false, .need_preds = false, .need_loop_depth = false }
         defer info.deinit ()
         (foldFuncWithCfg R f @info).rewrites

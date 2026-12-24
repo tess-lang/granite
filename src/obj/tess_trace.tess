@@ -7,7 +7,6 @@
 ;;; (static/PIE/shared), macOS Mach-O 64, Windows COFF/PE64 (MinGW/Wine/LLD), and `--libc=none`.
 
 ids = ~/ir/ids
-op = ~/ir/op
 m = ~/ir/module
 sec = ~/obj/section
 cf_mod = ~/obj/compiled_func

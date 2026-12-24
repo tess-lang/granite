@@ -78,7 +78,6 @@ private EmitCtx = fun R: Region -> Type.
     } with
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.slot_fp_off.deinit ()
@@ -438,8 +437,9 @@ private emitSymAddrTo = fun
     /mem/Alloc R
     /ctrl/Err
 ].
-    obj_sym = sym_to_obj[sym_id.toUSize ()]
-    sym = mod.symbols[sym_id.toUSize ()]
+    sidx = sym_id.toUSize ()
+    obj_sym = sym_to_obj[sidx]
+    sym = mod.symbols[sidx]
     use_got = ectx.is_pic and sym.linkage != .internal
     rd = abi/xReg dst_idx
     p_off = U64 (text.bytes.len ())
@@ -1177,7 +1177,8 @@ private emitAssembledBlockA64 = fun
         while si < asyms.len.
             anm = f.asmBytes asyms[si].name_start asyms[si].name_len
             when /str/eql snm anm.
-                found_sym <- sym_to_obj[asyms[si].sym.toUSize ()]
+                sidx = asyms[si].sym.toUSize ()
+                found_sym <- sym_to_obj[sidx]
                 break
             si <- si + 1
         osym = found_sym orelse /ctrl/fail 'GraniteInlineAsm "unbound symbol placeholder in aarch64 inline assembly"

@@ -25,14 +25,6 @@ private bitSet = fun bits: ptr $R slice U64, base_w: USize, idx: USize -> Bool w
     bits[wi] <- prev bor mask
     true
 
-private bitClear = fun bits: ptr $R slice U64, base_w: USize, idx: USize -> Bool with [/mem/ReadWrite R].
-    wi = base_w + (idx / 64)
-    mask = U64 1 bshl U64 (idx % 64)
-    prev = bits[wi]
-    when prev band mask == 0. return false
-    bits[wi] <- prev band bnot mask
-    true
-
 private pickLowestBit = fun mask: U64 -> U8.
     if mask == 0. U8 0xFF else /instr/castWrap U8 (/instr/ctz U64 mask)
 
@@ -111,7 +103,7 @@ private clearSpillUsed = fun
     words: ptr $Rw (/mem/ArrayList $R U64)
     slot: U32
     width: U32
--> () with [/mem/ReadWrite Rw, /mem/ReadWrite R].
+-> () with [/mem/Read Rw, /mem/ReadWrite R].
     k = local U32 0
     while k < width.
         s = USize (slot + k)
@@ -136,7 +128,7 @@ private assignSpillSlot = fun
     ty: tgt/Type
 -> vr/Loc with [
     /mem/ReadWrite Rr
-    /mem/ReadWrite Rc
+    /mem/Read Rc
     /mem/ReadWrite Rsu
     /mem/ReadWrite R
     /mem/Alloc R
@@ -194,7 +186,7 @@ private colorValue = fun
     used_fpr: ptr $Rf U64
 -> () with [
     /mem/ReadWrite Rr
-    /mem/ReadWrite Rc
+    /mem/Read Rc
     /mem/ReadWrite Rsu
     /mem/ReadWrite Rg
     /mem/ReadWrite Rf
@@ -355,7 +347,7 @@ private colorDomTree = fun
 -> () with [
     /mem/Read Rf
     /mem/Read Rm
-    /mem/ReadWrite Rc
+    /mem/Read Rc
     /mem/ReadWrite Rr
     /mem/ReadWrite R
     /mem/Alloc R

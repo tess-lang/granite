@@ -5,7 +5,6 @@
 t = /testing
 tgt = ~/target
 ids = ~/ir/ids
-op = ~/ir/op
 m = ~/ir/module
 bld = ~/ir/builder
 comp = ~/compile
@@ -90,7 +89,7 @@ test macho64_native_tlv_init_array_and_darwin_varargs = fun -> () with [
 ].
     withHeap fun.
         ;; Test both `aarch64` macOS and `x86_64` macOS TLV + `__mod_init_func`.
-        arches = local (array _ tgt/Arch) [.aarch64, .x86_64]
+        arches = (array _ tgt/Arch) [.aarch64, .x86_64]
         ai = local USize 0
         while ai < 2.
             target = tgt/Target{ .arch = arches[ai], .os = .macos, .code_model = .pic }

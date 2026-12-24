@@ -79,7 +79,7 @@ public optimizeFunc = fun R: Region, f: ptr $Rf (m/Function $Rm), level: OptLeve
 ;;; Runs the selected SSA optimization pipeline across all defined functions in `mod`.
 public optimizeModule = fun R: Region, mod: ptr $Rmod (m/Module $Rm), level: OptLevel -> ()
     with [
-        /mem/ReadWrite Rmod
+        /mem/Read Rmod
         /mem/ReadWrite Rm
         /mem/Alloc Rm
         /mem/ReadWrite R

@@ -5,7 +5,6 @@
 ;;; location ranges, and Tess type descriptors (`TDBG` v1) consumed by `tess debug`.
 
 ids = ~/ir/ids
-op = ~/ir/op
 m = ~/ir/module
 sec = ~/obj/section
 cf_mod = ~/obj/compiled_func

@@ -2,7 +2,6 @@
 ;;; supporting `IMAGE_FILE_MACHINE_AMD64` (`0x8664`) and `IMAGE_FILE_MACHINE_ARM64` (`0xAA64`).
 
 tgt = ~/target
-op = ~/ir/op
 sec = ~/obj/section
 
 private IMAGE_FILE_MACHINE_AMD64 : U16 = 0x8664

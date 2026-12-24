@@ -2,7 +2,7 @@
 ;;;
 ;;; Usage:
 ;;;   tess build --list-steps
-;;;   tess build [libs|test|test-native|test-wasm|test-c|check|fmt-check]
+;;;   tess build [libs|test|test-native|test-wasm|test-c|check|fmt-check|lint]
 
 private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
 
@@ -449,6 +449,16 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     cmd.setCwd (ctx.rootDir ())
     ctx.runChecked @cmd "SSA formatting check failed"
 
+private runLint = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
+    ctx.log "Linting Tess sources across granite/"
+    cmd = local ctx.tessCmd ()
+    defer cmd.deinit ()
+    cmd.arg "lint"
+    cmd.arg "-Werror"
+    ctx.addStdlibFlag @cmd
+    cmd.setCwd (ctx.rootDir ())
+    ctx.runChecked @cmd "SSA lint check failed"
+
 public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
     s_libs = b.addNamedTask "libs" "Build libgranite static/shared library and granite.h" buildLibGranite
     s_native = b.addNamedTask "test-native" "Run SSA IR, optimizer, and ELF64 tests on native" testNative
@@ -459,12 +469,14 @@ public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEf
 
     s_check = b.addNamedTask "check" "Typecheck and lower granite/src/lib.tess (native & wasm32)" runCheck
     s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across granite/" runFmtCheck
+    s_lint = b.addNamedTask "lint" "Verify zero tess lint warnings across granite/" runLint
 
-    s_test = b.step "test" "Run full SSA verification suite (libs, native, wasm32, exec, C11/C++17, fmt)"
+    s_test = b.step "test" "Run full SSA verification suite (libs, native, wasm32, exec, C11/C++17, fmt, lint)"
     b.dependOn s_test s_native
     b.dependOn s_test s_wasm
     b.dependOn s_test s_exec
     b.dependOn s_test s_c
     b.dependOn s_test s_fmt
+    b.dependOn s_test s_lint
 
     _ = b.aliasStep "default" "Default step (runs full SSA verification suite)" s_test

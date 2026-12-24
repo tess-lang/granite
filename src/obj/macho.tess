@@ -2,7 +2,6 @@
 ;;; supporting `CPU_TYPE_ARM64` (Apple Silicon) and `CPU_TYPE_X86_64` (Intel macOS).
 
 tgt = ~/target
-op = ~/ir/op
 sec = ~/obj/section
 
 private MH_MAGIC_64 : U32 = 0xFEEDFACF

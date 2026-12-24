@@ -4,7 +4,6 @@
 t = /testing
 tgt = ~/target
 ids = ~/ir/ids
-op = ~/ir/op
 m = ~/ir/module
 bld = ~/ir/builder
 comp = ~/compile
@@ -466,10 +465,17 @@ test aarch64_staged_reverse_order_matches_compile_module = fun -> () with [
 
         opts = comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
         ;; Verify both ELF64 Linux and Mach-O 64 macOS AArch64 staged emission identity.
-        targets = local [
+        targets = [
             tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
             tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
         ]
+        cfs = local (/mem/ArrayList 'Shared (comp/CompiledFunc 'Shared)).empty
+        defer do
+            ci = local USize 0
+            while ci < cfs.len ().
+                (cfs.slice ())[ci].deinit ()
+                ci <- ci + 1
+            cfs.deinit ()
         ti = local USize 0
         while ti < 2.
             m_seq = local buildArmSwitchPair 'Shared targets[ti]
@@ -486,17 +492,15 @@ test aarch64_staged_reverse_order_matches_compile_module = fun -> () with [
 
             cf1 = comp/compileFuncAt 'Shared 'Shared @m_stg @pres.prep (ids/FuncId.fromUSize 1) opts
             cf0 = comp/compileFuncAt 'Shared 'Shared @m_stg @pres.prep (ids/FuncId.fromUSize 0) opts
-            cfs = local (/mem/ArrayList 'Shared (comp/CompiledFunc 'Shared)).empty
-            defer do
-                ci = local USize 0
-                while ci < cfs.len ().
-                    (cfs.slice ())[ci].deinit ()
-                    ci <- ci + 1
-                cfs.deinit ()
             cfs.append cf0
             cfs.append cf1
             out_stg = local comp/finishModule 'Shared @m_stg @pres.prep (cfs.slice ()) opts
             defer out_stg.deinit ()
+            ci = local USize 0
+            while ci < cfs.len ().
+                (cfs.slice ())[ci].deinit ()
+                ci <- ci + 1
+            cfs.clear ()
             t/expect. out_stg.isOk ()
             t/expect. /mem/eql (out_seq.obj_bytes.slice ()) (out_stg.obj_bytes.slice ())
             ti <- ti + 1

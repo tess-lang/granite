@@ -53,8 +53,9 @@ private disqualifySlotVal = fun
     nv: USize
     v: ids/ValueId
 -> () with [/mem/ReadWrite Rp, /mem/Read Rv].
-    when v.isValid () and v.toUSize () < nv.
-        sr = val_to_slot[v.toUSize ()]
+    vi = v.toUSize ()
+    when v.isValid () and vi < nv.
+        sr = val_to_slot[vi]
         when sr != 0xFFFFFFFF.
             slot_prom[USize sr].promotable <- false
 
@@ -189,7 +190,7 @@ public runMem2RegWithCfg = fun
                 when sdb_sl[s_idx] != blk_gen.
                     sdb_sl[s_idx] <- blk_gen
                     (def_blocks.getPtr s_idx catch unreachable).append bid
-            else when not op/isDebugMetaOp ix.op.
+            else unless op/isDebugMetaOp ix.op.
                 disqualifySlotVal sp_sl vts_sl nv ix.a
                 disqualifySlotVal sp_sl vts_sl nv ix.b
                 disqualifySlotVal sp_sl vts_sl nv ix.c

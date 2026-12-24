@@ -6,7 +6,6 @@
 
 tgt = ~/target
 ids = ~/ir/ids
-op = ~/ir/op
 m = ~/ir/module
 vr = ~/regalloc/vreg
 sec = ~/obj/section

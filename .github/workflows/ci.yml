@@ -72,6 +72,7 @@ jobs:
         working-directory: granite
         run: |
           tess build fmt-check
+          tess build lint
           tess build check
           tess build test-native
           tess build test-c -Dmode=release-safe
@@ -90,6 +91,7 @@ jobs:
           CC: gcc
         run: |
           tess build fmt-check
+          tess build lint
           tess build check
           tess build test-native
           tess build test-c -Dmode=release-safe

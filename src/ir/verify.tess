@@ -67,7 +67,8 @@ private checkValueDominates = fun
                 return failRes .invalid_value_ref fid use_blk iid "value defined by removed instruction"
             def_blk = def_ix.block
             if def_blk == use_blk.
-                when inst_order[def_iid.toUSize ()] >= use_ord.
+                def_idx = def_iid.toUSize ()
+                when inst_order[def_idx] >= use_ord.
                     return failRes .dominance_violation fid use_blk iid "instruction result used before its definition in same block"
             else unless cinfo.dominates def_blk use_blk.
                 return failRes .dominance_violation fid use_blk iid "defining block does not dominate use block"
