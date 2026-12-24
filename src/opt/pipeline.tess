@@ -20,6 +20,7 @@ public optimizeFuncWithCfg = fun
     f: ptr $Rf (m/Function $Rm)
     info: ptr $Rc (cfg/CfgInfo R)
     level: OptLevel
+    preserve_debug_slots: Bool = false
 -> () with [
     /mem/ReadWrite Rf
     /mem/ReadWrite Rm
@@ -34,7 +35,7 @@ public optimizeFuncWithCfg = fun
 
     ;; Prune dead blocks without recomputing CFG (reachable set is unchanged).
     _ = cfg/pruneUnreachableWithCfg f info
-    _ = m2r/runMem2RegWithCfg R f info
+    _ = m2r/runMem2RegWithCfg R f info preserve_debug_slots
     fr0 = fold/foldFuncWithCfg R f info
     when fr0.cfg_changed.
         info.deinit ()

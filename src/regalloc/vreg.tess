@@ -451,6 +451,10 @@ public layoutStackSlots = fun
                     classifySlotRef slots sk_sl sb_sl vs_sl ix.b bidx_u32 true true
                     classifySlotRef slots sk_sl sb_sl vs_sl ix.c bidx_u32 true true
                 .add | .sub | .bitcast | .copy => ()
+                .dbg_declare => do
+                    ;; Keep debug-annotated user slots allocated and non-overlapping.
+                    s_raw = USize (/instr/castWrap U32 (ix.aux_u64 band 0xFFFFFFFF))
+                    when s_raw < ns. sk_sl[s_raw] <- 2
                 .ret => classifySlotRef slots sk_sl sb_sl vs_sl ix.a bidx_u32 true false
                 .call | .call_indirect => do
                     classifySlotRef slots sk_sl sb_sl vs_sl ix.a bidx_u32 true true

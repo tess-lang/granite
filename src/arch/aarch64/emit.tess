@@ -1759,9 +1759,11 @@ private emitCtrlMetaInst = fun
             when USize s_raw < ectx.slot_fp_off.len ().
                 s_off = ectx.slot_fp_off[USize s_raw]
                 when s_off != 0.
+                    cur_off = /instr/castWrap U32 (text.bytes.len () - ectx.func_start_off)
+                    st_off = if cur_off > ectx.prolog_end. cur_off else ectx.prolog_end
                     ectx.var_locs.append cf_mod/VarLocRange{
                         .var_id = ids/VarId.fromRaw ix.aux_u32
-                        .start_off = ectx.prolog_end
+                        .start_off = st_off
                         .end_off = 0xFFFFFFFF
                         .fp_off = s_off + b_off
                         .is_slot = true
@@ -1981,7 +1983,7 @@ public compileFuncWithPipeline = fun
             return out
 
     when opt_level != .none.
-        pipe/optimizeFuncWithCfg Rs f @cinfo opt_level
+        pipe/optimizeFuncWithCfg Rs f @cinfo opt_level (debug_info == .full and opt_level != .full)
 
     alloc = local ra/allocateWithCfg Rs f bank_cfg @cinfo
     defer alloc.deinit ()
@@ -2305,6 +2307,51 @@ public compileFuncWithPipeline = fun
                 emitMemAtomicInst @local_text @ectx sym_to_obj @alloc mod f ix
             else
                 emitCtrlMetaInst Rs @local_text @ectx sym_to_obj @alloc mod f bid next_blk ix
+            when
+                ectx.debug_info == .full
+                not op/isDebugMetaOp ix.op
+                ectx.var_locs.len () > 0
+            .
+                clob_off = /instr/castWrap U32 (local_text.bytes.len () - ectx.func_start_off)
+                vls_c = ectx.var_locs.slice ()
+                if ix.op == .call or ix.op == .call_indirect.
+                    vci = local USize 0
+                    while vci < vls_c.len.
+                        when
+                            vls_c[vci].end_off == 0xFFFFFFFF
+                            not vls_c[vci].is_slot
+                            vls_c[vci].loc.kind == .reg
+                        .
+                            r_id = vls_c[vci].loc.reg
+                            r_cls = vls_c[vci].loc.cls
+                            is_saved = local false
+                            if r_cls == .gpr.
+                                sci_c = local USize 0
+                                while sci_c < USize ectx.saved_gpr_count.
+                                    when ectx.saved_gprs[sci_c] == r_id. is_saved <- true; break
+                                    sci_c <- sci_c + 1
+                            else
+                                sfi_c = local USize 0
+                                while sfi_c < USize ectx.saved_fpr_count.
+                                    when ectx.saved_fprs[sfi_c] == r_id. is_saved <- true; break
+                                    sfi_c <- sfi_c + 1
+                            unless is_saved.
+                                vls_c[vci].end_off <- clob_off
+                        vci <- vci + 1
+                else when ix.res0.isValid ().
+                    rloc = alloc.locOf ix.res0
+                    when rloc.kind == .reg.
+                        vci = local USize 0
+                        while vci < vls_c.len.
+                            when
+                                vls_c[vci].end_off == 0xFFFFFFFF
+                                not vls_c[vci].is_slot
+                                vls_c[vci].loc.kind == .reg
+                                vls_c[vci].loc.cls == rloc.cls
+                                vls_c[vci].loc.reg == rloc.reg
+                            .
+                                vls_c[vci].end_off <- clob_off
+                            vci <- vci + 1
             cur_i <- ix.next
         ri <- ri + 1
 
@@ -2352,7 +2399,8 @@ public compileFuncWithPipeline = fun
     out.verify_res <- ver/VerifyResult{ .err = .ok }
     out.func_idx <- fid.raw ()
     out.func_sym_idx <- ectx.func_sym_idx
-    out.prolog_end <- ectx.prolog_end
+    out.prolog_end <- if ectx.pc_locs.len () > 0 and ectx.pc_locs[0].pc_off > ectx.prolog_end.
+        ectx.pc_locs[0].pc_off else ectx.prolog_end
     out.frame_size <- /instr/castWrap U32 ectx.frame_size
     out.spill_base <- /instr/castWrap U32 ectx.spill_base
     out.text_bytes.appendSlice (local_text.bytes.slice ())

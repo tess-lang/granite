@@ -64,6 +64,7 @@ public runMem2RegWithCfg = fun
     R: Region
     f: ptr $Rf (m/Function $Rm)
     info: ptr $Rc (cfg/CfgInfo $Rcfg)
+    preserve_debug_slots: Bool = false
 -> USize with [
     /mem/ReadWrite Rf
     /mem/ReadWrite Rm
@@ -105,11 +106,15 @@ public runMem2RegWithCfg = fun
         cur = local f.blocks[rpo[ri].toUSize ()].first
         while cur.isValid ().
             ix = f.getInst cur
-            when ix.op == .slot_addr.
+            if ix.op == .slot_addr.
                 s_idx = USize ix.aux_u32
                 if ix.aux_u64 == 0 and s_idx < ns.
                     vts_sl[ix.res0.toUSize ()] <- ix.aux_u32
                 else when s_idx < ns.
+                    sp_sl[s_idx].promotable <- false
+            else when preserve_debug_slots and ix.op == .dbg_declare.
+                s_idx = USize (/instr/castWrap U32 (ix.aux_u64 band 0xFFFFFFFF))
+                when s_idx < ns.
                     sp_sl[s_idx].promotable <- false
             cur <- ix.next
         ri <- ri + 1

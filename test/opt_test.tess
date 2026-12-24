@@ -252,3 +252,51 @@ test mem2reg_promotes_scalar_loop_slot_and_preserves_escaped_slot = fun -> () wi
         ;; Running full pipeline preserves valid SSA.
         pipe/optimizeModule 'Shared @mod .full
         t/expect. ver/isOk (ver/verifyModule 'Shared @mod)
+
+test mem2reg_preserves_dbg_declare_slots_when_requested = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        mod = local (m/Module 'Shared).init tgt/Target{}
+        defer mod.deinit ()
+
+        fid = mod.addFunc "dbg_slot_keep" .export .sysv_x64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+
+        entry = b.createBlock ()
+        x = b.addBlockParam entry .i64
+        s_dbg = b.addStackSlot 8 8 (mod.intern "user_x")
+        s_tmp = b.addStackSlot 8 8 ids/StrId.invalid
+        v_dbg = b.addDebugVar m/DebugVar{ .name = mod.intern "user_x", .ty = .i64 }
+
+        b.switchTo entry
+        p_dbg = b.slotAddr s_dbg 0
+        p_tmp = b.slotAddr s_tmp 0
+        _ = b.store p_dbg x 0 8
+        _ = b.dbgDeclare v_dbg s_dbg 0
+        _ = b.store p_tmp x 0 8
+        a = b.load .i64 p_dbg 0 8
+        bv = b.load .i64 p_tmp 0 8
+        ans = b.binary .add .i64 a bv
+        _ = b.ret ans
+
+        t/expect. ver/isOk (ver/verifyModule 'Shared @mod)
+
+        cinfo = local cfg/analyze 'Shared fp
+        defer cinfo.deinit ()
+
+        ;; With `preserve_debug_slots = true`, only the unannotated temp slot promotes.
+        promoted_dbg = m2r/runMem2RegWithCfg 'Shared fp @cinfo true
+        t/expectEqual (USize 1) promoted_dbg
+        t/expect. ver/isOk (ver/verifyModule 'Shared @mod)
+        t/expectEqual (USize 1) (countOpcode fp .load)
+        t/expectEqual (USize 1) (countOpcode fp .store)
+
+        ;; With `preserve_debug_slots = false`, the annotated user slot promotes as usual.
+        promoted_opt = m2r/runMem2RegWithCfg 'Shared fp @cinfo false
+        t/expectEqual (USize 1) promoted_opt
+        t/expect. ver/isOk (ver/verifyModule 'Shared @mod)
+        t/expectEqual (USize 0) (countOpcode fp .load)
+        t/expectEqual (USize 0) (countOpcode fp .store)
