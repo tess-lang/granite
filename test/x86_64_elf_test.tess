@@ -355,3 +355,59 @@ test debug_ops_preserve_identical_machine_code_and_collect_ranges = fun -> ()
             t/expect. cf_dbg.frame_notes.len () == 1
             t/expect. cf_dbg.frame_notes[0].kind == .cont_suspend
             t/expect. cf_dbg.frame_notes[0].tag == 7
+
+test x86_64_imm_alu_shift_cmp_branch_fusion_and_slot_disp = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        target = tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+
+        fid = mod.addFunc "x64_codegen_opts" .export .sysv_x64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .ptr }
+        b.addAbiParam tgt/AbiParam{ .ty = .ptr }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+
+        entry = b.createBlock ()
+        then_b = b.createBlock ()
+        else_b = b.createBlock ()
+        x = b.addBlockParam entry .i64
+        dst_p = b.addBlockParam entry .ptr
+        src_p = b.addBlockParam entry .ptr
+        slot = b.addStackSlot 48 8 ids/StrId.invalid
+        empty = /mem/emptySlice 'Shared ids/ValueId
+
+        b.switchTo entry
+        ;; Constant shift count and immediate add/sub should fold without `cl` or dead `mov imm`.
+        sh = b.binary .shl .i64 x (b.iconst .i64 3)
+        inc = b.binary .add .i64 sh (b.iconst .i64 12)
+        sp = b.slotAddr slot 0
+        _ = b.store sp inc 16 8
+        ;; Non-multiple-of-16 memcpy (20 bytes) uses XMM + overlapping 4-byte tail.
+        _ = b.memcpy dst_p src_p (b.iconst .i64 20) 1
+        ;; Single-use icmp + br_if fuses directly into `cmp/jcc` without `setcc`.
+        cond = b.icmp .eq inc (b.iconst .i64 0x1406)
+        _ = b.brIf cond then_b empty else_b empty
+
+        b.switchTo then_b
+        lv = b.load .i64 sp 16 8
+        _ = b.ret lv
+
+        b.switchTo else_b
+        _ = b.ret (b.binary .sub .i64 inc (b.iconst .i64 7))
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        dis = co.disasm.slice ()
+        ;; Immediate shift and fused compare-branch eliminate `set*` and `mov cl`.
+        t/expect. not /str/contains dis "sete "
+        t/expect. not /str/contains dis ", cl"
+        t/expect. /str/contains dis "movdqu"
+        t/expect. /str/contains dis "movss"
+        t/expect. /str/contains dis "je "

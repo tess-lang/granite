@@ -504,3 +504,53 @@ test aarch64_staged_reverse_order_matches_compile_module = fun -> () with [
             t/expect. out_stg.isOk ()
             t/expect. /mem/eql (out_seq.obj_bytes.slice ()) (out_stg.obj_bytes.slice ())
             ti <- ti + 1
+
+test aarch64_imm_alu_cmp_branch_fusion_and_word_memcpy = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
+        mod = local (m/Module 'Shared).init target
+        defer mod.deinit ()
+
+        fid = mod.addFunc "a64_codegen_opts" .export .aapcs64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+        b.addAbiParam tgt/AbiParam{ .ty = .ptr }
+        b.addAbiParam tgt/AbiParam{ .ty = .ptr }
+        b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+
+        entry = b.createBlock ()
+        then_b = b.createBlock ()
+        else_b = b.createBlock ()
+        x = b.addBlockParam entry .i64
+        dst_p = b.addBlockParam entry .ptr
+        src_p = b.addBlockParam entry .ptr
+        empty = /mem/emptySlice 'Shared ids/ValueId
+
+        b.switchTo entry
+        sh = b.binary .shl .i64 x (b.iconst .i64 3)
+        inc = b.binary .add .i64 sh (b.iconst .i64 12)
+        ;; 23-byte constant memcpy unrolls to 8 + 8 + 4 + 2 + 1 loads/stores (no byte loop).
+        _ = b.memcpy dst_p src_p (b.iconst .i64 23) 1
+        ;; Single-use icmp + br_if fuses directly into `cmp #imm` + `b.<inv_cond>` without `cset`.
+        cond = b.icmp .ult inc (b.iconst .i64 100)
+        _ = b.brIf cond then_b empty else_b empty
+
+        b.switchTo then_b
+        _ = b.ret inc
+
+        b.switchTo else_b
+        _ = b.ret (b.binary .sub .i64 inc (b.iconst .i64 5))
+
+        co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
+        defer co.deinit ()
+        t/expect. co.isOk ()
+        dis = co.disasm.slice ()
+        t/expect. not /str/contains dis "cset "
+        t/expect. /str/contains dis "b.hs " or /str/contains dis "b.cs "
+        t/expect. /str/contains dis "cmp "
+        t/expect. /str/contains dis "ldrh "
+        t/expect. /str/contains dis "strh "

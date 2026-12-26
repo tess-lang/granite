@@ -300,3 +300,69 @@ test mem2reg_preserves_dbg_declare_slots_when_requested = fun -> () with [
         t/expect. ver/isOk (ver/verifyModule 'Shared @mod)
         t/expectEqual (USize 0) (countOpcode fp .load)
         t/expectEqual (USize 0) (countOpcode fp .store)
+
+test address_offset_folding_into_slot_load_and_store = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        mod = local (m/Module 'Shared).init tgt/Target{}
+        defer mod.deinit ()
+
+        fid = mod.addFunc "addr_fold" .export .sysv_x64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+
+        entry = b.createBlock ()
+        base = b.addBlockParam entry .ptr
+        val_in = b.addBlockParam entry .i64
+        slot = b.addStackSlot 64 8 ids/StrId.invalid
+
+        b.switchTo entry
+        ;; Fold `add(base, 48)` and `sub(base, 16)` directly into load/store `aux_u64` offsets.
+        p48 = b.binary .add .ptr base (b.iconst .i64 48)
+        v1 = b.load .i64 p48 24 8
+        p_sub = b.binary .sub .ptr base (b.iconst .i64 16)
+        _ = b.store p_sub val_in 8 8
+
+        ;; Fold `add(slot_addr(slot, 8), 16)` into `slot_addr(slot, 24)`.
+        sp0 = b.slotAddr slot 8
+        sp1 = b.binary .add .ptr sp0 (b.iconst .i64 16)
+        _ = b.store sp1 v1 0 8
+        v2 = b.load .i64 sp1 0 8
+
+        ;; Offsets exceeding signed 32-bit range must NOT fold into load/store displacement.
+        big_k = b.iconst .i64 0x100000000
+        p_big = b.binary .add .ptr base big_k
+        v3 = b.load .i64 p_big 0 8
+
+        sum0 = b.binary .add .i64 v2 v3
+        _ = b.ret sum0
+
+        changed = fold/foldFunc 'Shared fp
+        _ = gvn/runDce 'Shared fp
+        t/expect. changed >= 3
+        t/expect. ver/isOk (ver/verifyModule 'Shared @mod)
+
+        ;; Verify folded displacements (`48 + 24 = 72`, `-16 + 8 = -8`) and preserved overflow `add`.
+        found_load_72 = local false
+        found_store_m8 = local false
+        found_big_add = local false
+        found_slot_24 = local false
+        cur = local fp.blocks[entry.toUSize ()].first
+        while cur.isValid ().
+            ix = fp.getInst cur
+            unless ix.removed.
+                when ix.op == .load and ix.a == base and /refl/bitCast I64 ix.aux_u64 == 72.
+                    found_load_72 <- true
+                when ix.op == .store and ix.a == base and /refl/bitCast I64 ix.aux_u64 == -8.
+                    found_store_m8 <- true
+                when ix.op == .slot_addr and /refl/bitCast I64 ix.aux_u64 == 24.
+                    found_slot_24 <- true
+                when ix.op == .add and ix.ty == .ptr.
+                    found_big_add <- true
+            cur <- ix.next
+        t/expect. found_load_72
+        t/expect. found_store_m8
+        t/expect. found_slot_24
+        t/expect. found_big_add

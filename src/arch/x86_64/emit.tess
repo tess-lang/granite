@@ -89,6 +89,8 @@ private EmitCtx = fun R: Region -> Type.
         .last_loc_col: U16 = 0
         .prolog_end: U32 = 0
         .jt_counter: U32 = 0
+        .skip_inst: /mem/ArrayList R Bool = (/mem/ArrayList R Bool).empty
+        .fused_br_cmp: /mem/ArrayList R ids/InstId = (/mem/ArrayList R ids/InstId).empty
     } with
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
@@ -105,6 +107,8 @@ private EmitCtx = fun R: Region -> Type.
             self.pc_locs.deinit ()
             self.var_locs.deinit ()
             self.frame_notes.deinit ()
+            self.skip_inst.deinit ()
+            self.fused_br_cmp.deinit ()
 
 private emitX86 = fun
     text: ptr $Rt (sec/ObjSection $R)
@@ -381,21 +385,105 @@ private setccTagForIcmp = fun c: op/IcmpCond -> x86/Tag.
         .ugt => .seta
         .uge => .setae
 
+private jccTagForIcmp = fun c: op/IcmpCond -> x86/Tag.
+    match c.
+        .eq => .je
+        .ne => .jne
+        .slt => .jl
+        .sle => .jle
+        .sgt => .jg
+        .sge => .jge
+        .ult => .jb
+        .ule => .jbe
+        .ugt => .ja
+        .uge => .jae
+
+private jccTagForIcmpInv = fun c: op/IcmpCond -> x86/Tag.
+    match c.
+        .eq => .jne
+        .ne => .je
+        .slt => .jge
+        .sle => .jg
+        .sgt => .jle
+        .sge => .jl
+        .ult => .jae
+        .ule => .ja
+        .ugt => .jbe
+        .uge => .jb
+
+private swapIcmpCond = fun c: op/IcmpCond -> op/IcmpCond.
+    match c.
+        .eq => .eq
+        .ne => .ne
+        .slt => .sgt
+        .sle => .sge
+        .sgt => .slt
+        .sge => .sle
+        .ult => .ugt
+        .ule => .uge
+        .ugt => .ult
+        .uge => .ule
+
+private tryConstI64 = fun f: ptr $Rf (m/Function $Rm), v: ids/ValueId -> opt U64
+    with [/mem/Read Rf, /mem/Read Rm].
+        when not v.isValid () or v.toUSize () >= f.valueCount (). return null
+        vd = f.values[v.toUSize ()]
+        when vd.kind != .inst_result. return null
+        ci = f.getInst (ids/InstId.fromRaw vd.owner)
+        when ci.removed or ci.op != .iconst. return null
+        ci.aux_u64
+
+private tryImmForX64 = fun f: ptr $Rf (m/Function $Rm), v: ids/ValueId, op_ty: tgt/Type -> opt I64
+    with [/mem/Read Rf, /mem/Read Rm].
+        u = tryConstI64 f v orelse return null
+        match op_ty.
+            .i8 => I64 (/refl/bitCast I8 (/instr/castWrap U8 u))
+            .i16 => I64 (/refl/bitCast I16 (/instr/castWrap U16 u))
+            .i32 => I64 (/refl/bitCast I32 (/instr/castWrap U32 u))
+            .i64 | .ptr => do
+                s = /refl/bitCast I64 u
+                if fitsI32 s. s else null
+            _ => null
+
+private tryFoldSlotRbpOff = fun
+    ectx: ptr $Re (EmitCtx $R)
+    f: ptr $Rf (m/Function $Rm)
+    addr_v: ids/ValueId
+    byte_off: I64
+-> opt I32 with [/mem/Read Re, /mem/Read R, /mem/Read Rf, /mem/Read Rm].
+    when not addr_v.isValid () or addr_v.toUSize () >= f.valueCount (). return null
+    vd = f.values[addr_v.toUSize ()]
+    when vd.kind != .inst_result. return null
+    sa = f.getInst (ids/InstId.fromRaw vd.owner)
+    when sa.removed or sa.op != .slot_addr. return null
+    slot_i = USize sa.aux_u32
+    when slot_i >= ectx.slot_rbp_off.len (). return null
+    base_off = I64 ectx.slot_rbp_off[slot_i]
+    sa_off = /refl/bitCast I64 sa.aux_u64
+    when not fitsI32 sa_off or not fitsI32 byte_off. return null
+    tot = base_off + sa_off + byte_off
+    if fitsI32 tot. /instr/castWrap I32 tot else null
+
 private emitAddrWithOffset = fun
     text: ptr $Rt (sec/ObjSection $R)
     ectx: ptr $Re (EmitCtx R)
     alloc: ptr $Ra (vr/AllocResult R)
+    f: ptr $Rf (m/Function $Rm)
     addr_v: ids/ValueId
     byte_off: I64
     sz: x86/MemSize
 -> x86/Mem with [
     /mem/Read Re
     /mem/Read Ra
+    /mem/Read Rf
+    /mem/Read Rm
     /mem/ReadWrite Rt
     /mem/ReadWrite R
     /mem/Alloc R
     /ctrl/Err
 ].
+    when tryFoldSlotRbpOff ectx f addr_v byte_off is val rbp_off.
+        return x86/Mem.baseDisp sz .rbp rbp_off
     if fitsI32 byte_off.
         base_r = regOrLoadGpr text ectx alloc addr_v abi/scratch_gpr0
         x86/Mem.baseDisp sz (abi/gpr64 base_r) (/instr/castWrap I32 byte_off)
@@ -526,20 +614,53 @@ private emitIntOpReg = fun
     text: ptr $Rt (sec/ObjSection $R)
     ectx: ptr $Re (EmitCtx R)
     alloc: ptr $Ra (vr/AllocResult R)
+    f: ptr $Rf (m/Function $Rm)
     ix: m/Inst
     tag: x86/Tag
+    is_comm: Bool
 -> () with [
     /mem/Read Re
     /mem/Read Ra
+    /mem/Read Rf
+    /mem/Read Rm
     /mem/ReadWrite Rt
     /mem/ReadWrite R
     /mem/Alloc R
     /ctrl/Err
 ].
-    ra = regOrLoadGpr text ectx alloc ix.a abi/scratch_gpr0
-    rb = regOrLoadGpr text ectx alloc ix.b abi/scratch_gpr1
     dst_loc = alloc.locOf ix.res0
     op_ty : tgt/Type = if ix.ty == .i8 or ix.ty == .i16. .i32 else ix.ty
+
+    ;; Fold a single immediate operand directly for ALU ops (not `imul`, which uses reg-reg).
+    imm_reg_v = local ids/ValueId.invalid
+    imm_val = local (opt I64) null
+    when tag != .imul.
+        if tryImmForX64 f ix.b op_ty is val iv.
+            imm_reg_v <- ix.a
+            imm_val <- iv
+        else when is_comm, tryImmForX64 f ix.a op_ty is val iv.
+            imm_reg_v <- ix.b
+            imm_val <- iv
+
+    when imm_val is val iv.
+        ra = regOrLoadGpr text ectx alloc imm_reg_v abi/scratch_gpr0
+        work_r : U8 = if dst_loc.kind == .reg. dst_loc.reg else abi/scratch_gpr0
+        if tag == .add and work_r != ra and (ix.ty == .i64 or ix.ty == .ptr or ix.ty == .i32).
+            dst_op = if ix.ty == .i32. rOp (abi/gpr32 work_r) else rOp (abi/gpr64 work_r)
+            emitX86 text (x86/Instruction.binary .lea dst_op (mOp (x86/Mem.baseDisp .none (abi/gpr64 ra) (/instr/castWrap I32 iv))))
+        else
+            when work_r != ra.
+                emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr64 work_r)) (rOp (abi/gpr64 ra)))
+            emitX86 text (x86/Instruction.binary tag (rOp (abi/gprForType work_r op_ty)) (iOp iv))
+        when ix.ty == .i8.
+            emitX86 text (x86/Instruction.binary .movzx (rOp (abi/gpr32 work_r)) (rOp (abi/gpr8 work_r)))
+        when ix.ty == .i16.
+            emitX86 text (x86/Instruction.binary .movzx (rOp (abi/gpr32 work_r)) (rOp (abi/gpr16 work_r)))
+        storeGprFrom text ectx alloc work_r ix.res0
+        return
+
+    ra = regOrLoadGpr text ectx alloc ix.a abi/scratch_gpr0
+    rb = regOrLoadGpr text ectx alloc ix.b abi/scratch_gpr1
     work_r : U8 = if dst_loc.kind == .reg and (dst_loc.reg == ra or dst_loc.reg != rb).
         dst_loc.reg
     else
@@ -578,16 +699,36 @@ private emitShiftOp = fun
     text: ptr $Rt (sec/ObjSection $R)
     ectx: ptr $Re (EmitCtx R)
     alloc: ptr $Ra (vr/AllocResult R)
+    f: ptr $Rf (m/Function $Rm)
     ix: m/Inst
     tag: x86/Tag
 -> () with [
     /mem/Read Re
     /mem/Read Ra
+    /mem/Read Rf
+    /mem/Read Rm
     /mem/ReadWrite Rt
     /mem/ReadWrite R
     /mem/Alloc R
     /ctrl/Err
 ].
+    when tryConstI64 f ix.b is val cnt_u.
+        mask : U64 = if ix.ty == .i64. 63 else 31
+        sh_imm = /instr/castWrap I64 (cnt_u band mask)
+        ra = regOrLoadGpr text ectx alloc ix.a abi/scratch_gpr0
+        dst_loc = alloc.locOf ix.res0
+        work_r : U8 = if dst_loc.kind == .reg. dst_loc.reg else abi/scratch_gpr0
+        when work_r != ra.
+            emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr64 work_r)) (rOp (abi/gpr64 ra)))
+        when sh_imm != 0.
+            emitX86 text (x86/Instruction.binary tag (rOp (abi/gprForType work_r ix.ty)) (iOp sh_imm))
+        when ix.ty == .i8.
+            emitX86 text (x86/Instruction.binary .movzx (rOp (abi/gpr32 work_r)) (rOp (abi/gpr8 work_r)))
+        when ix.ty == .i16.
+            emitX86 text (x86/Instruction.binary .movzx (rOp (abi/gpr32 work_r)) (rOp (abi/gpr16 work_r)))
+        storeGprFrom text ectx alloc work_r ix.res0
+        return
+
     loadGprTo text ectx alloc ix.a abi/scratch_gpr0
     loadGprTo text ectx alloc ix.b abi/scratch_gpr1
     saveTmpReg text ectx 0 1
@@ -599,6 +740,46 @@ private emitShiftOp = fun
     when ix.ty == .i16.
         emitX86 text (x86/Instruction.binary .movzx (rOp (abi/gpr32 abi/scratch_gpr0)) (rOp (abi/gpr16 abi/scratch_gpr0)))
     storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
+private emitIcmpFlags = fun
+    text: ptr $Rt (sec/ObjSection $R)
+    ectx: ptr $Re (EmitCtx R)
+    alloc: ptr $Ra (vr/AllocResult R)
+    f: ptr $Rf (m/Function $Rm)
+    ix: m/Inst
+-> op/IcmpCond with [
+    /mem/Read Re
+    /mem/Read Ra
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/ReadWrite Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    op_ty = f.valueType ix.a
+    cond : op/IcmpCond = /unsafe/eraseAction (/refl/bitCast op/IcmpCond (/instr/castWrap U8 ix.aux_u32))
+    when tryImmForX64 f ix.b op_ty is val iv.
+        ra = regOrLoadGpr text ectx alloc ix.a abi/scratch_gpr0
+        r_op = rOp (abi/gprForType ra op_ty)
+        if iv == 0 and (cond == .eq or cond == .ne).
+            emitX86 text (x86/Instruction.binary .test r_op r_op)
+        else
+            emitX86 text (x86/Instruction.binary .cmp r_op (iOp iv))
+        return cond
+    when tryImmForX64 f ix.a op_ty is val iv.
+        rb = regOrLoadGpr text ectx alloc ix.b abi/scratch_gpr0
+        sw = swapIcmpCond cond
+        r_op = rOp (abi/gprForType rb op_ty)
+        if iv == 0 and (sw == .eq or sw == .ne).
+            emitX86 text (x86/Instruction.binary .test r_op r_op)
+        else
+            emitX86 text (x86/Instruction.binary .cmp r_op (iOp iv))
+        return sw
+    ra = regOrLoadGpr text ectx alloc ix.a abi/scratch_gpr0
+    rb = regOrLoadGpr text ectx alloc ix.b abi/scratch_gpr1
+    emitX86 text (x86/Instruction.binary .cmp (rOp (abi/gprForType ra op_ty)) (rOp (abi/gprForType rb op_ty)))
+    cond
 
 private emitDivRem = fun
     text: ptr $Rt (sec/ObjSection $R)
@@ -1127,10 +1308,13 @@ private emitIntBitInst = fun
     text: ptr $Rt (sec/ObjSection $R)
     ectx: ptr $Re (EmitCtx R)
     alloc: ptr $Ra (vr/AllocResult R)
+    f: ptr $Rf (m/Function $Rm)
     ix: m/Inst
 -> () with [
     /mem/Read Re
     /mem/Read Ra
+    /mem/Read Rf
+    /mem/Read Rm
     /mem/ReadWrite Rt
     /mem/ReadWrite R
     /mem/Alloc R
@@ -1160,12 +1344,12 @@ private emitIntBitInst = fun
             else
                 ra = regOrLoadGpr text ectx alloc ix.a abi/scratch_gpr0
                 storeGprFrom text ectx alloc ra ix.res0
-        .add => emitIntOpReg text ectx alloc ix .add
-        .sub => emitIntOpReg text ectx alloc ix .sub
-        .mul => emitIntOpReg text ectx alloc ix .imul
-        .and_op => emitIntOpReg text ectx alloc ix .and
-        .or_op => emitIntOpReg text ectx alloc ix .or
-        .xor_op => emitIntOpReg text ectx alloc ix .xor
+        .add => emitIntOpReg text ectx alloc f ix .add true
+        .sub => emitIntOpReg text ectx alloc f ix .sub false
+        .mul => emitIntOpReg text ectx alloc f ix .imul true
+        .and_op => emitIntOpReg text ectx alloc f ix .and true
+        .or_op => emitIntOpReg text ectx alloc f ix .or true
+        .xor_op => emitIntOpReg text ectx alloc f ix .xor true
         .sdiv => emitDivRem text ectx alloc ix true false
         .udiv => emitDivRem text ectx alloc ix false false
         .srem => emitDivRem text ectx alloc ix true true
@@ -1189,11 +1373,11 @@ private emitIntBitInst = fun
                 emitX86 text (x86/Instruction.binary .movzx (rOp (abi/gpr32 abi/scratch_gpr0)) (rOp (abi/gpr16 abi/scratch_gpr0)))
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
         .sadd_ovf | .uadd_ovf | .ssub_ovf | .usub_ovf | .smul_ovf | .umul_ovf => emitOvfOp text ectx alloc ix
-        .shl => emitShiftOp text ectx alloc ix .shl
-        .lshr => emitShiftOp text ectx alloc ix .shr
-        .ashr => emitShiftOp text ectx alloc ix .sar
-        .rotl => emitShiftOp text ectx alloc ix .rol
-        .rotr => emitShiftOp text ectx alloc ix .ror
+        .shl => emitShiftOp text ectx alloc f ix .shl
+        .lshr => emitShiftOp text ectx alloc f ix .shr
+        .ashr => emitShiftOp text ectx alloc f ix .sar
+        .rotl => emitShiftOp text ectx alloc f ix .rol
+        .rotr => emitShiftOp text ectx alloc f ix .ror
         .clz => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             bits = tgt/typeBitWidth ix.ty
@@ -1314,13 +1498,9 @@ private emitFloatConvInst = fun
             emitX86 text (x86/Instruction.ternary tag (rOp (abi/xmmReg ectx.scr_fpr0)) (rOp (abi/xmmReg ectx.scr_fpr0)) (iOp r_imm))
             storeFprFrom text ectx alloc ectx.scr_fpr0 ix.res0 ix.ty
         .icmp => do
-            op_ty = f.valueType ix.a
-            ra = regOrLoadGpr text ectx alloc ix.a abi/scratch_gpr0
-            rb = regOrLoadGpr text ectx alloc ix.b abi/scratch_gpr1
+            eff_cond = emitIcmpFlags text ectx alloc f ix
             dst = dstGprOrScratch alloc ix.res0
-            emitX86 text (x86/Instruction.binary .cmp (rOp (abi/gprForType ra op_ty)) (rOp (abi/gprForType rb op_ty)))
-            cond : op/IcmpCond = /unsafe/eraseAction (/refl/bitCast op/IcmpCond (/instr/castWrap U8 ix.aux_u32))
-            emitX86 text (x86/Instruction.unary (setccTagForIcmp cond) (rOp (abi/gpr8 dst)))
+            emitX86 text (x86/Instruction.unary (setccTagForIcmp eff_cond) (rOp (abi/gpr8 dst)))
             emitX86 text (x86/Instruction.binary .movzx (rOp (abi/gpr32 dst)) (rOp (abi/gpr8 dst)))
             storeGprFrom text ectx alloc dst ix.res0
         .fcmp => emitFcmp text ectx alloc f ix
@@ -1549,7 +1729,7 @@ private emitMemAtomicInst = fun
             storeGprFrom text ectx alloc dst ix.res0
         .load | .atomic_load => do
             off = if ix.op == .load. /refl/bitCast I64 ix.aux_u64 else I64 0
-            mem = emitAddrWithOffset text ectx alloc ix.a off (abi/memSizeForType ix.ty)
+            mem = emitAddrWithOffset text ectx alloc f ix.a off (abi/memSizeForType ix.ty)
             if vr/regClassForType ix.ty == .fpr.
                 dst = dstFprOrScratch ectx alloc ix.res0
                 tag : x86/Tag = if ix.ty == .f32. .movss else if ix.ty == .v128. .movdqu else .movsd
@@ -1566,7 +1746,7 @@ private emitMemAtomicInst = fun
         .store | .atomic_store => do
             vty = f.valueType ix.b
             off = if ix.op == .store. /refl/bitCast I64 ix.aux_u64 else I64 0
-            mem = emitAddrWithOffset text ectx alloc ix.a off (abi/memSizeForType vty)
+            mem = emitAddrWithOffset text ectx alloc f ix.a off (abi/memSizeForType vty)
             if vr/regClassForType vty == .fpr.
                 vr_f = regOrLoadFpr text ectx alloc ix.b vty ectx.scr_fpr0
                 tag : x86/Tag = if vty == .f32. .movss else if vty == .v128. .movdqu else .movsd
@@ -1580,14 +1760,10 @@ private emitMemAtomicInst = fun
             .
                 emitX86 text (x86/Instruction.zero .mfence)
         .memcpy => do
-            ;; Unroll small constant-size copies (`<= 128B`, 4-byte multiple) with XMM moves to avoid `rep movsb` startup overhead.
+            ;; Unroll small constant-size copies (`<= 128B`, 0 or >= 4B) with XMM moves (overlapping final 4B tail for non-4B multiples).
             const_len = local U64 0xFFFFFFFF
-            when ix.c.isValid ().
-                vd_c = f.values[ix.c.toUSize ()]
-                when vd_c.kind == .inst_result.
-                    ci = f.getInst (ids/InstId.fromRaw vd_c.owner)
-                    when ci.op == .iconst and ci.aux_u64 <= 128 and ci.aux_u64 band 3 == 0.
-                        const_len <- ci.aux_u64
+            when tryConstI64 f ix.c is val clen, clen == 0 or (clen >= 4 and clen <= 128).
+                const_len <- clen
             if const_len <= 128.
                 when const_len > 0 and ix.a != ix.b.
                     dst_r = regOrLoadGpr text ectx alloc ix.a abi/scratch_gpr0
@@ -1605,6 +1781,11 @@ private emitMemAtomicInst = fun
                     when pos + 4 <= const_len.
                         emitX86 text (x86/Instruction.binary .movss xr (mOp (x86/Mem.baseDisp .dword (abi/gpr64 src_r) (/instr/castWrap I32 pos))))
                         emitX86 text (x86/Instruction.binary .movss (mOp (x86/Mem.baseDisp .dword (abi/gpr64 dst_r) (/instr/castWrap I32 pos))) xr)
+                        pos <- pos + 4
+                    when pos < const_len.
+                        tail_off = /instr/castWrap I32 (const_len - 4)
+                        emitX86 text (x86/Instruction.binary .movss xr (mOp (x86/Mem.baseDisp .dword (abi/gpr64 src_r) tail_off)))
+                        emitX86 text (x86/Instruction.binary .movss (mOp (x86/Mem.baseDisp .dword (abi/gpr64 dst_r) tail_off)) xr)
             else
                 ;; `rep movsb` (`rdi = dst`, `rsi = src`, `rcx = len`).
                 saveTmpReg text ectx 0 7
@@ -1939,19 +2120,28 @@ private emitCtrlMetaInst = fun
             unless fallthrough.
                 emitJumpTo text ectx .jmp ix.target0
         .br_if => do
-            loadGprTo text ectx alloc ix.a abi/scratch_gpr0
-            emitX86 text (x86/Instruction.binary .test (rOp (abi/gpr8 abi/scratch_gpr0)) (rOp (abi/gpr8 abi/scratch_gpr0)))
+            fused_id = if bid.toUSize () < ectx.fused_br_cmp.len (). ectx.fused_br_cmp[bid.toUSize ()] else ids/InstId.invalid
+            j_true = local x86/Tag .jne
+            j_false = local x86/Tag .je
+            if fused_id.isValid ().
+                cmp_ix = f.getInst fused_id
+                eff_cond = emitIcmpFlags text ectx alloc f cmp_ix
+                j_true <- jccTagForIcmp eff_cond
+                j_false <- jccTagForIcmpInv eff_cond
+            else
+                ra = regOrLoadGpr text ectx alloc ix.a abi/scratch_gpr0
+                emitX86 text (x86/Instruction.binary .test (rOp (abi/gpr8 ra)) (rOp (abi/gpr8 ra)))
             mvs0 = alloc.edgeMoves0 bid
             mvs1 = alloc.edgeMoves1 bid
             if mvs0.len == 0.
-                emitJumpTo text ectx .jne ix.target0
+                emitJumpTo text ectx j_true ix.target0
                 emitParallelMoves R text ectx mvs1
                 fallthrough = if next_blk_opt is val nb. nb == ix.target1 else false
                 unless fallthrough.
                     emitJumpTo text ectx .jmp ix.target1
             else
-                ;; Jump over then-edge trampoline when `cond == 0`.
-                emitX86 text (x86/Instruction.unary .je (relOp 0x12345678))
+                ;; Jump over then-edge trampoline when condition is false.
+                emitX86 text (x86/Instruction.unary j_false (relOp 0x12345678))
                 je_end = text.bytes.len ()
                 emitParallelMoves R text ectx mvs0
                 emitJumpTo text ectx .jmp ix.target0
@@ -2133,7 +2323,7 @@ private emitInstruction = fun
 ].
     op_code = U8 ix.op
     if op_code <= 28.
-        emitIntBitInst text ectx alloc ix
+        emitIntBitInst text ectx alloc f ix
     else if op_code <= 55.
         emitFloatConvInst text ectx alloc f ix
     else if op_code <= 67 or op_code >= 79.
@@ -2662,8 +2852,121 @@ public compileFuncWithPipeline = fun
             storeGprFrom @local_text @ectx @alloc abi/scratch_gpr0 d.val
         dfi <- dfi + 1
 
-    ;; Record byte offsets for all basic blocks and emit blocks in RPO order.
+    ;; Precompute fused compare-branches and all-folded `.iconst`/`.slot_addr` instructions so
+    ;; single-use comparisons and immediate/slot operands do not emit dead materialization code.
     nb = f.blockCount ()
+    ni_tot = f.insts.len ()
+    nv_tot = f.valueCount ()
+    ectx.skip_inst.resizeFill ni_tot false
+    ectx.fused_br_cmp.resizeFill nb ids/InstId.invalid
+    val_uses_buf = local (/mem/ArrayList Rs U32).empty
+    defer val_uses_buf.deinit ()
+    folded_uses_buf = local (/mem/ArrayList Rs U32).empty
+    defer folded_uses_buf.deinit ()
+    val_uses_buf.resizeFill nv_tot 0
+    folded_uses_buf.resizeFill nv_tot 0
+    vu_sl = val_uses_buf.slice ()
+    fu_sl = folded_uses_buf.slice ()
+    skip_sl = ectx.skip_inst.slice ()
+    fused_sl = ectx.fused_br_cmp.slice ()
+
+    ri0 = local USize 0
+    while ri0 < rpo.len.
+        b_id0 = rpo[ri0]
+        ci0 = local f.blocks[b_id0.toUSize ()].first
+        while ci0.isValid ().
+            ix0 = f.getInst ci0
+            unless ix0.removed.
+                when
+                    ix0.a.isValid ()
+                    ix0.a.toUSize () < nv_tot
+                .
+                    vu_sl[ix0.a.toUSize ()] <- vu_sl[ix0.a.toUSize ()] + 1
+                when
+                    ix0.b.isValid ()
+                    ix0.b.toUSize () < nv_tot
+                .
+                    vu_sl[ix0.b.toUSize ()] <- vu_sl[ix0.b.toUSize ()] + 1
+                when
+                    ix0.c.isValid ()
+                    ix0.c.toUSize () < nv_tot
+                .
+                    vu_sl[ix0.c.toUSize ()] <- vu_sl[ix0.c.toUSize ()] + 1
+                iargs = f.instArgs ix0
+                ai0 = local USize 0
+                while ai0 < iargs.len.
+                    av = iargs[ai0]
+                    when
+                        av.isValid ()
+                        av.toUSize () < nv_tot
+                    .
+                        vu_sl[av.toUSize ()] <- vu_sl[av.toUSize ()] + 1
+                    ai0 <- ai0 + 1
+            ci0 <- ix0.next
+        ri0 <- ri0 + 1
+
+    ri1 = local USize 0
+    while ri1 < rpo.len.
+        b_id1 = rpo[ri1]
+        prev_nd = local ids/InstId.invalid
+        ci1 = local f.blocks[b_id1.toUSize ()].first
+        while ci1.isValid ().
+            ix1 = f.getInst ci1
+            unless ix1.removed or op/isDebugMetaOp ix1.op.
+                match ix1.op.
+                    .add | .and_op | .or_op | .xor_op => do
+                        op_ty = if ix1.ty == .i8 or ix1.ty == .i16. .i32 else ix1.ty
+                        if tryImmForX64 f ix1.b op_ty is val _.
+                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
+                        else when tryImmForX64 f ix1.a op_ty is val _.
+                            fu_sl[ix1.a.toUSize ()] <- fu_sl[ix1.a.toUSize ()] + 1
+                    .sub => do
+                        op_ty = if ix1.ty == .i8 or ix1.ty == .i16. .i32 else ix1.ty
+                        when tryImmForX64 f ix1.b op_ty is val _.
+                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
+                    .shl | .lshr | .ashr | .rotl | .rotr => do
+                        when tryConstI64 f ix1.b is val _.
+                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
+                    .icmp => do
+                        op_ty = f.valueType ix1.a
+                        if tryImmForX64 f ix1.b op_ty is val _.
+                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
+                        else when tryImmForX64 f ix1.a op_ty is val _.
+                            fu_sl[ix1.a.toUSize ()] <- fu_sl[ix1.a.toUSize ()] + 1
+                    .load | .store | .atomic_load | .atomic_store => do
+                        off1 = if ix1.op == .load or ix1.op == .store. /refl/bitCast I64 ix1.aux_u64 else I64 0
+                        when tryFoldSlotRbpOff @ectx f ix1.a off1 is val _.
+                            fu_sl[ix1.a.toUSize ()] <- fu_sl[ix1.a.toUSize ()] + 1
+                    .memcpy => do
+                        when
+                            tryConstI64 f ix1.c is val clen
+                            clen == 0 or (clen >= 4 and clen <= 128)
+                        .
+                            fu_sl[ix1.c.toUSize ()] <- fu_sl[ix1.c.toUSize ()] + 1
+                    .br_if => when prev_nd.isValid ().
+                        pix = f.getInst prev_nd
+                        when pix.op == .icmp and pix.res0 == ix1.a and vu_sl[ix1.a.toUSize ()] == 1.
+                            skip_sl[prev_nd.toUSize ()] <- true
+                            fused_sl[b_id1.toUSize ()] <- prev_nd
+                    _ => ()
+                prev_nd <- ci1
+            ci1 <- ix1.next
+        ri1 <- ri1 + 1
+
+    ii_sk = local USize 0
+    while ii_sk < ni_tot.
+        ix_s = f.getInst (ids/InstId.fromUSize ii_sk)
+        when
+            not ix_s.removed
+            ix_s.op == .iconst or ix_s.op == .slot_addr
+            ix_s.res0.isValid ()
+        .
+            rv_u = ix_s.res0.toUSize ()
+            when rv_u < nv_tot and vu_sl[rv_u] > 0 and fu_sl[rv_u] == vu_sl[rv_u].
+                skip_sl[ii_sk] <- true
+        ii_sk <- ii_sk + 1
+
+    ;; Record byte offsets for all basic blocks and emit blocks in RPO order.
     ectx.block_off.ensureCapacity nb
     b0 = local USize 0
     while b0 < nb.
@@ -2678,6 +2981,9 @@ public compileFuncWithPipeline = fun
         cur_i = local f.blocks[bid.toUSize ()].first
         while cur_i.isValid ().
             ix = f.getInst cur_i
+            when ectx.skip_inst[cur_i.toUSize ()].
+                cur_i <- ix.next
+                continue
             when ectx.debug_info != .none and not op/isDebugMetaOp ix.op and op/hasSourceLoc ix.loc.
                 when ix.loc.file_id != ectx.last_loc_file or ix.loc.line != ectx.last_loc_line or ix.loc.col != ectx.last_loc_col.
                     pc_off = /instr/castWrap U32 (local_text.bytes.len () - ectx.func_start_off)
