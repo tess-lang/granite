@@ -1099,7 +1099,7 @@ public gr_buffer_free = external "c"/"gr_buffer_free"
                 /mem/destroy bp
                 ()
 
-private lib_version = "0.7.0"
+private lib_version = "0.8.0"
 
 private OwnedBuf = struct {
     .bytes: /mem/ArrayList 'C U8 = (/mem/ArrayList 'C U8).empty
