@@ -2,13 +2,6 @@
 ;;; frame/return address intrinsics, native Mach-O 64 TLV, constructor sections,
 ;;; and Darwin AArch64 variadic calls.
 
-t = /testing
-tgt = ~/target
-ids = ~/ir/ids
-m = ~/ir/module
-bld = ~/ir/builder
-comp = ~/compile
-
 private test_heap = shared (array 6291456 U8) undefined
 
 private withHeap = fun body: fun -> () with [
@@ -20,6 +13,13 @@ private withHeap = fun body: fun -> () with [
         fl = local (/mem/FreeListAllocator 'Shared).empty
         t/expect. fl.initSlice test_heap[0 ..< 6291456]
         fl.run body
+
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile
 
 test x64_inline_asm_naked_and_frame_ops = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
     withHeap fun.
@@ -43,11 +43,13 @@ test x64_inline_asm_naked_and_frame_ops = fun -> () with [/mem/ReadWrite 'Shared
 
         _ = b.frameAddr ()
         _ = b.returnAddr ()
+
         ops = local (array _ m/AsmOperand) [
             m/AsmOperand{ .kind = .in_fixed_gpr, .fixed_reg = 0, .arg_index = 0, .ty = .i64 }
             m/AsmOperand{ .kind = .in_fixed_gpr, .fixed_reg = 7, .arg_index = 1, .ty = .i64 }
             m/AsmOperand{ .kind = .out_fixed_gpr, .fixed_reg = 0, .ty = .i64 }
         ]
+
         empty_syms = /mem/emptySlice 'Constant m/AsmSymRef
         aidx = fp.addInlineAsm "syscall" (@ops)[0 ..< 3] empty_syms ((U64 1 bshl 1) bor (U64 1 bshl 11)) 0 true true
         in_args = local [p0, p1]
@@ -78,6 +80,7 @@ test x64_inline_asm_naked_and_frame_ops = fun -> () with [/mem/ReadWrite 'Shared
             .emit_disasm = true
         }
         defer cout.deinit ()
+
         t/expect. cout.isOk ()
         t/expect. /str/contains (cout.disasm.slice ()) "syscall"
         t/expect. /str/contains (cout.disasm.slice ()) "ud2"
@@ -91,6 +94,7 @@ test macho64_native_tlv_init_array_and_darwin_varargs = fun -> () with [
         ;; Test both `aarch64` macOS and `x86_64` macOS TLV + `__mod_init_func`.
         arches = (array _ tgt/Arch) [.aarch64, .x86_64]
         ai = local USize 0
+
         while ai < 2.
             target = tgt/Target{ .arch = arches[ai], .os = .macos, .code_model = .pic }
             mod = local (m/Module 'Shared).init target
@@ -112,11 +116,13 @@ test macho64_native_tlv_init_array_and_darwin_varargs = fun -> () with [
             tp = b.tlsAddr tls_sym
             _ = b.frameAddr ()
             _ = b.returnAddr ()
+
             v_ps = local [
                 tgt/AbiParam{ .ty = .ptr }
                 tgt/AbiParam{ .ty = .i32 }
                 tgt/AbiParam{ .ty = .i32 }
             ]
+
             vsig = mod.addVariadicCallSig (@v_ps)[0 ..< 3] tgt/AbiParam{ .ty = .i32 } 2
             cargs = local [p_path, b.iconst .i32 0x201, b.iconst .i32 420]
             _ = b.callWithSig .i32 open_sym (@cargs)[0 ..< 3] vsig null
@@ -129,6 +135,7 @@ test macho64_native_tlv_init_array_and_darwin_varargs = fun -> () with [
                 .opt_level = .basic
                 .verify_ir = true
             }
+
             t/expect. cout.isOk ()
             bs = cout.obj_bytes.slice ()
             t/expect. /str/contains bs "__thread_vars"
@@ -145,6 +152,7 @@ test coff64_init_array_section = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/E
         target = tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
+
         fid = mod.addFunc "win_ctor" .internal .win64
         fp = mod.getFuncPtr fid
         b = local (bld/FuncBuilder 'Shared).init fp
@@ -154,5 +162,6 @@ test coff64_init_array_section = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/E
         _ = mod.addInitArrayEntry "win_ctor_ptr" fp.sym
         cout = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true }
         defer cout.deinit ()
+
         t/expect. cout.isOk ()
         t/expect. /str/contains (cout.obj_bytes.slice ()) ".CRT$XCU"

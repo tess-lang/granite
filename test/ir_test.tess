@@ -1,15 +1,5 @@
 ;;; Unit and round-trip tests for `ssa` IR construction, strict SSA verification, and `.tssa` text format.
 
-t = /testing
-tgt = ~/target
-ids = ~/ir/ids
-op = ~/ir/op
-m = ~/ir/module
-bld = ~/ir/builder
-ver = ~/ir/verify
-fmt = ~/ir/format
-prs = ~/ir/parse
-
 private test_heap = shared (array 524288 U8) undefined
 
 private withHeap = fun body: fun -> () with [
@@ -21,6 +11,16 @@ private withHeap = fun body: fun -> () with [
         fl = local (/mem/FreeListAllocator 'Shared).empty
         t/expect. fl.initSlice test_heap[0 ..< 524288]
         fl.run body
+
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+ver = ~/ir/verify
+fmt = ~/ir/format
+prs = ~/ir/parse
 
 test builder_and_verify_loop_sum = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
     withHeap fun.
@@ -107,6 +107,7 @@ test verify_rejects_branch_arg_and_type_mismatches = fun -> () with [
         ;; Wrong branch argument count.
         mod1 = local (m/Module 'Shared).init tgt/Target{}
         defer mod1.deinit ()
+
         fid1 = mod1.addFunc "bad_args" .internal .sysv_x64
         b1 = local (bld/FuncBuilder 'Shared).init (mod1.getFuncPtr fid1)
         e1 = b1.createBlock ()
@@ -121,6 +122,7 @@ test verify_rejects_branch_arg_and_type_mismatches = fun -> () with [
         ;; Mismatched operand types for binary `add`.
         mod2 = local (m/Module 'Shared).init tgt/Target{}
         defer mod2.deinit ()
+
         fid2 = mod2.addFunc "bad_ty" .internal .sysv_x64
         b2 = local (bld/FuncBuilder 'Shared).init (mod2.getFuncPtr fid2)
         e2 = b2.createBlock ()
@@ -134,6 +136,7 @@ test verify_rejects_branch_arg_and_type_mismatches = fun -> () with [
         ;; Missing terminator.
         mod3 = local (m/Module 'Shared).init tgt/Target{}
         defer mod3.deinit ()
+
         fid3 = mod3.addFunc "no_term" .internal .sysv_x64
         b3 = local (bld/FuncBuilder 'Shared).init (mod3.getFuncPtr fid3)
         e3 = b3.createBlock ()
@@ -177,6 +180,7 @@ test format_parse_roundtrip_identity = fun -> () with [/mem/ReadWrite 'Shared, /
         slot_nm = mod.intern "tmp_slot"
         slot = b.addStackSlot 8 8 slot_nm
         dv_nm = mod.intern "x"
+
         dvar = b.addDebugVar m/DebugVar{
             .name = dv_nm
             .ty = .i64
@@ -226,15 +230,18 @@ test format_parse_roundtrip_identity = fun -> () with [/mem/ReadWrite 'Shared, /
 
         text1 = local (/mem/ArrayList 'Shared U8).empty
         defer text1.deinit ()
+
         fmt/formatModule @mod @text1
 
         mod2 = local prs/parseModule 'Shared (text1.slice ())
         defer mod2.deinit ()
+
         r2 = ver/verifyModule 'Shared @mod2
         t/expect. ver/isOk r2
 
         text2 = local (/mem/ArrayList 'Shared U8).empty
         defer text2.deinit ()
+
         fmt/formatModule @mod2 @text2
 
         t/expect. /str/eql (text1.slice ()) (text2.slice ())
@@ -283,15 +290,18 @@ test simd_v128_format_parse_roundtrip_and_verify = fun -> () with [
 
         text1 = local (/mem/ArrayList 'Shared U8).empty
         defer text1.deinit ()
+
         fmt/formatModule @mod @text1
 
         mod2 = local prs/parseModule 'Shared (text1.slice ())
         defer mod2.deinit ()
+
         r2 = ver/verifyModule 'Shared @mod2
         t/expect. ver/isOk r2
 
         text2 = local (/mem/ArrayList 'Shared U8).empty
         defer text2.deinit ()
+
         fmt/formatModule @mod2 @text2
 
         t/expect. /str/eql (text1.slice ()) (text2.slice ())

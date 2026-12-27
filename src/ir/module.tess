@@ -1,9 +1,5 @@
 ;;; Target-independent SSA IR module, function, basic block, instruction, data, and debug/frame containers.
 
-tgt = ~/target
-ids = ~/ir/ids
-op = ~/ir/op
-
 ;;; Origin of an SSA value definition.
 public ValueDefKind = enum [/attr/backing U8] {
     .block_param = 0
@@ -241,9 +237,11 @@ public Function = fun R: Region -> Type.
         ].
             bs = self.blocks.slice ()
             i = local USize 0
+
             while i < bs.len.
                 bs[i].deinit ()
                 i <- i + 1
+
             self.blocks.deinit ()
             self.abi_params.deinit ()
             self.insts.deinit ()
@@ -333,6 +331,7 @@ public Function = fun R: Region -> Type.
             s_start = /instr/castWrap U32 (self.asm_syms.len ())
             self.asm_syms.appendSlice syms
             idx = /instr/castWrap U32 (self.inline_asms.len ())
+
             self.inline_asms.append InlineAsmDesc{
                 .template_start = t_start
                 .template_len = /instr/castWrap U32 template.len
@@ -345,6 +344,7 @@ public Function = fun R: Region -> Type.
                 .clobbers_mem = clobbers_mem
                 .is_volatile = is_volatile
             }
+
             idx
 
         pushAsmName = fun self: ptr $R2 Self, name: str $Rn -> struct { .start: U32, .len: U32 }
@@ -381,8 +381,10 @@ public Function = fun R: Region -> Type.
         ].
             bid = ids/BlockId.fromUSize (self.blocks.len ())
             self.blocks.append (Block R).empty
+
             unless self.entry.isValid ().
                 self.entry <- bid
+
             bid
 
         addBlockParam = fun self: ptr $R2 Self, bid: ids/BlockId, ty: tgt/Type -> ids/ValueId
@@ -390,18 +392,21 @@ public Function = fun R: Region -> Type.
                 bp = self.getBlockPtr bid
                 pidx = /instr/castWrap U16 (bp.params.len ())
                 vid = ids/ValueId.fromUSize (self.values.len ())
+
                 self.values.append ValueDef{
                     .ty = ty
                     .kind = .block_param
                     .owner = bid.raw ()
                     .index = pidx
                 }
+
                 bp.params.append vid
                 vid
 
         addStackSlot = fun self: ptr $R2 Self, size: U32, align: U32, name: ids/StrId -> ids/SlotId
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 al = if align == 0. U32 1 else align
+
                 sid = ids/SlotId.fromUSize (self.slots.len ())
                 self.slots.append StackSlot{ .size = size, .align = al, .name = name, .no_escape = false }
                 sid
@@ -409,6 +414,7 @@ public Function = fun R: Region -> Type.
         addNoEscapeStackSlot = fun self: ptr $R2 Self, size: U32, align: U32, name: ids/StrId -> ids/SlotId
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 al = if align == 0. U32 1 else align
+
                 sid = ids/SlotId.fromUSize (self.slots.len ())
                 self.slots.append StackSlot{ .size = size, .align = al, .name = name, .no_escape = true }
                 sid
@@ -417,10 +423,13 @@ public Function = fun R: Region -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 cs = self.v128_consts.slice ()
                 i = local USize 0
+
                 while i < cs.len.
                     when cs[i].lo == lo and cs[i].hi == hi.
                         return /instr/castWrap U32 i
+
                     i <- i + 1
+
                 idx = /instr/castWrap U32 cs.len
                 self.v128_consts.append V128Const{ .lo = lo, .hi = hi }
                 idx
@@ -436,11 +445,13 @@ public Function = fun R: Region -> Type.
                 start = /instr/castWrap U32 (self.jt_targets.len ())
                 self.jt_targets.appendSlice targets
                 jtid = ids/JtId.fromUSize (self.jump_tables.len ())
+
                 self.jump_tables.append JumpTable{
                     .default_block = default_blk
                     .targets_start = start
                     .targets_len = /instr/castWrap U32 targets.len
                 }
+
                 jtid
 
         pushArgs = fun self: ptr $R2 Self, xs: ptr $Rx slice ids/ValueId -> U32
@@ -454,24 +465,31 @@ public Function = fun R: Region -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 iid = ids/InstId.fromUSize (self.insts.len ())
                 ix = local proto
+
                 when ix.ty != .void_ty.
                     v0 = ids/ValueId.fromUSize (self.values.len ())
+
                     self.values.append ValueDef{
                         .ty = ix.ty
                         .kind = .inst_result
                         .owner = iid.raw ()
                         .index = 0
                     }
+
                     ix.res0 <- v0
+
                 when op/isOverflowOp ix.op.
                     v1 = ids/ValueId.fromUSize (self.values.len ())
+
                     self.values.append ValueDef{
                         .ty = .i8
                         .kind = .inst_result
                         .owner = iid.raw ()
                         .index = 1
                     }
+
                     ix.res1 <- v1
+
                 self.insts.append ix
                 iid
 
@@ -485,10 +503,12 @@ public Function = fun R: Region -> Type.
                 ip.next <- ids/InstId.invalid
                 prev_last = bp.last
                 ip.prev <- prev_last
+
                 if prev_last.isValid ().
                     (self.getInstPtr prev_last).next <- iid
                 else
                     bp.first <- iid
+
                 bp.last <- iid
 
         ;;; Inserts unlinked instruction `iid` immediately before `before_id`.
@@ -503,6 +523,7 @@ public Function = fun R: Region -> Type.
                 ip.prev <- prev_id
                 ip.next <- before_id
                 bip.prev <- iid
+
                 if prev_id.isValid ().
                     (self.getInstPtr prev_id).next <- iid
                 else
@@ -520,6 +541,7 @@ public Function = fun R: Region -> Type.
                 ip.prev <- after_id
                 ip.next <- next_id
                 aip.next <- iid
+
                 if next_id.isValid ().
                     (self.getInstPtr next_id).prev <- iid
                 else
@@ -529,18 +551,23 @@ public Function = fun R: Region -> Type.
         removeInst = fun self: ptr $R2 Self, iid: ids/InstId -> ()
             with [/mem/Read R2, /mem/ReadWrite R].
                 ip = self.getInstPtr iid
+
                 when ip.removed or not ip.block.isValid (). return
+
                 bid = ip.block
                 prev_id = ip.prev
                 next_id = ip.next
+
                 if prev_id.isValid ().
                     (self.getInstPtr prev_id).next <- next_id
                 else
                     (self.getBlockPtr bid).first <- next_id
+
                 if next_id.isValid ().
                     (self.getInstPtr next_id).prev <- prev_id
                 else
                     (self.getBlockPtr bid).last <- prev_id
+
                 ip.prev <- ids/InstId.invalid
                 ip.next <- ids/InstId.invalid
                 ip.block <- ids/BlockId.invalid
@@ -550,25 +577,34 @@ public Function = fun R: Region -> Type.
         replaceAllUses = fun self: ptr $R2 Self, old_v: ids/ValueId, new_v: ids/ValueId -> ()
             with [/mem/Read R2, /mem/ReadWrite R].
                 when old_v == new_v. return
+
                 bs = self.blocks.slice ()
                 bi = local USize 0
+
                 while bi < bs.len.
                     unless bs[bi].dead.
                         cur = local bs[bi].first
+
                         while cur.isValid ().
                             ip = self.getInstPtr cur
+
                             when ip.a == old_v. ip.a <- new_v
                             when ip.b == old_v. ip.b <- new_v
                             when ip.c == old_v. ip.c <- new_v
+
                             when ip.args_len > 0.
                                 s = USize ip.args_start
                                 e = s + USize ip.args_len
                                 ap = (self.arg_pool.slice ())[s ..< e]
                                 ai = local USize 0
+
                                 while ai < ap.len.
                                     when ap[ai] == old_v. ap[ai] <- new_v
+
                                     ai <- ai + 1
+
                             cur <- ip.next
+
                     bi <- bi + 1
 
         ;;; Applies a batch value remapping table across all live blocks in one linear O(n_insts) pass.
@@ -576,36 +612,52 @@ public Function = fun R: Region -> Type.
             with [/mem/Read R2, /mem/ReadWrite R, /mem/ReadWrite Rm].
                 resolve = fun v: ids/ValueId -> ids/ValueId with [/mem/ReadWrite Rm].
                     unless v.isValid (). return v
+
                     cur = local v
+
                     while cur.toUSize () < remap.len.
                         nxt = remap[cur.toUSize ()]
+
                         unless nxt.isValid () and nxt != cur. break
+
                         cur <- nxt
+
                     c2 = local v
+
                     while c2 != cur and c2.toUSize () < remap.len.
                         nxt = remap[c2.toUSize ()]
                         remap[c2.toUSize ()] <- cur
                         c2 <- nxt
+
                     cur
+
                 bs = self.blocks.slice ()
                 bi = local USize 0
+
                 while bi < bs.len.
                     unless bs[bi].dead.
                         cur = local bs[bi].first
+
                         while cur.isValid ().
                             ip = self.getInstPtr cur
+
                             when ip.a.isValid (). ip.a <- resolve ip.a
                             when ip.b.isValid (). ip.b <- resolve ip.b
                             when ip.c.isValid (). ip.c <- resolve ip.c
+
                             when ip.args_len > 0.
                                 s = USize ip.args_start
                                 e = s + USize ip.args_len
                                 ap = (self.arg_pool.slice ())[s ..< e]
                                 ai = local USize 0
+
                                 while ai < ap.len.
                                     when ap[ai].isValid (). ap[ai] <- resolve ap[ai]
+
                                     ai <- ai + 1
+
                             cur <- ip.next
+
                     bi <- bi + 1
 
 ;;; Module-level symbol table entry.
@@ -683,9 +735,11 @@ public Module = fun R: Region -> Type.
         ].
             fs = self.funcs.slice ()
             i = local USize 0
+
             while i < fs.len.
                 fs[i].deinit ()
                 i <- i + 1
+
             self.funcs.deinit ()
             self.strings.deinit ()
             self.symbols.deinit ()
@@ -729,12 +783,17 @@ public Module = fun R: Region -> Type.
         declareSymbol = fun self: ptr $R2 Self, name: str $Rs, kind: op/SymKind, linkage: op/Linkage, is_tls: Bool -> ids/SymId
             with [/mem/Read Rs, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 nid = self.intern name
+
                 when self.sym_by_name.get (nid.raw ()) is val existing.
                     sp = self.symbols.getPtr (existing.toUSize ()) catch unreachable
+
                     when linkage != .import. sp.linkage <- linkage
                     when is_tls. sp.is_tls <- true
+
                     return existing
+
                 id = ids/SymId.fromUSize (self.symbols.len ())
+
                 self.symbols.append Symbol{
                     .name = nid
                     .linkage = linkage
@@ -742,6 +801,7 @@ public Module = fun R: Region -> Type.
                     .def_id = 0xFFFFFFFF
                     .is_tls = is_tls
                 }
+
                 self.sym_by_name.put (nid.raw ()) id
                 id
 
@@ -764,9 +824,12 @@ public Module = fun R: Region -> Type.
                 sid = self.intern path
                 fs = self.source_files.slice ()
                 i = local USize 0
+
                 while i < fs.len.
                     when fs[i] == sid. return ids/FileId.fromUSize i
+
                     i <- i + 1
+
                 fid = ids/FileId.fromUSize (self.source_files.len ())
                 self.source_files.append sid
                 fid
@@ -789,6 +852,7 @@ public Module = fun R: Region -> Type.
             with [/mem/Read Rf, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 start = /instr/castWrap U32 (self.debug_type_fields.len ())
                 self.debug_type_fields.appendSlice fields
+
                 self.addDebugType DebugType{
                     .kind = .struct_ty
                     .name = name
@@ -811,6 +875,7 @@ public Module = fun R: Region -> Type.
             with [/mem/Read Rv, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 start = /instr/castWrap U32 (self.debug_type_variants.len ())
                 self.debug_type_variants.appendSlice variants
+
                 self.addDebugType DebugType{
                     .kind = kind
                     .name = name
@@ -835,13 +900,16 @@ public Module = fun R: Region -> Type.
                 start = /instr/castWrap U32 (self.agg_fields.len ())
                 self.agg_fields.appendSlice fields
                 aid = ids/AggId.fromUSize (self.aggs.len ())
+
                 al = if align == 0. U32 1 else align
+
                 self.aggs.append tgt/AggLayout{
                     .size = size
                     .align = al
                     .fields_start = start
                     .fields_len = /instr/castWrap U32 fields.len
                 }
+
                 aid
 
         aggFields = fun self: ptr $R2 Self, aid: ids/AggId -> ptr R slice tgt/AggField with [
@@ -858,11 +926,13 @@ public Module = fun R: Region -> Type.
                 start = /instr/castWrap U32 (self.call_sig_params.len ())
                 self.call_sig_params.appendSlice params
                 sid = /instr/castWrap U32 (self.call_sigs.len ())
+
                 self.call_sigs.append CallSig{
                     .params_start = start
                     .params_len = /instr/castWrap U32 params.len
                     .ret = ret
                 }
+
                 sid
 
         addVariadicCallSig = fun self: ptr $R2 Self, params: ptr $Rp slice tgt/AbiParam, ret: tgt/AbiParam, fixed_params: U32 -> U32
@@ -870,12 +940,14 @@ public Module = fun R: Region -> Type.
                 start = /instr/castWrap U32 (self.call_sig_params.len ())
                 self.call_sig_params.appendSlice params
                 sid = /instr/castWrap U32 (self.call_sigs.len ())
+
                 self.call_sigs.append CallSig{
                     .params_start = start
                     .params_len = /instr/castWrap U32 params.len
                     .ret = ret
                     .fixed_params = fixed_params
                 }
+
                 sid
 
         callSigParams = fun self: ptr $R2 Self, sig_id: U32 -> ptr R slice tgt/AbiParam with [
@@ -912,7 +984,9 @@ public Module = fun R: Region -> Type.
             self.data_relocs.appendSlice relocs
             did = ids/DataId.fromUSize (self.data.len ())
             (self.symbols.getPtr (sym.toUSize ()) catch unreachable).def_id <- did.raw ()
+
             al = if align == 0. U32 1 else align
+
             self.data.append DataObject{
                 .sym = sym
                 .kind = kind
@@ -923,6 +997,7 @@ public Module = fun R: Region -> Type.
                 .relocs_start = r_start
                 .relocs_len = /instr/castWrap U32 relocs.len
             }
+
             did
 
         addDataZero = fun
@@ -940,16 +1015,20 @@ public Module = fun R: Region -> Type.
             /ctrl/Err
         ].
             kind : op/DataKind = if is_tls. .tbss else .bss
+
             sym = self.declareSymbol name .data linkage is_tls
             did = ids/DataId.fromUSize (self.data.len ())
             (self.symbols.getPtr (sym.toUSize ()) catch unreachable).def_id <- did.raw ()
+
             al = if align == 0. U32 1 else align
+
             self.data.append DataObject{
                 .sym = sym
                 .kind = kind
                 .align = al
                 .zero_len = zero_len
             }
+
             did
 
         addCustomSection = fun
@@ -1031,34 +1110,46 @@ public Module = fun R: Region -> Type.
 
             when fp.display_name.isValid ().
                 fp.display_name <- self.intern (shard.getStr fp.display_name)
+
             slots = fp.slots.slice ()
             si = local USize 0
+
             while si < slots.len.
                 when slots[si].name.isValid ().
                     slots[si].name <- self.intern (shard.getStr slots[si].name)
+
                 si <- si + 1
+
             dvs = fp.debug_vars.slice ()
             di = local USize 0
+
             while di < dvs.len.
                 when dvs[di].name.isValid ().
                     dvs[di].name <- self.intern (shard.getStr dvs[di].name)
+
                 di <- di + 1
+
             rcs = fp.region_caps.slice ()
             rci = local USize 0
+
             while rci < rcs.len.
                 when rcs[rci].name.isValid ().
                     rcs[rci].name <- self.intern (shard.getStr rcs[rci].name)
+
                 rci <- rci + 1
 
             insts = fp.insts.slice ()
             ii = local USize 0
+
             while ii < insts.len.
                 ip = @insts[ii]
+
                 match ip.op.
                     .sym_addr | .tls_addr => do
                         s_old = shard.symbols[USize ip.aux_u32]
                         ns = self.declareSymbol (shard.getStr s_old.name) s_old.kind .import s_old.is_tls
                         ip.aux_u32 <- ns.raw ()
+
                     .call => do
                         s_old = shard.symbols[USize ip.aux_u32]
                         ns = self.declareSymbol (shard.getStr s_old.name) s_old.kind .import s_old.is_tls
@@ -1068,16 +1159,20 @@ public Module = fun R: Region -> Type.
                             cs_rec = shard.call_sigs[USize old_cs]
                             new_cs = self.addVariadicCallSig (shard.callSigParams old_cs) cs_rec.ret cs_rec.fixed_params
                             ip.aux_u64 <- U64 new_cs + 1
+
                     .call_indirect => when ip.aux_u64 > 0.
                         old_cs = /instr/castWrap U32 (ip.aux_u64 - 1)
                         cs_rec = shard.call_sigs[USize old_cs]
                         new_cs = self.addVariadicCallSig (shard.callSigParams old_cs) cs_rec.ret cs_rec.fixed_params
                         ip.aux_u64 <- U64 new_cs + 1
+
                     _ => ()
+
                 ii <- ii + 1
 
             asyms = fp.asm_syms.slice ()
             asi = local USize 0
+
             while asi < asyms.len.
                 s_old = shard.symbols[asyms[asi].sym.toUSize ()]
                 asyms[asi].sym <- self.declareSymbol (shard.getStr s_old.name) s_old.kind .import s_old.is_tls
@@ -1087,3 +1182,7 @@ public Module = fun R: Region -> Type.
             fp.* <- (Function R).init ids/SymId.invalid moved.call_conv
             self.funcs.append moved
             dst_fid
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op

@@ -6,67 +6,8 @@
 ;;; Uses only `.abs64` relocations in `.data` so it works identically on Linux ELF64
 ;;; (static/PIE/shared), macOS Mach-O 64, Windows COFF/PE64 (MinGW/Wine/LLD), and `--libc=none`.
 
-ids = ~/ir/ids
-m = ~/ir/module
-sec = ~/obj/section
-cf_mod = ~/obj/compiled_func
-
 public trace_magic : U32 = 0x43525454
 public trace_version : U32 = 1
-
-private appendCString = fun
-    strtab: ptr $Rs (/mem/ArrayList $R U8)
-    s: str $Rsrc
--> U32 with [/mem/Read Rsrc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    off = /instr/castWrap U32 (strtab.len ())
-    strtab.appendSlice s
-    strtab.append 0
-    off
-
-private pushRelocatedPtr = fun
-    s: ptr $Rs (sec/ObjSection $R)
-    sym_idx: U32
-    addend: I64
--> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    off = U64 (s.bytes.len ())
-    sec/pushU64 @s.bytes 0
-    s.relocs.append sec/ObjReloc{
-        .offset = off
-        .sym_idx = sym_idx
-        .addend = addend
-        .kind = .abs64
-    }
-
-private internTraceStr = fun
-    mod: ptr $Rmod (m/Module $Rm)
-    strtab: ptr $Rs (/mem/ArrayList $R U8)
-    str_dedup: ptr $Rd (/mem/HashMap R U32 U32)
-    sid: ids/StrId
--> U32 with [
-    /mem/Read Rmod
-    /mem/Read Rm
-    /mem/ReadWrite Rs
-    /mem/ReadWrite Rd
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    unless sid.isValid (). return 0
-    raw = sid.raw ()
-    when str_dedup.get raw is val existing.
-        return existing
-    off = appendCString strtab (mod.getStr sid)
-    str_dedup.put raw off
-    off
-
-private mkSymName = fun
-    pref: str $Rp
-    suffix: str 'Constant
-    out: ptr $Rs (/mem/ArrayList $R U8)
--> () with [/mem/Read Rp, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    out.clear ()
-    out.appendSlice pref
-    out.appendSlice suffix
 
 ;;; Emits `<prefix>trace_ro`, `<prefix>trace_addrs`, and exported `<prefix>trace_header` into `obj`.
 public emitTessTrace = fun
@@ -89,55 +30,70 @@ public emitTessTrace = fun
     ;; Build deduplicated string pool, file table, line-program blob, and function metadata.
     strtab = local (/mem/ArrayList R U8).empty
     defer strtab.deinit ()
+
     strtab.append 0
     str_dedup = local (/mem/HashMap R U32 U32).empty
     defer str_dedup.deinit ()
 
     file_offs = local (/mem/ArrayList R U32).empty
     defer file_offs.deinit ()
+
     file_offs.ensureCapacity nfiles
     fi0 = local USize 0
+
     while fi0 < nfiles.
         file_offs.append (internTraceStr mod @strtab @str_dedup mod.source_files[fi0])
         fi0 <- fi0 + 1
 
     lines_blob = local (/mem/ArrayList R U8).empty
     defer lines_blob.deinit ()
+
     meta_bytes = local (/mem/ArrayList R U8).empty
     defer meta_bytes.deinit ()
+
     meta_bytes.ensureCapacity (nf * 20)
 
     ci = local USize 0
+
     while ci < nf.
         cf = @compiled[ci]
         f = @mod.funcs[USize cf.func_idx]
+
         disp_sid = if f.display_name.isValid (). f.display_name else mod.symbols[f.sym.toUSize ()].name
+
         name_off = internTraceStr mod @strtab @str_dedup disp_sid
         fn_file = f.decl_loc.file_id
         fn_size = cf.codeLen ()
 
         line_start = /instr/castWrap U32 (lines_blob.len ())
         pls = cf.pc_locs.slice ()
+
         when pls.len > 0.
             prev_pc = local U32 0
             prev_line = local I64 0
             prev_file = local fn_file
             pi = local USize 0
+
             while pi < pls.len.
                 pl = pls[pi]
+
                 d_pc = if pl.pc_off >= prev_pc. pl.pc_off - prev_pc else U32 0
+
                 file_chg = pl.loc.file_id != prev_file
                 hdr_v = (U64 d_pc bshl 1) bor (if file_chg. U64 1 else U64 0)
                 /bits/appendUleb128 @lines_blob hdr_v
+
                 when file_chg.
                     /bits/appendUleb128 @lines_blob (U64 pl.loc.file_id)
                     prev_file <- pl.loc.file_id
+
                 cur_line = I64 pl.loc.line
                 /bits/appendSleb128 @lines_blob (cur_line - prev_line)
                 /bits/appendUleb128 @lines_blob (U64 pl.loc.col)
                 prev_pc <- pl.pc_off
                 prev_line <- cur_line
                 pi <- pi + 1
+
         line_len = /instr/castWrap U32 (lines_blob.len ()) - line_start
 
         sec/pushU32 @meta_bytes fn_size
@@ -155,6 +111,7 @@ public emitTessTrace = fun
 
     pref_buf = local (/mem/ArrayList R U8).empty
     defer pref_buf.deinit ()
+
     if mod.sym_prefix.isValid ().
         pref_buf.appendSlice (mod.getStr mod.sym_prefix)
     else
@@ -174,9 +131,11 @@ public emitTessTrace = fun
     ro_sec.bytes.appendSlice (meta_bytes.slice ())
     fo_sl = file_offs.slice ()
     foi = local USize 0
+
     while foi < fo_sl.len.
         sec/pushU32 @ro_sec.bytes fo_sl[foi]
         foi <- foi + 1
+
     ro_sec.bytes.appendSlice (lines_blob.slice ())
     ro_sec.bytes.appendSlice (strtab.slice ())
     ro_size = U64 (ro_sec.bytes.len ()) - ro_start
@@ -190,11 +149,14 @@ public emitTessTrace = fun
     data_sec = obj.getSectionPtr data_sec_idx
     addrs_start = data_sec.alignTo 8 0
     ci2 = local USize 0
+
     while ci2 < nf.
         pushRelocatedPtr data_sec compiled[ci2].func_sym_idx 0
         ci2 <- ci2 + 1
+
     when nf == 0.
         sec/pushU64 @data_sec.bytes 0
+
     addrs_size = U64 (data_sec.bytes.len ()) - addrs_start
 
     mkSymName pref_sl "trace_addrs" @nm
@@ -215,3 +177,66 @@ public emitTessTrace = fun
     mkSymName pref_sl "trace_header" @nm
     hdr_sym = obj.getOrAddSym (nm.slice ()) .data .export false
     obj.defineSym hdr_sym data_sec_idx hdr_start hdr_size
+
+private appendCString = fun
+    strtab: ptr $Rs (/mem/ArrayList $R U8)
+    s: str $Rsrc
+-> U32 with [/mem/Read Rsrc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    off = /instr/castWrap U32 (strtab.len ())
+    strtab.appendSlice s
+    strtab.append 0
+    off
+
+private pushRelocatedPtr = fun
+    s: ptr $Rs (sec/ObjSection $R)
+    sym_idx: U32
+    addend: I64
+-> () with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    off = U64 (s.bytes.len ())
+    sec/pushU64 @s.bytes 0
+
+    s.relocs.append sec/ObjReloc{
+        .offset = off
+        .sym_idx = sym_idx
+        .addend = addend
+        .kind = .abs64
+    }
+
+private internTraceStr = fun
+    mod: ptr $Rmod (m/Module $Rm)
+    strtab: ptr $Rs (/mem/ArrayList $R U8)
+    str_dedup: ptr $Rd (/mem/HashMap R U32 U32)
+    sid: ids/StrId
+-> U32 with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless sid.isValid (). return 0
+
+    raw = sid.raw ()
+
+    when str_dedup.get raw is val existing.
+        return existing
+
+    off = appendCString strtab (mod.getStr sid)
+    str_dedup.put raw off
+    off
+
+private mkSymName = fun
+    pref: str $Rp
+    suffix: str 'Constant
+    out: ptr $Rs (/mem/ArrayList $R U8)
+-> () with [/mem/Read Rp, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out.clear ()
+    out.appendSlice pref
+    out.appendSlice suffix
+
+ids = ~/ir/ids
+m = ~/ir/module
+sec = ~/obj/section
+cf_mod = ~/obj/compiled_func

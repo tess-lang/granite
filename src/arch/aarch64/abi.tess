@@ -1,14 +1,9 @@
 ;;; AAPCS64 (Linux) and Darwin AAPCS64 (macOS) `aarch64` ABI configuration,
 ;;; register mapping helpers, and HFA / composite aggregate classification.
 
-a64 = /mica/aarch64/mod
-tgt = ~/target
-ids = ~/ir/ids
-m = ~/ir/module
-vr = ~/regalloc/vreg
-
 ;;; Reserved intra-procedure scratch GPRs (`x16`, `x17`) and FPRs (`v30`, `v31`).
 public scratch_gpr0 : U8 = 16
+
 public scratch_gpr1 : U8 = 17
 public scratch_fpr0 : U8 = 30
 public scratch_fpr1 : U8 = 31
@@ -64,6 +59,7 @@ public fpForType = fun idx: U8, ty: tgt/Type -> a64/Reg.
         .f32 => 32
         .v128 => 128
         _ => 64
+
     a64/reg/fpReg w idx
 
 ;;; AAPCS64 composite aggregate passing classification.
@@ -85,21 +81,28 @@ public AapcsAggInfo = struct {
 public classifyAgg = fun mod: ptr $Rm (m/Module $R), aid: ids/AggId -> AapcsAggInfo
     with [/mem/Read Rm, /mem/Read R].
         al = mod.aggs[aid.toUSize ()]
+
         when al.size == 0. return AapcsAggInfo{}
+
         fs = mod.aggFields aid
 
         ;; Check Homogeneous Floating-Point Aggregate (1..4 fields all `f32` or all `f64`).
         when fs.len >= 1 and fs.len <= 4.
             first_ty = fs[0].ty
+
             when first_ty == .f32 or first_ty == .f64.
                 all_same = local true
                 elem_sz = tgt/typeByteSize first_ty
                 fi = local USize 0
+
                 while fi < fs.len.
                     when fs[fi].ty != first_ty or fs[fi].byte_off != /instr/castWrap U32 fi * elem_sz.
                         all_same <- false
+
                         break
+
                     fi <- fi + 1
+
                 when all_same and al.size == /instr/castWrap U32 fs.len * elem_sz.
                     return AapcsAggInfo{
                         .cls = if first_ty == .f32. .hfa_f32 else .hfa_f64
@@ -111,3 +114,9 @@ public classifyAgg = fun mod: ptr $Rm (m/Module $R), aid: ids/AggId -> AapcsAggI
             return AapcsAggInfo{ .cls = .gpr_direct, .reg_count = n_regs }
 
         AapcsAggInfo{ .cls = .indirect_x8, .reg_count = 0 }
+
+a64 = /mica/aarch64/mod
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+vr = ~/regalloc/vreg

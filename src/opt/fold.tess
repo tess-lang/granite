@@ -1,144 +1,5 @@
 ;;; Constant folding, algebraic simplification, and constant-branch folding for SSA IR.
 
-tgt = ~/target
-ids = ~/ir/ids
-op = ~/ir/op
-m = ~/ir/module
-cfg = ~/opt/cfg
-
-private maskForType = fun ty: tgt/Type, v: U64 -> U64.
-    match ty.
-        .i8 => v band 0xFF
-        .i16 => v band 0xFFFF
-        .i32 => v band 0xFFFFFFFF
-        _ => v
-
-private signExtendType = fun ty: tgt/Type, v: U64 -> I64.
-    match ty.
-        .i8 => I64 (/refl/bitCast I8 (/instr/castWrap U8 v))
-        .i16 => I64 (/refl/bitCast I16 (/instr/castWrap U16 v))
-        .i32 => I64 (/refl/bitCast I32 (/instr/castWrap U32 v))
-        _ => /refl/bitCast I64 v
-
-private resolveRemap = fun remap: ptr $Rr slice ids/ValueId, v: ids/ValueId -> ids/ValueId
-    with [/mem/Read Rr].
-        unless v.isValid (). return v
-        cur = local v
-        while true.
-            ci = cur.toUSize ()
-            when ci >= remap.len. break
-            nxt = remap[ci]
-            unless nxt.isValid () and nxt != cur. break
-            cur <- nxt
-        cur
-
-private getConstInt = fun f: ptr $Rf (m/Function $Rm), remap: ptr $Rr slice ids/ValueId, v_in: ids/ValueId -> opt U64
-    with [/mem/Read Rf, /mem/Read Rm, /mem/Read Rr].
-        v = resolveRemap remap v_in
-        when not v.isValid () or v.toUSize () >= f.valueCount (). return null
-        vd = f.values[v.toUSize ()]
-        when vd.kind != .inst_result. return null
-        ix = f.getInst (ids/InstId.fromRaw vd.owner)
-        when ix.removed or ix.op != .iconst. return null
-        maskForType ix.ty ix.aux_u64
-
-private evalIcmp = fun cond: op/IcmpCond, ty: tgt/Type, a_u: U64, b_u: U64 -> Bool.
-    a_s = signExtendType ty a_u
-    b_s = signExtendType ty b_u
-    au = maskForType ty a_u
-    bu = maskForType ty b_u
-    match cond.
-        .eq => au == bu
-        .ne => au != bu
-        .slt => a_s < b_s
-        .sle => a_s <= b_s
-        .sgt => a_s > b_s
-        .sge => a_s >= b_s
-        .ult => au < bu
-        .ule => au <= bu
-        .ugt => au > bu
-        .uge => au >= bu
-
-private fitsI32 = fun v: I64 -> Bool.
-    v >= -2147483648 and v <= 2147483647
-
-private getSlotAddr = fun f: ptr $Rf (m/Function $Rm), remap: ptr $Rr slice ids/ValueId, v_in: ids/ValueId -> opt struct { .slot: U32, .off: I64 }
-    with [/mem/Read Rf, /mem/Read Rm, /mem/Read Rr].
-        v = resolveRemap remap v_in
-        when not v.isValid () or v.toUSize () >= f.valueCount (). return null
-        vd = f.values[v.toUSize ()]
-        when vd.kind != .inst_result. return null
-        ix = f.getInst (ids/InstId.fromRaw vd.owner)
-        when ix.removed or ix.op != .slot_addr. return null
-        { .slot = ix.aux_u32, .off = /refl/bitCast I64 ix.aux_u64 }
-
-private decomposeAddrOffset = fun
-    f: ptr $Rf (m/Function $Rm)
-    remap: ptr $Rr slice ids/ValueId
-    v_in: ids/ValueId
--> struct { .base: ids/ValueId, .off: I64, .folded: Bool }
-    with [/mem/Read Rf, /mem/Read Rm, /mem/Read Rr].
-        cur = local resolveRemap remap v_in
-        acc = local I64 0
-        folded = local false
-        depth = local USize 0
-        while depth < 8.
-            when not cur.isValid () or cur.toUSize () >= f.valueCount (). break
-            vd = f.values[cur.toUSize ()]
-            when vd.kind != .inst_result. break
-            ix = f.getInst (ids/InstId.fromRaw vd.owner)
-            when ix.removed. break
-            when ix.ty != .ptr and ix.ty != .i64. break
-            if ix.op == .add.
-                ia = resolveRemap remap ix.a
-                ib = resolveRemap remap ix.b
-                if getConstInt f remap ib is val bv.
-                    k = /refl/bitCast I64 bv
-                    unless fitsI32 k. break
-                    next_acc = acc + k
-                    unless fitsI32 next_acc. break
-                    acc <- next_acc
-                    cur <- ia
-                    folded <- true
-                    depth <- depth + 1
-                    continue
-                else when getConstInt f remap ia is val av.
-                    k = /refl/bitCast I64 av
-                    unless fitsI32 k. break
-                    next_acc = acc + k
-                    unless fitsI32 next_acc. break
-                    acc <- next_acc
-                    cur <- ib
-                    folded <- true
-                    depth <- depth + 1
-                    continue
-            else when ix.op == .sub.
-                ia = resolveRemap remap ix.a
-                ib = resolveRemap remap ix.b
-                when getConstInt f remap ib is val bv.
-                    k = /refl/bitCast I64 bv
-                    when not fitsI32 k or k == -2147483648. break
-                    next_acc = acc - k
-                    unless fitsI32 next_acc. break
-                    acc <- next_acc
-                    cur <- ia
-                    folded <- true
-                    depth <- depth + 1
-                    continue
-            break
-        { .base = cur, .off = acc, .folded = folded }
-
-private rewriteToIconst = fun f: ptr $Rf (m/Function $Rm), iid: ids/InstId, ty: tgt/Type, v: U64 -> ()
-    with [/mem/Read Rf, /mem/ReadWrite Rm].
-        ip = f.getInstPtr iid
-        ip.op <- .iconst
-        ip.ty <- ty
-        ip.a <- ids/ValueId.invalid
-        ip.b <- ids/ValueId.invalid
-        ip.c <- ids/ValueId.invalid
-        ip.aux_u64 <- maskForType ty v
-        ip.aux_u32 <- 0
-
 ;;; Summary returned by `foldFuncWithCfg`.
 public FoldResult = struct {
     .rewrites: USize = 0
@@ -163,11 +24,14 @@ public foldFuncWithCfg = fun
     nv = f.valueCount ()
     remap = local (/mem/ArrayList R ids/ValueId).empty
     defer remap.deinit ()
+
     remap.ensureCapacity nv
     v0 = local USize 0
+
     while v0 < nv.
         remap.append ids/ValueId.invalid
         v0 <- v0 + 1
+
     rm_sl = remap.slice ()
 
     rewrites = local USize 0
@@ -175,27 +39,33 @@ public foldFuncWithCfg = fun
     has_remap = local false
     rpo = info.rpo_order.slice ()
     ri = local USize 0
+
     while ri < rpo.len.
         bid = rpo[ri]
         cur = local f.blocks[bid.toUSize ()].first
+
         while cur.isValid ().
             ix = f.getInst cur
             nxt = ix.next
             ra = resolveRemap rm_sl ix.a
             rb = resolveRemap rm_sl ix.b
             rc = resolveRemap rm_sl ix.c
+
             match ix.op.
                 .copy => do
                     rm_sl[ix.res0.toUSize ()] <- ra
                     has_remap <- true
                     f.removeInst cur
                     rewrites <- rewrites + 1
+
                 .neg => when getConstInt f rm_sl ra is val av.
                     rewriteToIconst f cur ix.ty (maskForType ix.ty (/refl/bitCast U64 (-(/refl/bitCast I64 av))))
                     rewrites <- rewrites + 1
+
                 .not_op => when getConstInt f rm_sl ra is val av.
                     rewriteToIconst f cur ix.ty (maskForType ix.ty (bnot av))
                     rewrites <- rewrites + 1
+
                 .add => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -214,6 +84,7 @@ public foldFuncWithCfg = fun
                         rewrites <- rewrites + 1
                     else if (ix.ty == .ptr or ix.ty == .i64), cb is val bv, getSlotAddr f rm_sl ra is val sa.
                         k = /refl/bitCast I64 bv
+
                         when fitsI32 sa.off and fitsI32 k and fitsI32 (sa.off + k).
                             ip = f.getInstPtr cur
                             ip.op <- .slot_addr
@@ -226,6 +97,7 @@ public foldFuncWithCfg = fun
                             rewrites <- rewrites + 1
                     else when (ix.ty == .ptr or ix.ty == .i64), ca is val av, getSlotAddr f rm_sl rb is val sa.
                         k = /refl/bitCast I64 av
+
                         when fitsI32 sa.off and fitsI32 k and fitsI32 (sa.off + k).
                             ip = f.getInstPtr cur
                             ip.op <- .slot_addr
@@ -236,6 +108,7 @@ public foldFuncWithCfg = fun
                             ip.aux_u32 <- sa.slot
                             ip.aux_u64 <- /refl/bitCast U64 (sa.off + k)
                             rewrites <- rewrites + 1
+
                 .sub => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -252,6 +125,7 @@ public foldFuncWithCfg = fun
                         rewrites <- rewrites + 1
                     else when (ix.ty == .ptr or ix.ty == .i64), cb is val bv, getSlotAddr f rm_sl ra is val sa.
                         k = /refl/bitCast I64 bv
+
                         when
                             fitsI32 sa.off
                             fitsI32 k
@@ -267,6 +141,7 @@ public foldFuncWithCfg = fun
                             ip.aux_u32 <- sa.slot
                             ip.aux_u64 <- /refl/bitCast U64 (sa.off - k)
                             rewrites <- rewrites + 1
+
                 .mul => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -289,6 +164,7 @@ public foldFuncWithCfg = fun
                         has_remap <- true
                         f.removeInst cur
                         rewrites <- rewrites + 1
+
                 .and_op => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -303,6 +179,7 @@ public foldFuncWithCfg = fun
                         has_remap <- true
                         f.removeInst cur
                         rewrites <- rewrites + 1
+
                 .or_op => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -319,6 +196,7 @@ public foldFuncWithCfg = fun
                         has_remap <- true
                         f.removeInst cur
                         rewrites <- rewrites + 1
+
                 .xor_op => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -333,6 +211,7 @@ public foldFuncWithCfg = fun
                     else when ra == rb.
                         rewriteToIconst f cur ix.ty 0
                         rewrites <- rewrites + 1
+
                 .shl => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -346,6 +225,7 @@ public foldFuncWithCfg = fun
                         has_remap <- true
                         f.removeInst cur
                         rewrites <- rewrites + 1
+
                 .lshr => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -359,6 +239,7 @@ public foldFuncWithCfg = fun
                         has_remap <- true
                         f.removeInst cur
                         rewrites <- rewrites + 1
+
                 .ashr => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -374,16 +255,20 @@ public foldFuncWithCfg = fun
                         has_remap <- true
                         f.removeInst cur
                         rewrites <- rewrites + 1
+
                 .zext => when getConstInt f rm_sl ra is val av.
                     rewriteToIconst f cur ix.ty (maskForType (f.valueType ra) av)
                     rewrites <- rewrites + 1
+
                 .sext => when getConstInt f rm_sl ra is val av.
                     sv = signExtendType (f.valueType ra) av
                     rewriteToIconst f cur ix.ty (/refl/bitCast U64 sv)
                     rewrites <- rewrites + 1
+
                 .trunc => when getConstInt f rm_sl ra is val av.
                     rewriteToIconst f cur ix.ty (maskForType ix.ty av)
                     rewrites <- rewrites + 1
+
                 .icmp => do
                     ca = getConstInt f rm_sl ra
                     cb = getConstInt f rm_sl rb
@@ -392,9 +277,11 @@ public foldFuncWithCfg = fun
                         res = evalIcmp c (f.valueType ra) av bv
                         rewriteToIconst f cur .i8 (if res. U64 1 else U64 0)
                         rewrites <- rewrites + 1
+
                 .select => do
                     if getConstInt f rm_sl ra is val cv.
                         rm_sl[ix.res0.toUSize ()] <- if cv != 0. rb else rc
+
                         has_remap <- true
                         f.removeInst cur
                         rewrites <- rewrites + 1
@@ -403,19 +290,23 @@ public foldFuncWithCfg = fun
                         has_remap <- true
                         f.removeInst cur
                         rewrites <- rewrites + 1
+
                 .vbitselect => when rb == rc.
                     rm_sl[ix.res0.toUSize ()] <- rb
                     has_remap <- true
                     f.removeInst cur
                     rewrites <- rewrites + 1
+
                 .vand | .vor => when ra == rb.
                     rm_sl[ix.res0.toUSize ()] <- ra
                     has_remap <- true
                     f.removeInst cur
                     rewrites <- rewrites + 1
+
                 .vxor => when ra == rb.
                     vcs = f.v128_consts.slice ()
                     zi = local USize 0
+
                     while zi < vcs.len.
                         when vcs[zi].lo == 0 and vcs[zi].hi == 0.
                             ip = f.getInstPtr cur
@@ -425,38 +316,49 @@ public foldFuncWithCfg = fun
                             ip.aux_u32 <- /instr/castWrap U32 zi
                             ip.aux_u64 <- 0
                             rewrites <- rewrites + 1
+
                             break
+
                         zi <- zi + 1
+
                 .load | .store => do
                     cur_off = /refl/bitCast I64 ix.aux_u64
                     when fitsI32 cur_off.
                         dec = decomposeAddrOffset f rm_sl ra
+
                         when dec.folded and fitsI32 (cur_off + dec.off).
                             ip = f.getInstPtr cur
                             ip.a <- dec.base
                             ip.aux_u64 <- /refl/bitCast U64 (cur_off + dec.off)
                             rewrites <- rewrites + 1
+
                 .br_if => when getConstInt f rm_sl ra is val cv.
                     sp = ix.aux_u32
                     ip = f.getInstPtr cur
                     ip.op <- .jmp
                     ip.a <- ids/ValueId.invalid
+
                     if cv != 0.
                         ip.args_len <- sp
                     else
                         ip.target0 <- ip.target1
                         ip.args_start <- ip.args_start + sp
                         ip.args_len <- ip.args_len - sp
+
                     ip.target1 <- ids/BlockId.invalid
                     ip.aux_u32 <- 0
                     rewrites <- rewrites + 1
                     cfg_changed <- true
+
                 _ => ()
+
             cur <- nxt
+
         ri <- ri + 1
 
     when has_remap.
         f.applyValueRemap rm_sl
+
     FoldResult{ .rewrites = rewrites, .cfg_changed = cfg_changed }
 
 ;;; Folds constant integer/comparison expressions, algebraic identities, copy chains,
@@ -465,4 +367,189 @@ public foldFunc = fun R: Region, f: ptr $Rf (m/Function $Rm) -> USize
     with [/mem/Read Rf, /mem/ReadWrite Rm, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         info = local cfg/analyzeWithOpts R f cfg/AnalyzeOpts{ .need_dom = false, .need_preds = false, .need_loop_depth = false }
         defer info.deinit ()
+
         (foldFuncWithCfg R f @info).rewrites
+
+private maskForType = fun ty: tgt/Type, v: U64 -> U64.
+    match ty.
+        .i8 => v band 0xFF
+        .i16 => v band 0xFFFF
+        .i32 => v band 0xFFFFFFFF
+        _ => v
+
+private signExtendType = fun ty: tgt/Type, v: U64 -> I64.
+    match ty.
+        .i8 => I64 (/refl/bitCast I8 (/instr/castWrap U8 v))
+        .i16 => I64 (/refl/bitCast I16 (/instr/castWrap U16 v))
+        .i32 => I64 (/refl/bitCast I32 (/instr/castWrap U32 v))
+        _ => /refl/bitCast I64 v
+
+private resolveRemap = fun remap: ptr $Rr slice ids/ValueId, v: ids/ValueId -> ids/ValueId
+    with [/mem/Read Rr].
+        unless v.isValid (). return v
+
+        cur = local v
+
+        while true.
+            ci = cur.toUSize ()
+
+            when ci >= remap.len. break
+
+            nxt = remap[ci]
+
+            unless nxt.isValid () and nxt != cur. break
+
+            cur <- nxt
+
+        cur
+
+private getConstInt = fun f: ptr $Rf (m/Function $Rm), remap: ptr $Rr slice ids/ValueId, v_in: ids/ValueId -> opt U64
+    with [/mem/Read Rf, /mem/Read Rm, /mem/Read Rr].
+        v = resolveRemap remap v_in
+
+        when not v.isValid () or v.toUSize () >= f.valueCount (). return null
+
+        vd = f.values[v.toUSize ()]
+
+        when vd.kind != .inst_result. return null
+
+        ix = f.getInst (ids/InstId.fromRaw vd.owner)
+
+        when ix.removed or ix.op != .iconst. return null
+
+        maskForType ix.ty ix.aux_u64
+
+private evalIcmp = fun cond: op/IcmpCond, ty: tgt/Type, a_u: U64, b_u: U64 -> Bool.
+    a_s = signExtendType ty a_u
+    b_s = signExtendType ty b_u
+    au = maskForType ty a_u
+    bu = maskForType ty b_u
+
+    match cond.
+        .eq => au == bu
+        .ne => au != bu
+        .slt => a_s < b_s
+        .sle => a_s <= b_s
+        .sgt => a_s > b_s
+        .sge => a_s >= b_s
+        .ult => au < bu
+        .ule => au <= bu
+        .ugt => au > bu
+        .uge => au >= bu
+
+private fitsI32 = fun v: I64 -> Bool.
+    v >= -2147483648 and v <= 2147483647
+
+private getSlotAddr = fun f: ptr $Rf (m/Function $Rm), remap: ptr $Rr slice ids/ValueId, v_in: ids/ValueId -> opt struct { .slot: U32, .off: I64 }
+    with [/mem/Read Rf, /mem/Read Rm, /mem/Read Rr].
+        v = resolveRemap remap v_in
+
+        when not v.isValid () or v.toUSize () >= f.valueCount (). return null
+
+        vd = f.values[v.toUSize ()]
+
+        when vd.kind != .inst_result. return null
+
+        ix = f.getInst (ids/InstId.fromRaw vd.owner)
+
+        when ix.removed or ix.op != .slot_addr. return null
+
+        { .slot = ix.aux_u32, .off = /refl/bitCast I64 ix.aux_u64 }
+
+private decomposeAddrOffset = fun
+    f: ptr $Rf (m/Function $Rm)
+    remap: ptr $Rr slice ids/ValueId
+    v_in: ids/ValueId
+-> struct { .base: ids/ValueId, .off: I64, .folded: Bool }
+    with [/mem/Read Rf, /mem/Read Rm, /mem/Read Rr].
+        cur = local resolveRemap remap v_in
+        acc = local I64 0
+        folded = local false
+        depth = local USize 0
+
+        while depth < 8.
+            when not cur.isValid () or cur.toUSize () >= f.valueCount (). break
+
+            vd = f.values[cur.toUSize ()]
+
+            when vd.kind != .inst_result. break
+
+            ix = f.getInst (ids/InstId.fromRaw vd.owner)
+
+            when ix.removed. break
+            when ix.ty != .ptr and ix.ty != .i64. break
+
+            if ix.op == .add.
+                ia = resolveRemap remap ix.a
+                ib = resolveRemap remap ix.b
+
+                if getConstInt f remap ib is val bv.
+                    k = /refl/bitCast I64 bv
+
+                    unless fitsI32 k. break
+
+                    next_acc = acc + k
+
+                    unless fitsI32 next_acc. break
+
+                    acc <- next_acc
+                    cur <- ia
+                    folded <- true
+                    depth <- depth + 1
+
+                    continue
+                else when getConstInt f remap ia is val av.
+                    k = /refl/bitCast I64 av
+
+                    unless fitsI32 k. break
+
+                    next_acc = acc + k
+
+                    unless fitsI32 next_acc. break
+
+                    acc <- next_acc
+                    cur <- ib
+                    folded <- true
+                    depth <- depth + 1
+
+                    continue
+            else when ix.op == .sub.
+                ia = resolveRemap remap ix.a
+                ib = resolveRemap remap ix.b
+
+                when getConstInt f remap ib is val bv.
+                    k = /refl/bitCast I64 bv
+
+                    when not fitsI32 k or k == -2147483648. break
+
+                    next_acc = acc - k
+
+                    unless fitsI32 next_acc. break
+
+                    acc <- next_acc
+                    cur <- ia
+                    folded <- true
+                    depth <- depth + 1
+
+                    continue
+
+            break
+
+        { .base = cur, .off = acc, .folded = folded }
+
+private rewriteToIconst = fun f: ptr $Rf (m/Function $Rm), iid: ids/InstId, ty: tgt/Type, v: U64 -> ()
+    with [/mem/Read Rf, /mem/ReadWrite Rm].
+        ip = f.getInstPtr iid
+        ip.op <- .iconst
+        ip.ty <- ty
+        ip.a <- ids/ValueId.invalid
+        ip.b <- ids/ValueId.invalid
+        ip.c <- ids/ValueId.invalid
+        ip.aux_u64 <- maskForType ty v
+        ip.aux_u32 <- 0
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+cfg = ~/opt/cfg

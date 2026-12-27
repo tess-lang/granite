@@ -1,10 +1,5 @@
 ;;; Ergonomic SSA IR instruction builder for constructing `Function R` basic blocks.
 
-tgt = ~/target
-ids = ~/ir/ids
-op = ~/ir/op
-m = ~/ir/module
-
 ;;; Pair of SSA values returned by overflow-checking arithmetic instructions.
 public OvfPair = struct {
     .val: ids/ValueId = ids/ValueId.invalid
@@ -150,6 +145,7 @@ public FuncBuilder = fun R: Region -> Type.
                     .i64x2 => .i64
                     .f32x4 => .f32
                     .f64x2 => .f64
+
                 packed = U32 (U8 lane) bor (lane_idx bshl 8)
                 iid = self.emit m/Inst{ .op = .vextract, .ty = res_ty, .a = v, .aux_u32 = packed }
                 (self.fn_ptr.getInst iid).res0
@@ -219,6 +215,7 @@ public FuncBuilder = fun R: Region -> Type.
         load = fun self: ptr $R2 Self, ty: tgt/Type, addr: ids/ValueId, byte_off: I64, align: U32 -> ids/ValueId
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 al = if align == 0. tgt/typeByteSize ty else align
+
                 off_bits : U64 = /refl/bitCast U64 byte_off
                 iid = self.emit m/Inst{ .op = .load, .ty = ty, .a = addr, .aux_u64 = off_bits, .aux_u32 = al }
                 (self.fn_ptr.getInst iid).res0
@@ -226,6 +223,7 @@ public FuncBuilder = fun R: Region -> Type.
         store = fun self: ptr $R2 Self, addr: ids/ValueId, val_v: ids/ValueId, byte_off: I64, align: U32 -> ids/InstId
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 al = if align == 0. tgt/typeByteSize (self.fn_ptr.valueType val_v) else align
+
                 off_bits : U64 = /refl/bitCast U64 byte_off
                 self.emit m/Inst{ .op = .store, .ty = .void_ty, .a = addr, .b = val_v, .aux_u64 = off_bits, .aux_u32 = al }
 
@@ -264,6 +262,7 @@ public FuncBuilder = fun R: Region -> Type.
         call = fun self: ptr $R2 Self, ret_ty: tgt/Type, callee: ids/SymId, args: ptr $Ra slice ids/ValueId -> ids/ValueId
             with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 start = self.fn_ptr.pushArgs args
+
                 iid = self.emit m/Inst{
                     .op = .call
                     .ty = ret_ty
@@ -271,6 +270,7 @@ public FuncBuilder = fun R: Region -> Type.
                     .args_len = /instr/castWrap U32 args.len
                     .aux_u32 = callee.raw ()
                 }
+
                 (self.fn_ptr.getInst iid).res0
 
         callWithSig = fun
@@ -282,6 +282,7 @@ public FuncBuilder = fun R: Region -> Type.
             ret_ptr_opt: opt ids/ValueId
         -> ids/ValueId with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             start = self.fn_ptr.pushArgs args
+
             iid = self.emit m/Inst{
                 .op = .call
                 .ty = ret_ty
@@ -291,11 +292,13 @@ public FuncBuilder = fun R: Region -> Type.
                 .aux_u32 = callee.raw ()
                 .aux_u64 = U64 sig_id + 1
             }
+
             (self.fn_ptr.getInst iid).res0
 
         callIndirect = fun self: ptr $R2 Self, ret_ty: tgt/Type, callee_ptr: ids/ValueId, args: ptr $Ra slice ids/ValueId, cc: tgt/CallConv -> ids/ValueId
             with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 start = self.fn_ptr.pushArgs args
+
                 iid = self.emit m/Inst{
                     .op = .call_indirect
                     .ty = ret_ty
@@ -304,6 +307,7 @@ public FuncBuilder = fun R: Region -> Type.
                     .args_len = /instr/castWrap U32 args.len
                     .aux_u32 = U32 (U8 cc)
                 }
+
                 (self.fn_ptr.getInst iid).res0
 
         callIndirectWithSig = fun
@@ -316,6 +320,7 @@ public FuncBuilder = fun R: Region -> Type.
             ret_ptr_opt: opt ids/ValueId
         -> ids/ValueId with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             start = self.fn_ptr.pushArgs args
+
             iid = self.emit m/Inst{
                 .op = .call_indirect
                 .ty = ret_ty
@@ -326,11 +331,13 @@ public FuncBuilder = fun R: Region -> Type.
                 .aux_u32 = U32 (U8 cc)
                 .aux_u64 = U64 sig_id + 1
             }
+
             (self.fn_ptr.getInst iid).res0
 
         jmp = fun self: ptr $R2 Self, target: ids/BlockId, args: ptr $Ra slice ids/ValueId -> ids/InstId
             with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 start = self.fn_ptr.pushArgs args
+
                 self.emit m/Inst{
                     .op = .jmp
                     .ty = .void_ty
@@ -357,6 +364,7 @@ public FuncBuilder = fun R: Region -> Type.
             start = self.fn_ptr.pushArgs then_args
             _ = self.fn_ptr.pushArgs else_args
             total = /instr/castWrap U32 (then_args.len + else_args.len)
+
             self.emit m/Inst{
                 .op = .br_if
                 .ty = .void_ty
@@ -401,6 +409,7 @@ public FuncBuilder = fun R: Region -> Type.
             in_args: ptr $Ra slice ids/ValueId
         -> ids/ValueId with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             start = self.fn_ptr.pushArgs in_args
+
             iid = self.emit m/Inst{
                 .op = .inline_asm
                 .ty = ret_ty
@@ -408,6 +417,7 @@ public FuncBuilder = fun R: Region -> Type.
                 .args_len = /instr/castWrap U32 in_args.len
                 .aux_u32 = asm_idx
             }
+
             (self.fn_ptr.getInst iid).res0
 
         dbgValue = fun self: ptr $R2 Self, var_id: ids/VarId, val_v: ids/ValueId -> ids/InstId
@@ -422,6 +432,7 @@ public FuncBuilder = fun R: Region -> Type.
         frameNote = fun self: ptr $R2 Self, kind: op/FrameNoteKind, tag: U64, live_vals: ptr $Ra slice ids/ValueId -> ids/InstId
             with [/mem/Read Ra, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 start = self.fn_ptr.pushArgs live_vals
+
                 self.emit m/Inst{
                     .op = .frame_note
                     .ty = .void_ty
@@ -430,3 +441,8 @@ public FuncBuilder = fun R: Region -> Type.
                     .aux_u32 = U32 (U8 kind)
                     .aux_u64 = tag
                 }
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module

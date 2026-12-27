@@ -3,15 +3,6 @@
 ;;; Enables pure, freestanding per-function compilation with zero mutation of shared `ObjFile`
 ;;; sections, followed by deterministic `0..nf-1` merging into the final relocatable object file.
 
-tgt = ~/target
-ids = ~/ir/ids
-op = ~/ir/op
-ver = ~/ir/verify
-vr = ~/regalloc/vreg
-sec = ~/obj/section
-eh = ~/obj/eh_frame
-abi_w64 = ~/arch/x86_64/abi_win64
-
 ;;; Run-length deduplicated machine-code PC offset to source location mapping within one function.
 public PcLoc = struct {
     .pc_off: U32 = 0
@@ -145,6 +136,7 @@ public CompiledFunc = fun R: Region -> Type.
         ].
             when self.text_bytes.len () > 0.
                 self.code_size <- /instr/castWrap U32 (self.text_bytes.len ())
+
             self.text_bytes.deinit ()
             self.text_relocs.deinit ()
             self.jt_tables.deinit ()
@@ -168,3 +160,12 @@ public CompiledFunc = fun R: Region -> Type.
             self.pc_locs.deinit ()
             self.var_locs.deinit ()
             self.frame_notes.deinit ()
+
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+ver = ~/ir/verify
+vr = ~/regalloc/vreg
+sec = ~/obj/section
+eh = ~/obj/eh_frame
+abi_w64 = ~/arch/x86_64/abi_win64

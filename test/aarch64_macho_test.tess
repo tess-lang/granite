@@ -1,13 +1,6 @@
 ;;; Freestanding unit tests for `aarch64` (Linux AAPCS64 & macOS Darwin) code generation via `/mica/aarch64`,
 ;;; ELF64 `EM_AARCH64` object emission, and Mach-O 64 (`MH_OBJECT`) emission (`native` & `wasm32`).
 
-t = /testing
-tgt = ~/target
-ids = ~/ir/ids
-m = ~/ir/module
-bld = ~/ir/builder
-comp = ~/compile
-
 private test_heap = shared (array 1048576 U8) undefined
 
 private withHeap = fun body: fun -> () with [
@@ -27,6 +20,7 @@ private buildArm64Sample = fun R: Region, target: tgt/Target -> m/Module R
     with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         mod = local (m/Module R).init target
         unwind defer mod.deinit ()
+
         cc = tgt/defaultCallConv target
 
         ext_fn = mod.declareSymbol "ext_sink" .func .import false
@@ -59,8 +53,10 @@ private buildArm64Sample = fun R: Region, target: tgt/Target -> m/Module R
         one = b.iconst .i64 1
         _ = b.atomicRmw .i64 .add p one .seq_cst
         _ = b.fence .seq_cst
+
         when target.os == .linux.
             _ = b.tlsAddr tls_sym
+
         sq = b.unary .fsqrt .f64 fv
         fi = b.unary .fptosi .i64 sq
         a0 = local [z, fi]
@@ -84,6 +80,13 @@ private buildArm64Sample = fun R: Region, target: tgt/Target -> m/Module R
         _ = b.ret r
         mod
 
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile
+
 test aarch64_elf64_emit_disasm_and_determinism = fun -> () with [
     /mem/ReadWrite 'Shared
     /ctrl/Err
@@ -92,8 +95,10 @@ test aarch64_elf64_emit_disasm_and_determinism = fun -> () with [
         target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
         m1 = local buildArm64Sample 'Shared target
         defer m1.deinit ()
+
         c1 = local comp/compileModule 'Shared @m1 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
         defer c1.deinit ()
+
         t/expect. c1.isOk ()
 
         bs = c1.obj_bytes.slice ()
@@ -112,8 +117,10 @@ test aarch64_elf64_emit_disasm_and_determinism = fun -> () with [
 
         m2 = local buildArm64Sample 'Shared target
         defer m2.deinit ()
+
         c2 = local comp/compileModule 'Shared @m2 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
         defer c2.deinit ()
+
         t/expect. c2.isOk ()
         t/expect. /mem/eql (c1.obj_bytes.slice ()) (c2.obj_bytes.slice ())
 
@@ -122,8 +129,10 @@ test aarch64_macho64_emit_and_header = fun -> () with [/mem/ReadWrite 'Shared, /
         target = tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
         m1 = local buildArm64Sample 'Shared target
         defer m1.deinit ()
+
         c1 = local comp/compileModule 'Shared @m1 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
         defer c1.deinit ()
+
         t/expect. c1.isOk ()
 
         bs = c1.obj_bytes.slice ()
@@ -144,6 +153,7 @@ test x86_64_macho64_emit_and_header = fun -> () with [/mem/ReadWrite 'Shared, /c
         target = tgt/Target{ .arch = .x86_64, .os = .macos, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
+
         fid = mod.addFunc "mac_add" .export .sysv_x64
         fp = mod.getFuncPtr fid
         b = local (bld/FuncBuilder 'Shared).init fp
@@ -158,6 +168,7 @@ test x86_64_macho64_emit_and_header = fun -> () with [/mem/ReadWrite 'Shared, /c
 
         co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
         defer co.deinit ()
+
         t/expect. co.isOk ()
         bs = co.obj_bytes.slice ()
         t/expectEqual (U32 0xFEEDFACF) (readU32Le bs 0)
@@ -174,6 +185,7 @@ test aarch64_large_frame_spill_load_preserves_scratch_gpr0 = fun -> () with [
         target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
         mod = local (m/Module 'Shared).init target
         defer mod.deinit ()
+
         fid = mod.addFunc "large_spill_kernel" .export .aapcs64
         fp = mod.getFuncPtr fid
         b = local (bld/FuncBuilder 'Shared).init fp
@@ -192,15 +204,19 @@ test aarch64_large_frame_spill_load_preserves_scratch_gpr0 = fun -> () with [
         _ = b.store bp x 0 8
         vals = local [ids/ValueId.invalid] ** 36
         i = local USize 0
+
         while i < 36.
             k = b.iconst .i64 (U64 (i + 1))
             vals[i] <- b.binary .add .i64 x k
             i <- i + 1
+
         acc = local vals[0]
         j = local USize 1
+
         while j < 36.
             acc <- b.binary .add .i64 acc vals[j]
             j <- j + 1
+
         ;; Exercise br_table with PC-relative `adr` jump table (zero `.rodata` relocs).
         jts = local [c0, c1, c2]
         jtid = fp.addJumpTable c2 (@jts)[0 ..< 3]
@@ -215,6 +231,7 @@ test aarch64_large_frame_spill_load_preserves_scratch_gpr0 = fun -> () with [
 
         co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
         defer co.deinit ()
+
         t/expect. co.isOk ()
         dis = co.disasm.slice ()
         ;; Spill loads into x17 must never use x16 as the effective-address register (would clobber LHS in x16).
@@ -253,6 +270,7 @@ test aarch64_macho64_underscore_symbol_and_abs64_addend = fun -> () with [
 
         co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
         defer co.deinit ()
+
         t/expect. co.isOk ()
         bs = co.obj_bytes.slice ()
         t/expect. /str/contains bs "__exit"
@@ -275,6 +293,7 @@ test aarch64_large_frame_byval_struct_call_preserves_scratch_gpr0 = fun -> () wi
             tgt/AggField{ .byte_off = 0, .ty = .ptr }
             tgt/AggField{ .byte_off = 8, .ty = .i64 }
         ]
+
         slice_agg = mod.addAggLayout 16 8 (@flds)[0 ..< 2]
         callee_sym = mod.declareSymbol "consume_slice" .func .import false
         sig_ps = local [tgt/AbiParam{ .ty = .ptr, .kind = .by_val, .agg_id = slice_agg.raw () }]
@@ -298,6 +317,7 @@ test aarch64_large_frame_byval_struct_call_preserves_scratch_gpr0 = fun -> () wi
 
         co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
         defer co.deinit ()
+
         t/expect. co.isOk ()
         dis = co.disasm.slice ()
         ;; Staging the 2x8B chunks into `agg_stage_base` (beyond -256) must use `x17`, never clobbering `x16`.
@@ -328,6 +348,7 @@ test aarch64_large_frame_spill_cycle_preserves_scratch_gpr0 = fun -> () with [
         ;; 48 loop-carried values force >20 spill slots (`off < -256`) and a pure permutation cycle on back-edge.
         hdr_ps = local [ids/ValueId.invalid] ** 48
         pi = local USize 0
+
         while pi < 48.
             hdr_ps[pi] <- b.addBlockParam hdr .i64
             pi <- pi + 1
@@ -335,9 +356,11 @@ test aarch64_large_frame_spill_cycle_preserves_scratch_gpr0 = fun -> () with [
         b.switchTo entry
         init_args = local [ids/ValueId.invalid] ** 48
         ii = local USize 0
+
         while ii < 48.
             init_args[ii] <- b.binary .add .i64 n (b.iconst .i64 (U64 ii))
             ii <- ii + 1
+
         _ = b.jmp hdr (@init_args)[0 ..< 48]
 
         b.switchTo hdr
@@ -346,9 +369,11 @@ test aarch64_large_frame_spill_cycle_preserves_scratch_gpr0 = fun -> () with [
         ;; Rotate all 48 values by 1 on the loop back-edge to guarantee a permutation cycle across deep spill slots.
         rot_args = local [ids/ValueId.invalid] ** 48
         ri = local USize 0
+
         while ri < 48.
             rot_args[ri] <- hdr_ps[(ri + 1) % 48]
             ri <- ri + 1
+
         _ = b.brIf cond hdr (@rot_args)[0 ..< 48] exit_b (/mem/emptySlice 'Shared ids/ValueId)
 
         b.switchTo exit_b
@@ -356,6 +381,7 @@ test aarch64_large_frame_spill_cycle_preserves_scratch_gpr0 = fun -> () with [
 
         co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
         defer co.deinit ()
+
         t/expect. co.isOk ()
         dis = co.disasm.slice ()
         ;; Storing `x17` during a spill-to-spill copy inside a broken cycle must never clobber `x16`.
@@ -385,22 +411,27 @@ test aarch64_large_frame_ovf_spill_preserves_res1 = fun -> () with [
         vals = local [ids/ValueId.invalid] ** 44
         ovfs = local [ids/ValueId.invalid] ** 44
         i = local USize 0
+
         while i < 44.
             k = b.iconst .i64 (U64 (i + 1))
             pr = b.binaryOvf .usub_ovf .i64 x k
             vals[i] <- pr.val
             ovfs[i] <- pr.overflow
             i <- i + 1
+
         acc = local vals[0]
         j = local USize 1
+
         while j < 44.
             acc <- b.binary .add .i64 acc vals[j]
             acc <- b.binary .add .i64 acc (b.unary .zext .i64 ovfs[j])
             j <- j + 1
+
         _ = b.ret acc
 
         co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
         defer co.deinit ()
+
         t/expect. co.isOk ()
         dis = co.disasm.slice ()
         ;; Storing spilled `res0` (in `x16`) must save/restore `res1` (`x17`) around `str x16, [x17]`.
@@ -417,6 +448,7 @@ test aarch64_staged_reverse_order_matches_compile_module = fun -> () with [
             with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 mod = local (m/Module R).init target
                 unwind defer mod.deinit ()
+
                 cc = tgt/defaultCallConv target
                 _ = mod.addDataBytes "ro_tag" .internal .rodata 4 "ARM!" (/mem/emptySlice R m/DataReloc)
 
@@ -464,30 +496,39 @@ test aarch64_staged_reverse_order_matches_compile_module = fun -> () with [
                 mod
 
         opts = comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+
         ;; Verify both ELF64 Linux and Mach-O 64 macOS AArch64 staged emission identity.
         targets = [
             tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
             tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
         ]
+
         cfs = local (/mem/ArrayList 'Shared (comp/CompiledFunc 'Shared)).empty
+
         defer do
             ci = local USize 0
             while ci < cfs.len ().
                 (cfs.slice ())[ci].deinit ()
                 ci <- ci + 1
             cfs.deinit ()
+
         ti = local USize 0
+
         while ti < 2.
             m_seq = local buildArmSwitchPair 'Shared targets[ti]
             defer m_seq.deinit ()
+
             out_seq = local comp/compileModule 'Shared @m_seq opts
             defer out_seq.deinit ()
+
             t/expect. out_seq.isOk ()
 
             m_stg = local buildArmSwitchPair 'Shared targets[ti]
             defer m_stg.deinit ()
+
             pres = local comp/prepareModule 'Shared @m_stg opts
             defer pres.deinit ()
+
             t/expect. pres.isOk ()
 
             cf1 = comp/compileFuncAt 'Shared 'Shared @m_stg @pres.prep (ids/FuncId.fromUSize 1) opts
@@ -496,10 +537,13 @@ test aarch64_staged_reverse_order_matches_compile_module = fun -> () with [
             cfs.append cf1
             out_stg = local comp/finishModule 'Shared @m_stg @pres.prep (cfs.slice ()) opts
             defer out_stg.deinit ()
+
             ci = local USize 0
+
             while ci < cfs.len ().
                 (cfs.slice ())[ci].deinit ()
                 ci <- ci + 1
+
             cfs.clear ()
             t/expect. out_stg.isOk ()
             t/expect. /mem/eql (out_seq.obj_bytes.slice ()) (out_stg.obj_bytes.slice ())
@@ -547,6 +591,7 @@ test aarch64_imm_alu_cmp_branch_fusion_and_word_memcpy = fun -> () with [
 
         co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
         defer co.deinit ()
+
         t/expect. co.isOk ()
         dis = co.disasm.slice ()
         t/expect. not /str/contains dis "cset "

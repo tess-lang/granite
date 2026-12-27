@@ -2,27 +2,9 @@
 ;;; via `/mica/*`, emits the target relocatable object file (ELF64 / Mach-O / COFF), and optionally
 ;;; produces on-demand disassembly and 1.3 debug location ranges.
 
-tgt = ~/target
-ids = ~/ir/ids
-m = ~/ir/module
-ver = ~/ir/verify
-pipe = ~/opt/pipeline
-vr = ~/regalloc/vreg
-cf_mod = ~/obj/compiled_func
-eh = ~/obj/eh_frame
-ttrace = ~/obj/tess_trace
-tdbg = ~/obj/tess_dbg
-dwarf = ~/obj/dwarf
-cv = ~/obj/codeview
-elf = ~/obj/elf
-macho = ~/obj/macho
-coff = ~/obj/coff
-abi_w64 = ~/arch/x86_64/abi_win64
-x86_emit = ~/arch/x86_64/emit
-a64_emit = ~/arch/aarch64/emit
-
 ;;; Re-exported staged compilation types for external/parallel drivers.
 public PreparedObj = cf_mod/PreparedObj
+
 public CompiledFunc = cf_mod/CompiledFunc
 
 ;;; Options controlling `compileModule` and staged compilation entry points.
@@ -92,6 +74,7 @@ public prepareModule = fun
     when opts.verify_ir.
         hdr_res = ver/verifyModuleHeader mod
         res.verify_res <- hdr_res
+
         unless ver/isOk hdr_res.
             return res
 
@@ -124,6 +107,7 @@ public compileFuncAt = fun
     /ctrl/Err
 ].
     sym_sl = prep.sym_to_obj.slice ()
+
     match mod.target.arch.
         .x86_64 => x86_emit/compileFuncWithPipeline R Rs mod sym_sl prep.tls_index_sym fid opts.verify_ir opts.opt_level opts.debug_info
         .aarch64 => a64_emit/compileFuncWithPipeline R Rs mod sym_sl fid opts.verify_ir opts.opt_level opts.debug_info
@@ -150,14 +134,18 @@ public finishModule = fun
 
     ;; Report the lowest-indexed verification error deterministically if any function failed.
     vi = local USize 0
+
     while vi < compiled.len.
         unless ver/isOk compiled[vi].verify_res.
             out.verify_res <- compiled[vi].verify_res
+
             return out
+
         vi <- vi + 1
 
     cfis = local (/mem/ArrayList R eh/FuncCfi).empty
     defer cfis.deinit ()
+
     cfis.ensureCapacity compiled.len
     sehs = local (/mem/ArrayList R abi_w64/Win64SehFunc).empty
     defer sehs.deinit ()
@@ -167,22 +155,27 @@ public finishModule = fun
             i = local USize 0
             while i < compiled.len.
                 x86_emit/mergeCompiledFunc R @prep.obj prep.text_idx prep.rodata_idx (@compiled[i]) @cfis @sehs @out.debug_ranges
+
                 if opts.debug_info == .none.
                     compiled[i].deinit ()
                 else
                     compiled[i].releaseCodeBuffers ()
+
                 i <- i + 1
             x86_emit/finalizeUnwind @prep.obj (cfis.slice ()) (sehs.slice ())
             when opts.emit_disasm.
                 x86_emit/disassembleObj @prep.obj @out.disasm
+
         .aarch64 => do
             i = local USize 0
             while i < compiled.len.
                 a64_emit/mergeCompiledFunc R @prep.obj @prep.text_idx @prep.text_chunk_idx prep.rodata_idx (@compiled[i]) @cfis @out.debug_ranges
+
                 if opts.debug_info == .none.
                     compiled[i].deinit ()
                 else
                     compiled[i].releaseCodeBuffers ()
+
                 i <- i + 1
             a64_emit/finalizeUnwind @prep.obj (cfis.slice ())
             when opts.emit_disasm.
@@ -198,7 +191,9 @@ public finishModule = fun
         match tgt/objFormat mod.target.
             .elf | .macho => dwarf/emitDwarf4 R mod @prep.obj compiled opts.debug_info
             .coff => cv/emitCodeView R mod @prep.obj compiled opts.debug_info
+
         di = local USize 0
+
         while di < compiled.len.
             compiled[di].deinit ()
             di <- di + 1
@@ -229,12 +224,15 @@ public compileModule = fun
 
     prep_res = local prepareModule R mod opts
     defer prep_res.deinit ()
+
     unless prep_res.isOk ().
         out.verify_res <- prep_res.verify_res
+
         return out
 
     nf = mod.funcs.len ()
     compiled = local (/mem/ArrayList R (cf_mod/CompiledFunc R)).empty
+
     defer do
         cs = compiled.slice ()
         ci = local USize 0
@@ -242,11 +240,32 @@ public compileModule = fun
             cs[ci].deinit ()
             ci <- ci + 1
         compiled.deinit ()
+
     compiled.ensureCapacity nf
     fi = local USize 0
+
     while fi < nf.
         fid = ids/FuncId.fromUSize fi
         compiled.append (compileFuncAt R R mod @prep_res.prep fid opts)
         fi <- fi + 1
 
     finishModule R mod @prep_res.prep (compiled.slice ()) opts
+
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+ver = ~/ir/verify
+pipe = ~/opt/pipeline
+vr = ~/regalloc/vreg
+cf_mod = ~/obj/compiled_func
+eh = ~/obj/eh_frame
+ttrace = ~/obj/tess_trace
+tdbg = ~/obj/tess_dbg
+dwarf = ~/obj/dwarf
+cv = ~/obj/codeview
+elf = ~/obj/elf
+macho = ~/obj/macho
+coff = ~/obj/coff
+abi_w64 = ~/arch/x86_64/abi_win64
+x86_emit = ~/arch/x86_64/emit
+a64_emit = ~/arch/aarch64/emit

@@ -2,20 +2,1169 @@
 ;;; Performs Braun-Hack register allocation, two-pass branch patching, PIC-safe jump tables,
 ;;; DWARF `.eh_frame` CFI emission, and on-demand A64 disassembly.
 
-a64 = /mica/aarch64/mod
-tgt = ~/target
-ids = ~/ir/ids
-op = ~/ir/op
-m = ~/ir/module
-ver = ~/ir/verify
-cfg = ~/opt/cfg
-pipe = ~/opt/pipeline
-vr = ~/regalloc/vreg
-ra = ~/regalloc/braun_hack
-sec = ~/obj/section
-cf_mod = ~/obj/compiled_func
-eh = ~/obj/eh_frame
-abi = ~/arch/aarch64/abi
+;;; Populates symbols and static data sections of `mod` into `obj` for `aarch64`.
+public prepareIntoObj = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    obj: ptr $Ro (sec/ObjFile R)
+    sym_to_obj: ptr $Rso (/mem/ArrayList R U32)
+    out_text_idx: ptr $Rt U32
+    out_rodata_idx: ptr $Rro U32
+-> () with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rso
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    text_idx = obj.getOrCreateSection ".text" .text 16
+    rodata_idx = obj.getOrCreateSection ".rodata" .rodata 16
+    out_text_idx.* <- text_idx
+    out_rodata_idx.* <- rodata_idx
+    is_pic = tgt/isPic mod.target
+    is_darwin = mod.target.os == .macos
+
+    nsyms = mod.symbols.len ()
+    sym_to_obj.ensureCapacity nsyms
+    has_tls = local false
+    syi = local USize 0
+
+    while syi < nsyms.
+        sym = mod.symbols[syi]
+
+        when sym.is_tls. has_tls <- true
+
+        oid = obj.getOrAddSym (mod.getStr sym.name) sym.kind sym.linkage sym.is_tls
+        sym_to_obj.append oid
+        syi <- syi + 1
+
+    tlv_bootstrap_sym = local U32 0xFFFFFFFF
+
+    when is_darwin and has_tls.
+        tlv_bootstrap_sym <- obj.getOrAddSym "_tlv_bootstrap" .func .import false
+
+    ;; Emit static data sections.
+    ds = mod.data.slice ()
+    di = local USize 0
+
+    while di < ds.len.
+        d = ds[di]
+        d_rels = mod.dataRelocs (ids/DataId.fromUSize di)
+        has_abs_reloc = local false
+
+        when d.kind == .rodata and is_pic and mod.target.os != .windows and d_rels.len > 0.
+            dri = local USize 0
+
+            while dri < d_rels.len.
+                when d_rels[dri].kind == .abs64.
+                    has_abs_reloc <- true
+
+                    break
+
+                dri <- dri + 1
+
+        sec_idx : U32 = match d.kind.
+            .rodata => if has_abs_reloc. obj.getOrCreateSection ".data.rel.ro" .data d.align else rodata_idx
+            .data => obj.getOrCreateSection ".data" .data d.align
+            .bss => obj.getOrCreateSection ".bss" .bss d.align
+            .tdata => obj.getOrCreateSection ".tdata" .tdata d.align
+            .tbss => obj.getOrCreateSection ".tbss" .tbss d.align
+            .init_array => obj.getOrCreateSection ".init_array" .init_array 8
+
+            .custom => if d.section_name.isValid ().
+                obj.getOrCreateSection (mod.getStr d.section_name) .custom_ro d.align
+            else
+                rodata_idx
+
+        oid = sym_to_obj[d.sym.toUSize ()]
+
+        if is_darwin and (d.kind == .tdata or d.kind == .tbss).
+            sp_init = obj.getSectionPtr sec_idx
+            init_off = sp_init.alignTo d.align 0
+
+            init_sz = if d.kind == .tbss. d.zero_len else U64 (mod.dataBytes (ids/DataId.fromUSize di)).len
+
+            if d.kind == .tbss.
+                sp_init.zero_len <- sp_init.zero_len + d.zero_len
+            else
+                sp_init.bytes.appendSlice (mod.dataBytes (ids/DataId.fromUSize di))
+
+            inm = local (/mem/ArrayList R U8).empty
+            inm.appendSlice (mod.symName d.sym)
+            inm.appendSlice "$tlv$init"
+            init_oid = obj.getOrAddSym (inm.slice ()) .data .internal false
+            inm.deinit ()
+            obj.defineSym init_oid sec_idx init_off init_sz
+            tlv_sec = obj.getOrCreateSection "__thread_vars" .tlv_vars 8
+            sp_tlv = obj.getSectionPtr tlv_sec
+            tlv_off = sp_tlv.alignTo 8 0
+            z24 = local [U8 0] ** 24
+            sp_tlv.bytes.appendSlice (@z24)[0 ..< 24]
+            sp_tlv.relocs.append sec/ObjReloc{ .offset = tlv_off, .sym_idx = tlv_bootstrap_sym, .addend = 0, .kind = .abs64 }
+            sp_tlv.relocs.append sec/ObjReloc{ .offset = tlv_off + 16, .sym_idx = init_oid, .addend = 0, .kind = .abs64 }
+            obj.defineSym oid tlv_sec tlv_off 24
+        else
+            sp = obj.getSectionPtr sec_idx
+            off = sp.alignTo d.align 0
+
+            if d.kind == .bss or d.kind == .tbss.
+                sp.zero_len <- sp.zero_len + d.zero_len
+                obj.defineSym oid sec_idx off d.zero_len
+            else
+                bs = mod.dataBytes (ids/DataId.fromUSize di)
+                sp.bytes.appendSlice bs
+                obj.defineSym oid sec_idx off (U64 bs.len)
+                rels = mod.dataRelocs (ids/DataId.fromUSize di)
+                ri = local USize 0
+
+                while ri < rels.len.
+                    r = rels[ri]
+
+                    sp.relocs.append sec/ObjReloc{
+                        .offset = off + U64 r.offset
+                        .sym_idx = sym_to_obj[r.target.toUSize ()]
+                        .addend = r.addend
+                        .kind = if r.kind == .abs64. .abs64 else .pc32
+                    }
+
+                    ri <- ri + 1
+
+        di <- di + 1
+
+;;; Prepares shared object file sections, symbols, and static data for staged `aarch64` compilation.
+public prepareObj = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+-> cf_mod/PreparedObj R with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    prep = local (cf_mod/PreparedObj R).init mod.target
+    unwind defer prep.deinit ()
+
+    prepareIntoObj R mod @prep.obj @prep.sym_to_obj @prep.text_idx @prep.rodata_idx
+    prep
+
+;;; Compiles one `aarch64` SSA function independently into a self-contained `CompiledFunc R`,
+;;; allocating temporary analysis/regalloc/emission scratch in `Rs`.
+public compileFuncWithPipeline = fun
+    R: Region
+    Rs: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    sym_to_obj: ptr $Rsym slice U32
+    fid: ids/FuncId
+    verify_ir: Bool
+    opt_level: pipe/OptLevel
+    debug_info: tgt/DebugInfoLevel
+-> cf_mod/CompiledFunc R with [
+    /mem/Read Rmod
+    /mem/Read Rsym
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Rs
+    /mem/Alloc Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (cf_mod/CompiledFunc R).empty
+    unwind defer out.deinit ()
+
+    is_pic = tgt/isPic mod.target
+    is_darwin = mod.target.os == .macos
+    bank_cfg = local abi/aarch64RegBankConfig ()
+
+    when is_darwin. bank_cfg.tls_is_call <- true
+
+    f = mod.getFuncPtr fid
+
+    ;; Naked functions emit raw assembled `.inline_asm` blocks directly with zero prologue/epilogue.
+    when f.is_naked.
+        local_text = local (sec/ObjSection Rs).empty
+        defer local_text.deinit ()
+
+        when f.entry.isValid () and f.entry.toUSize () < f.blockCount ().
+            cur_i = local f.blocks[f.entry.toUSize ()].first
+
+            while cur_i.isValid ().
+                ix = f.getInst cur_i
+
+                when ix.op == .inline_asm.
+                    desc = f.inline_asms[USize ix.aux_u32]
+                    tmpl = f.asmBytes desc.template_start desc.template_len
+                    emitAssembledBlockA64 Rs @local_text sym_to_obj f ix.aux_u32 tmpl
+
+                cur_i <- ix.next
+
+        out.func_idx <- fid.raw ()
+        out.func_sym_idx <- sym_to_obj[f.sym.toUSize ()]
+        out.code_size <- /instr/castWrap U32 (local_text.bytes.len ())
+        out.text_bytes.appendSlice (local_text.bytes.slice ())
+        out.text_relocs.appendSlice (local_text.relocs.slice ())
+
+        out.cfi <- eh/FuncCfi{
+            .func_sym_idx = out.func_sym_idx
+            .func_size = out.code_size
+            .push_fp_end = 0
+            .set_fp_end = 0
+            .save_end_off = 0
+        }
+
+        return out
+
+    when verify_ir.
+        nb = f.blockCount ()
+
+        when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb or f.blocks[f.entry.toUSize ()].dead.
+            out.verify_res <- ver/verifyFunc Rs mod fid
+
+            return out
+
+    cinfo = local cfg/analyzeWithOpts Rs f cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
+    defer cinfo.deinit ()
+
+    when verify_ir.
+        vr_res = ver/verifyFuncWithCfg Rs mod fid @cinfo
+
+        unless ver/isOk vr_res.
+            out.verify_res <- vr_res
+
+            return out
+
+    when opt_level != .none.
+        pipe/optimizeFuncWithCfg Rs f @cinfo opt_level (debug_info == .full and opt_level != .full)
+
+    alloc = local ra/allocateWithCfg Rs f bank_cfg @cinfo
+    defer alloc.deinit ()
+
+    ectx = local (EmitCtx Rs){
+        .is_pic = is_pic
+        .is_darwin = is_darwin
+        .func_sym_idx = sym_to_obj[f.sym.toUSize ()]
+    }
+    defer ectx.deinit ()
+
+    ;; Compute stack frame layout below `x29` (FP).
+    cur_depth = local I32 0
+    ectx.callee_gpr_base <- 8
+    ci = local USize 0
+
+    while ci < 10.
+        r = abi/calleeGpr ci
+
+        when alloc.used_callee_gpr_mask band (U64 1 bshl U64 r) != 0.
+            ectx.saved_gprs[USize ectx.saved_gpr_count] <- r
+            ectx.saved_gpr_count <- ectx.saved_gpr_count + 1
+            cur_depth <- cur_depth + 8
+
+        ci <- ci + 1
+
+    ectx.callee_fpr_base <- cur_depth + 8
+    cfi_i = local USize 0
+
+    while cfi_i < 8.
+        r = abi/calleeFpr cfi_i
+
+        when alloc.used_callee_fpr_mask band (U64 1 bshl U64 r) != 0.
+            ectx.saved_fprs[USize ectx.saved_fpr_count] <- r
+            ectx.saved_fpr_count <- ectx.saved_fpr_count + 1
+            cur_depth <- cur_depth + 8
+
+        cfi_i <- cfi_i + 1
+
+    ;; Reserve 5 internal temp-save slots (40 bytes) for LL/SC, rem, memcpy, call_indirect, ret_ptr.
+    ectx.tmp_save_base <- cur_depth + 8
+    cur_depth <- cur_depth + 40
+
+    ;; Reserve `x8` sret save slot when returning a >16B aggregate.
+    fn_ret_cls = if f.abi_ret.kind == .by_val. abi/classifyAgg mod (ids/AggId.fromRaw f.abi_ret.agg_id) else abi/AapcsAggInfo{}
+
+    fn_has_sret = f.abi_ret.kind == .by_val and fn_ret_cls.cls == .indirect_x8
+
+    when fn_has_sret.
+        cur_depth <- cur_depth + 8
+        ectx.sret_fp_off <- cur_depth
+
+    ;; Reserve callee-side local copy slots for register-passed `.by_val` aggregate parameters.
+    eparams = f.blockParams f.entry
+    abi_ps = f.abi_params.slice ()
+    ectx.param_agg_fp_off.ensureCapacity eparams.len
+    pi_sz = local USize 0
+
+    while pi_sz < eparams.len.
+        if pi_sz < abi_ps.len and abi_ps[pi_sz].kind == .by_val.
+            aid = ids/AggId.fromRaw abi_ps[pi_sz].agg_id
+            al = mod.aggs[aid.toUSize ()]
+            acls = abi/classifyAgg mod aid
+
+            if acls.cls != .indirect_x8 and al.size > 0.
+                al_a = /instr/castWrap I32 (if al.align < 8. U32 8 else al.align)
+                al_s = /instr/castWrap I32 (if al.size < 8. U32 8 else al.size)
+                cur_depth <- cur_depth + al_s
+                rem_a = cur_depth % al_a
+
+                when rem_a != 0. cur_depth <- cur_depth + (al_a - rem_a)
+
+                ectx.param_agg_fp_off.append cur_depth
+            else
+                ectx.param_agg_fp_off.append 0
+        else
+            ectx.param_agg_fp_off.append 0
+
+        pi_sz <- pi_sz + 1
+
+    ;; Regalloc spill slots.
+    ectx.spill_base <- cur_depth + 8
+    cur_depth <- cur_depth + /instr/castWrap I32 (alloc.num_spill_slots * 8)
+
+    ;; Scan reachable blocks for outgoing call frame requirements.
+    max_out_stk = local I32 0
+    max_stage_slots = local U32 0
+    max_agg_copy = local I32 0
+    rpo = cinfo.rpo_order.slice ()
+    ri_s = local USize 0
+
+    while ri_s < rpo.len.
+        cur_i = local f.blocks[rpo[ri_s].toUSize ()].first
+
+        while cur_i.isValid ().
+            ix = f.getInst cur_i
+
+            when ix.op == .call or ix.op == .call_indirect.
+                cargs = f.instArgs ix
+                has_sig = ix.aux_u64 != 0
+
+                sig_id = if has_sig. /instr/castWrap U32 (ix.aux_u64 - 1) else U32 0
+                sig_ps = if has_sig. mod.callSigParams sig_id else /mem/emptySlice Rm tgt/AbiParam
+                fixed_p : U32 = if has_sig. mod.call_sigs[USize sig_id].fixed_params else 0xFFFFFFFF
+
+                cg = local USize 0
+                cf = local USize 0
+                cs = local I32 0
+                st = local U32 0
+                cp = local I32 0
+                cai = local USize 0
+
+                while cai < cargs.len.
+                    if has_sig and cai < sig_ps.len and sig_ps[cai].kind == .by_val.
+                        aid = ids/AggId.fromRaw sig_ps[cai].agg_id
+                        al = mod.aggs[aid.toUSize ()]
+                        acls = abi/classifyAgg mod aid
+
+                        match acls.cls.
+                            .hfa_f32 | .hfa_f64 => do
+                                if cf + USize acls.reg_count <= 8.
+                                    cf <- cf + USize acls.reg_count
+                                    st <- st + U32 acls.reg_count
+                                else
+                                    cf <- 8
+                                    cs <- cs + /instr/castWrap I32 ((al.size + 7) / 8)
+
+                            .gpr_direct => do
+                                if cg + USize acls.reg_count <= 8.
+                                    cg <- cg + USize acls.reg_count
+                                    st <- st + U32 acls.reg_count
+                                else
+                                    cg <- 8
+                                    cs <- cs + /instr/castWrap I32 ((al.size + 7) / 8)
+
+                            .indirect_x8 => do
+                                al_sz = /instr/castWrap I32 (if al.size == 0. U32 8 else al.size)
+                                rem_c = al_sz % 16
+                                cp <- cp + al_sz + (if rem_c != 0. 16 - rem_c else I32 0)
+                                if cg < 8.
+                                    cg <- cg + 1
+                                    st <- st + 1
+                                else
+                                    cs <- cs + 1
+
+                            .empty => ()
+                    else if vr/regClassForType (f.valueType cargs[cai]) == .fpr.
+                        is_dv = is_darwin and has_sig and cai >= USize fixed_p
+
+                        if not is_dv and cf < 8. cf <- cf + 1 else cs <- cs + 1
+                    else
+                        is_dv = is_darwin and has_sig and cai >= USize fixed_p
+
+                        if not is_dv and cg < 8. cg <- cg + 1 else cs <- cs + 1
+
+                    cai <- cai + 1
+
+                when cs * 8 > max_out_stk. max_out_stk <- cs * 8
+                when st > max_stage_slots. max_stage_slots <- st
+                when cp > max_agg_copy. max_agg_copy <- cp
+
+            cur_i <- ix.next
+
+        ri_s <- ri_s + 1
+
+    ;; User stack slots: skip dead slots and color non-escaping slots by CFG liveness.
+    vr/layoutStackSlots Rs mod f @cinfo @cur_depth @ectx.slot_fp_off
+
+    when max_stage_slots > 0.
+        ectx.agg_stage_base <- cur_depth + 8
+        cur_depth <- cur_depth + /instr/castWrap I32 (max_stage_slots * 8)
+
+    when max_agg_copy > 0.
+        rem_ac = cur_depth % 16
+
+        when rem_ac != 0. cur_depth <- cur_depth + (16 - rem_ac)
+
+        ectx.agg_copy_base <- cur_depth
+        cur_depth <- cur_depth + max_agg_copy
+
+    cur_depth <- cur_depth + max_out_stk
+
+    rem16 = cur_depth % 16
+
+    when rem16 != 0. cur_depth <- cur_depth + (16 - rem16)
+
+    ectx.frame_size <- cur_depth
+
+    local_text = local (sec/ObjSection Rs).empty
+    defer local_text.deinit ()
+
+    ectx.func_start_off <- 0
+    ectx.debug_info <- debug_info
+
+    ;; Prologue: `stp x29, x30, [sp, #-16]! ; mov x29, sp ; sub sp, sp, #frame_size`.
+    emitA64 @local_text a64/Instruction{ .op = .stp, .rd = .x29, .rm = .x30, .rn = .sp, .imm = -16, .addr_mode = .pre }
+    emitA64 @local_text (a64/Instruction.movReg .x29 .sp)
+    fp_end = /instr/castWrap U32 (local_text.bytes.len ())
+
+    when ectx.frame_size > 0.
+        if ectx.frame_size <= 4095.
+            emitA64 @local_text a64/Instruction{ .op = .sub_imm, .rd = .sp, .rn = .sp, .imm = I64 ectx.frame_size }
+        else
+            loadImm64 @local_text abi/scratch_gpr0 (U64 (/instr/castWrap U32 ectx.frame_size))
+            emitA64 @local_text a64/Instruction{ .op = .sub_ext, .rd = .sp, .rn = .sp, .rm = abi/xReg abi/scratch_gpr0, .extend = .uxtx }
+
+    cfi = local eh/FuncCfi{
+        .func_sym_idx = ectx.func_sym_idx
+        .set_fp_end = fp_end
+        .saved_regs_count = 2
+    }
+
+    cfi.saved_dwarf_reg[0] <- 29
+    cfi.saved_cfa_off[0] <- 16
+    cfi.saved_dwarf_reg[1] <- 30
+    cfi.saved_cfa_off[1] <- 8
+
+    gi = local USize 0
+
+    while gi < USize ectx.saved_gpr_count.
+        off = -(I64 ectx.callee_gpr_base + /instr/castWrap I64 gi * 8)
+        emitStoreToBaseOff @local_text ectx.saved_gprs[gi] .i64 .x29 off
+
+        when cfi.saved_regs_count < 16.
+            k = USize cfi.saved_regs_count
+            cfi.saved_dwarf_reg[k] <- ectx.saved_gprs[gi]
+            cfi.saved_cfa_off[k] <- /instr/castWrap U32 (16 + ectx.callee_gpr_base + /instr/castWrap I32 gi * 8)
+            cfi.saved_regs_count <- cfi.saved_regs_count + 1
+
+        gi <- gi + 1
+
+    fi2 = local USize 0
+
+    while fi2 < USize ectx.saved_fpr_count.
+        off = -(I64 ectx.callee_fpr_base + /instr/castWrap I64 fi2 * 8)
+        emitStoreToBaseOff @local_text ectx.saved_fprs[fi2] .f64 .x29 off
+        fi2 <- fi2 + 1
+
+    ectx.prolog_end <- /instr/castWrap U32 (local_text.bytes.len ())
+
+    ;; Save `x8` indirect result pointer before moving incoming arguments.
+    when fn_has_sret.
+        emitStoreToBaseOff @local_text 8 .i64 .x29 (-(I64 ectx.sret_fp_off))
+
+    ;; Move incoming AAPCS64 parameters (`x0..x7`, `v0..v7`, `[x29 + 16 + k*8]`) in 3 no-clobber phases.
+    in_moves = local (/mem/ArrayList Rs vr/ParallelMove).empty
+    defer in_moves.deinit ()
+
+    in_def = local (/mem/ArrayList Rs A64IncomingDef).empty
+    defer in_def.deinit ()
+
+    eg = local U8 0
+    ef = local U8 0
+    es = local I64 0
+    epi = local USize 0
+
+    while epi < eparams.len.
+        pv = eparams[epi]
+        pty = f.valueType pv
+        dst_loc = alloc.locOf pv
+        is_byval = epi < abi_ps.len and abi_ps[epi].kind == .by_val
+
+        if is_byval.
+            aid = ids/AggId.fromRaw abi_ps[epi].agg_id
+            al = mod.aggs[aid.toUSize ()]
+            acls = abi/classifyAgg mod aid
+
+            match acls.cls.
+                .hfa_f32 | .hfa_f64 => do
+                    fty : tgt/Type = if acls.cls == .hfa_f32. .f32 else .f64
+                    step : I64 = if fty == .f32. 4 else 8
+                    if ef + acls.reg_count <= 8.
+                        off = -(I64 ectx.param_agg_fp_off[epi])
+                        k = local U8 0
+
+                        while k < acls.reg_count.
+                            emitStoreToBaseOff @local_text (ef + k) fty .x29 (off + I64 k * step)
+                            k <- k + 1
+
+                        ef <- ef + acls.reg_count
+                        in_def.append A64IncomingDef{ .kind = 2, .val = pv, .ty = .ptr, .fp_off = off }
+                    else
+                        ef <- 8
+                        in_def.append A64IncomingDef{ .kind = 2, .val = pv, .ty = .ptr, .fp_off = 16 + es * 8 }
+                        es <- es + I64 ((al.size + 7) / 8)
+
+                .gpr_direct => do
+                    if eg + acls.reg_count <= 8.
+                        off = -(I64 ectx.param_agg_fp_off[epi])
+                        k = local U8 0
+
+                        while k < acls.reg_count.
+                            rem_b = al.size - U32 k * 8
+
+                            cn = if rem_b > 8. U32 8 else rem_b
+
+                            emitStoreChunkA64 @local_text .x29 (off + I64 k * 8) cn (eg + k)
+                            k <- k + 1
+
+                        eg <- eg + acls.reg_count
+                        in_def.append A64IncomingDef{ .kind = 2, .val = pv, .ty = .ptr, .fp_off = off }
+                    else
+                        eg <- 8
+                        in_def.append A64IncomingDef{ .kind = 2, .val = pv, .ty = .ptr, .fp_off = 16 + es * 8 }
+                        es <- es + I64 ((al.size + 7) / 8)
+
+                .indirect_x8 => do
+                    if eg < 8.
+                        in_moves.append vr/ParallelMove{ .ty = .ptr, .src = vr/locReg .gpr eg, .dst = dst_loc }
+                        eg <- eg + 1
+                    else
+                        in_def.append A64IncomingDef{ .kind = 0, .val = pv, .ty = .ptr, .fp_off = 16 + es * 8 }
+                        es <- es + 1
+
+                .empty => ()
+        else if vr/regClassForType pty == .fpr.
+            if ef < 8.
+                in_moves.append vr/ParallelMove{ .ty = pty, .src = vr/locReg .fpr ef, .dst = dst_loc }
+                ef <- ef + 1
+            else
+                in_def.append A64IncomingDef{ .kind = 1, .val = pv, .ty = pty, .fp_off = 16 + es * 8 }
+                es <- es + 1
+        else
+            if eg < 8.
+                in_moves.append vr/ParallelMove{ .ty = pty, .src = vr/locReg .gpr eg, .dst = dst_loc }
+                eg <- eg + 1
+            else
+                in_def.append A64IncomingDef{ .kind = 0, .val = pv, .ty = pty, .fp_off = 16 + es * 8 }
+                es <- es + 1
+
+        epi <- epi + 1
+
+    emitParallelMoves Rs @local_text @ectx (in_moves.slice ())
+    dfs = in_def.slice ()
+    dfi = local USize 0
+
+    while dfi < dfs.len.
+        d = dfs[dfi]
+
+        if d.kind == 0.
+            emitLoadFromBaseOff @local_text abi/scratch_gpr0 .i64 .x29 d.fp_off
+            storeGprFrom @local_text @ectx @alloc abi/scratch_gpr0 d.val
+        else if d.kind == 1.
+            emitLoadFromBaseOff @local_text abi/scratch_fpr0 d.ty .x29 d.fp_off
+            storeFprFrom @local_text @ectx @alloc abi/scratch_fpr0 d.val d.ty
+        else
+            emitAddBaseOff @local_text abi/scratch_gpr0 .x29 d.fp_off
+            storeGprFrom @local_text @ectx @alloc abi/scratch_gpr0 d.val
+
+        dfi <- dfi + 1
+
+    ;; Precompute fused compare-branches and all-folded `.iconst`/`.slot_addr` instructions so
+    ;; single-use comparisons and immediate/slot operands do not emit dead materialization code.
+    nb = f.blockCount ()
+    ni_tot = f.insts.len ()
+    nv_tot = f.valueCount ()
+    ectx.skip_inst.resizeFill ni_tot false
+    ectx.fused_br_cmp.resizeFill nb ids/InstId.invalid
+    val_uses_buf = local (/mem/ArrayList Rs U32).empty
+    defer val_uses_buf.deinit ()
+
+    folded_uses_buf = local (/mem/ArrayList Rs U32).empty
+    defer folded_uses_buf.deinit ()
+
+    val_uses_buf.resizeFill nv_tot 0
+    folded_uses_buf.resizeFill nv_tot 0
+    vu_sl = val_uses_buf.slice ()
+    fu_sl = folded_uses_buf.slice ()
+    skip_sl = ectx.skip_inst.slice ()
+    fused_sl = ectx.fused_br_cmp.slice ()
+
+    ri0 = local USize 0
+
+    while ri0 < rpo.len.
+        b_id0 = rpo[ri0]
+        ci0 = local f.blocks[b_id0.toUSize ()].first
+
+        while ci0.isValid ().
+            ix0 = f.getInst ci0
+
+            unless ix0.removed.
+                when
+                    ix0.a.isValid ()
+                    ix0.a.toUSize () < nv_tot
+                .
+                    vu_sl[ix0.a.toUSize ()] <- vu_sl[ix0.a.toUSize ()] + 1
+
+                when
+                    ix0.b.isValid ()
+                    ix0.b.toUSize () < nv_tot
+                .
+                    vu_sl[ix0.b.toUSize ()] <- vu_sl[ix0.b.toUSize ()] + 1
+
+                when
+                    ix0.c.isValid ()
+                    ix0.c.toUSize () < nv_tot
+                .
+                    vu_sl[ix0.c.toUSize ()] <- vu_sl[ix0.c.toUSize ()] + 1
+
+                iargs = f.instArgs ix0
+                ai0 = local USize 0
+
+                while ai0 < iargs.len.
+                    av = iargs[ai0]
+
+                    when
+                        av.isValid ()
+                        av.toUSize () < nv_tot
+                    .
+                        vu_sl[av.toUSize ()] <- vu_sl[av.toUSize ()] + 1
+
+                    ai0 <- ai0 + 1
+
+            ci0 <- ix0.next
+
+        ri0 <- ri0 + 1
+
+    ri1 = local USize 0
+
+    while ri1 < rpo.len.
+        b_id1 = rpo[ri1]
+        prev_nd = local ids/InstId.invalid
+        ci1 = local f.blocks[b_id1.toUSize ()].first
+
+        while ci1.isValid ().
+            ix1 = f.getInst ci1
+
+            unless ix1.removed or op/isDebugMetaOp ix1.op.
+                match ix1.op.
+                    .add => do
+                        if tryImm12U f ix1.b is val _.
+                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
+                        else when tryImm12U f ix1.a is val _.
+                            fu_sl[ix1.a.toUSize ()] <- fu_sl[ix1.a.toUSize ()] + 1
+
+                    .sub => do
+                        when tryImm12U f ix1.b is val _.
+                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
+
+                    .shl | .lshr | .ashr => do
+                        when
+                            ix1.ty == .i32 or ix1.ty == .i64 or ix1.ty == .ptr
+                            tryConstI64 f ix1.b is val _
+                        .
+                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
+
+                    .icmp => do
+                        op_ty = f.valueType ix1.a
+                        if tryIcmpImm12 f ix1.b op_ty is val _.
+                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
+                        else when tryIcmpImm12 f ix1.a op_ty is val _.
+                            fu_sl[ix1.a.toUSize ()] <- fu_sl[ix1.a.toUSize ()] + 1
+
+                    .load | .store => do
+                        off1 = /refl/bitCast I64 ix1.aux_u64
+                        when tryFoldSlotFpOff @ectx f ix1.a off1 is val _.
+                            fu_sl[ix1.a.toUSize ()] <- fu_sl[ix1.a.toUSize ()] + 1
+
+                    .memcpy => do
+                        when tryConstI64 f ix1.c is val clen, clen >= 0, clen <= 128.
+                            fu_sl[ix1.c.toUSize ()] <- fu_sl[ix1.c.toUSize ()] + 1
+
+                    .br_if => when prev_nd.isValid ().
+                        pix = f.getInst prev_nd
+
+                        when pix.op == .icmp and pix.res0 == ix1.a and vu_sl[ix1.a.toUSize ()] == 1.
+                            skip_sl[prev_nd.toUSize ()] <- true
+                            fused_sl[b_id1.toUSize ()] <- prev_nd
+
+                    _ => ()
+
+                prev_nd <- ci1
+
+            ci1 <- ix1.next
+
+        ri1 <- ri1 + 1
+
+    ii_sk = local USize 0
+
+    while ii_sk < ni_tot.
+        ix_s = f.getInst (ids/InstId.fromUSize ii_sk)
+
+        when
+            not ix_s.removed
+            ix_s.op == .iconst or ix_s.op == .slot_addr
+            ix_s.res0.isValid ()
+        .
+            rv_u = ix_s.res0.toUSize ()
+
+            when rv_u < nv_tot and vu_sl[rv_u] > 0 and fu_sl[rv_u] == vu_sl[rv_u].
+                skip_sl[ii_sk] <- true
+
+        ii_sk <- ii_sk + 1
+
+    ;; Emit basic blocks in RPO order.
+    ectx.block_off.ensureCapacity nb
+    b0 = local USize 0
+
+    while b0 < nb.
+        ectx.block_off.append 0
+        b0 <- b0 + 1
+
+    ri = local USize 0
+
+    while ri < rpo.len.
+        bid = rpo[ri]
+
+        next_blk : opt ids/BlockId = if ri + 1 < rpo.len. rpo[ri + 1] else null
+
+        (ectx.block_off.slice ())[bid.toUSize ()] <- local_text.bytes.len ()
+        cur_i = local f.blocks[bid.toUSize ()].first
+
+        while cur_i.isValid ().
+            ix = f.getInst cur_i
+
+            when ectx.skip_inst[cur_i.toUSize ()].
+                cur_i <- ix.next
+
+                continue
+
+            when ectx.debug_info != .none and not op/isDebugMetaOp ix.op and op/hasSourceLoc ix.loc.
+                when ix.loc.file_id != ectx.last_loc_file or ix.loc.line != ectx.last_loc_line or ix.loc.col != ectx.last_loc_col.
+                    pc_off = /instr/castWrap U32 (local_text.bytes.len () - ectx.func_start_off)
+                    n_pl = ectx.pc_locs.len ()
+
+                    if n_pl > 0 and ectx.pc_locs[n_pl - 1].pc_off == pc_off.
+                        (ectx.pc_locs.slice ())[n_pl - 1].loc <- ix.loc
+                    else
+                        ectx.pc_locs.append cf_mod/PcLoc{ .pc_off = pc_off, .loc = ix.loc }
+
+                    ectx.last_loc_file <- ix.loc.file_id
+                    ectx.last_loc_line <- ix.loc.line
+                    ectx.last_loc_col <- ix.loc.col
+
+            oc = U8 ix.op
+
+            if oc <= 28.
+                emitIntBitInst @local_text @ectx @alloc f ix
+            else if oc <= 55.
+                emitFloatConvInst @local_text @ectx @alloc f ix
+            else if oc >= 82.
+                emitSimdInst @local_text @ectx @alloc f ix
+            else if oc <= 67 or oc >= 79.
+                emitMemAtomicInst @local_text @ectx sym_to_obj @alloc mod f ix
+            else
+                emitCtrlMetaInst Rs @local_text @ectx sym_to_obj @alloc mod f bid next_blk ix
+
+            when
+                ectx.debug_info == .full
+                not op/isDebugMetaOp ix.op
+                ectx.var_locs.len () > 0
+            .
+                clob_off = /instr/castWrap U32 (local_text.bytes.len () - ectx.func_start_off)
+                vls_c = ectx.var_locs.slice ()
+
+                if ix.op == .call or ix.op == .call_indirect.
+                    vci = local USize 0
+
+                    while vci < vls_c.len.
+                        when
+                            vls_c[vci].end_off == 0xFFFFFFFF
+                            not vls_c[vci].is_slot
+                            vls_c[vci].loc.kind == .reg
+                        .
+                            r_id = vls_c[vci].loc.reg
+                            r_cls = vls_c[vci].loc.cls
+                            is_saved = local false
+
+                            if r_cls == .gpr.
+                                sci_c = local USize 0
+
+                                while sci_c < USize ectx.saved_gpr_count.
+                                    when ectx.saved_gprs[sci_c] == r_id. is_saved <- true; break
+
+                                    sci_c <- sci_c + 1
+                            else
+                                sfi_c = local USize 0
+
+                                while sfi_c < USize ectx.saved_fpr_count.
+                                    when ectx.saved_fprs[sfi_c] == r_id. is_saved <- true; break
+
+                                    sfi_c <- sfi_c + 1
+
+                            unless is_saved.
+                                vls_c[vci].end_off <- clob_off
+
+                        vci <- vci + 1
+                else when ix.res0.isValid ().
+                    rloc = alloc.locOf ix.res0
+
+                    when rloc.kind == .reg.
+                        vci = local USize 0
+
+                        while vci < vls_c.len.
+                            when
+                                vls_c[vci].end_off == 0xFFFFFFFF
+                                not vls_c[vci].is_slot
+                                vls_c[vci].loc.kind == .reg
+                                vls_c[vci].loc.cls == rloc.cls
+                                vls_c[vci].loc.reg == rloc.reg
+                            .
+                                vls_c[vci].end_off <- clob_off
+
+                            vci <- vci + 1
+
+            cur_i <- ix.next
+
+        ri <- ri + 1
+
+    ;; Pass 2: patch all intra-function branch displacements (`b`, `b.cond`, `cbz`, `cbnz`).
+    fxs = ectx.fixups.slice ()
+    fxi = local USize 0
+
+    while fxi < fxs.len.
+        fx = fxs[fxi]
+        tgt_off = ectx.block_off[fx.target_blk.toUSize ()]
+        disp = /instr/castWrap I64 tgt_off - /instr/castWrap I64 fx.word_off
+
+        patched_ix = match fx.kind.
+            .b26 => a64/Instruction{ .op = .b, .imm = disp }
+            .b19_cond => a64/Instruction{ .op = .b_cond, .cond = fx.cond, .imm = disp }
+            .cbz_19 => a64/Instruction{ .op = .cbz, .rd = fx.reg, .imm = disp }
+            .cbnz_19 => a64/Instruction{ .op = .cbnz, .rd = fx.reg, .imm = disp }
+
+        word = match a64/encode patched_ix.
+            .okay w => w
+            .error _ => /ctrl/fail 'A64Encode "failed to patch aarch64 branch offset"
+
+        sec/patchU32 (local_text.bytes.slice ()) fx.word_off word
+        fxi <- fxi + 1
+
+    ;; Pre-compute PIC jump-table `.rodata` relative offsets (`target_off - adr_off`, zero relocations).
+    jps = ectx.jt_patches.slice ()
+
+    when jps.len > 0.
+        out.jt_a64_bytes.ensureCapacity (jps.len * 4)
+        jpi = local USize 0
+
+        while jpi < jps.len.
+            jp = jps[jpi]
+            rel_off = /instr/castWrap I32 (/instr/castWrap I64 (ectx.block_off[jp.target_blk.toUSize ()]) - /instr/castWrap I64 jp.base_text_off)
+            sec/pushU32 @out.jt_a64_bytes (/refl/bitCast U32 rel_off)
+            jpi <- jpi + 1
+
+    fn_size = local_text.bytes.len ()
+    fn_size_u32 = /instr/castWrap U32 fn_size
+
+    when ectx.debug_info == .full.
+        vls_fin = ectx.var_locs.slice ()
+        vfi = local USize 0
+
+        while vfi < vls_fin.len.
+            when vls_fin[vfi].end_off == 0xFFFFFFFF.
+                vls_fin[vfi].end_off <- fn_size_u32
+
+            when vls_fin[vfi].start_off > vls_fin[vfi].end_off.
+                vls_fin[vfi].start_off <- vls_fin[vfi].end_off
+
+            vfi <- vfi + 1
+
+    cfi.func_size <- fn_size_u32
+    out.verify_res <- ver/VerifyResult{ .err = .ok }
+    out.func_idx <- fid.raw ()
+    out.func_sym_idx <- ectx.func_sym_idx
+
+    out.prolog_end <- if ectx.pc_locs.len () > 0 and ectx.pc_locs[0].pc_off > ectx.prolog_end.
+        ectx.pc_locs[0].pc_off else ectx.prolog_end
+
+    out.frame_size <- /instr/castWrap U32 ectx.frame_size
+    out.spill_base <- /instr/castWrap U32 ectx.spill_base
+    out.text_bytes.appendSlice (local_text.bytes.slice ())
+    out.text_relocs.appendSlice (local_text.relocs.slice ())
+    out.jt_tables.appendSlice (ectx.jt_tables.slice ())
+    out.jt_text_relocs.appendSlice (ectx.jt_text_relocs.slice ())
+    out.cfi <- cfi
+    out.debug_ranges.appendSlice (ectx.debug_ranges.slice ())
+
+    when ectx.debug_info != .none.
+        out.pc_locs.appendSlice (ectx.pc_locs.slice ())
+
+    when ectx.debug_info == .full.
+        out.var_locs.appendSlice (ectx.var_locs.slice ())
+        out.frame_notes.appendSlice (ectx.frame_notes.slice ())
+
+    out
+
+;;; Deterministically merges one `aarch64` `CompiledFunc` into `obj` in function-ID order.
+public mergeCompiledFunc = fun
+    R: Region
+    obj: ptr $Ro (sec/ObjFile R)
+    text_idx_ptr: ptr $Rt U32
+    text_chunk_ptr: ptr $Rc U32
+    rodata_idx: U32
+    cf: ptr $Rcf (cf_mod/CompiledFunc R)
+    cfis: ptr $Rcfi (/mem/ArrayList R eh/FuncCfi)
+    debug_out: ptr $Rd (/mem/ArrayList R vr/DebugRange)
+-> () with [
+    /mem/Read Rcf
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rc
+    /mem/ReadWrite Rcfi
+    /mem/ReadWrite Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    is_darwin = obj.target.os == .macos
+
+    ;; On ELF AArch64, split `.text` into <= 32 MiB chunk sections so `ld`/`lld` can
+    ;; insert ARM64 branch-island veneers between input sections when total code > 128 MiB.
+    when not is_darwin and (obj.getSectionPtr text_idx_ptr.*).bytes.len () >= 33_554_432.
+        text_chunk_ptr.* <- text_chunk_ptr.* + 1
+        cnm = local (/mem/ArrayList R U8).empty
+        defer cnm.deinit ()
+
+        cnm.appendSlice ".text."
+        cbuf = local [U8 0] ** 20
+        cnm.appendSlice (/str/formatUInt (@cbuf)[0 ..< 20] (U64 text_chunk_ptr.*) catch unreachable)
+        text_idx_ptr.* <- obj.getOrCreateSection (cnm.slice ()) .text 16
+
+    cur_text_idx = text_idx_ptr.*
+    text = obj.getSectionPtr cur_text_idx
+
+    ;; Align function entry to 16 bytes with AArch64 `nop` (`0xD503201F`).
+    while text.bytes.len () % 16 != 0.
+        emitA64 text (a64/Instruction.nop ())
+
+    fn_off = U64 (text.bytes.len ())
+    text.bytes.appendSlice (cf.text_bytes.slice ())
+
+    ;; Emit local switch jump tables into `.rodata` and resolve jump-table symbols in order.
+    jts = cf.jt_tables.slice ()
+    jt_syms = local (/mem/ArrayList R U32).empty
+    defer jt_syms.deinit ()
+
+    when jts.len > 0.
+        jt_syms.ensureCapacity jts.len
+        jt_bs = cf.jt_a64_bytes.slice ()
+        jt_nm = local (/mem/ArrayList R U8).empty
+        defer jt_nm.deinit ()
+
+        buf_n = local [U8 0] ** 20
+        jti = local USize 0
+
+        while jti < jts.len.
+            jt = jts[jti]
+            ro = obj.getSectionPtr rodata_idx
+            jt_off = ro.alignTo 4 0
+            jt_nm.clear ()
+            jt_nm.appendSlice (if is_darwin. "l_jt_" else ".Ljt_")
+            jt_nm.appendSlice (/str/formatUInt (@buf_n)[0 ..< 20] (U64 cf.func_sym_idx) catch unreachable)
+            jt_nm.append (U8 '_')
+            jt_nm.appendSlice (/str/formatUInt (@buf_n)[0 ..< 20] (U64 jt.jt_idx) catch unreachable)
+            jt_sym = obj.getOrAddSym (jt_nm.slice ()) .data .internal false
+            obj.defineSym jt_sym rodata_idx jt_off (U64 (jt.entries_len * 4))
+            jt_syms.append jt_sym
+            ro2 = obj.getSectionPtr rodata_idx
+            b_start = USize jt.entries_start * 4
+            b_end = b_start + USize jt.entries_len * 4
+            ro2.bytes.appendSlice jt_bs[b_start ..< b_end]
+            jti <- jti + 1
+
+    ;; Append function `.text` relocations shifted by `fn_off`, patching local jump-table targets.
+    text2 = obj.getSectionPtr cur_text_idx
+    base_reloc = text2.relocs.len ()
+    rels = cf.text_relocs.slice ()
+    ri = local USize 0
+
+    while ri < rels.len.
+        r = rels[ri]
+
+        text2.relocs.append sec/ObjReloc{
+            .offset = r.offset + fn_off
+            .sym_idx = r.sym_idx
+            .addend = r.addend
+            .kind = r.kind
+        }
+
+        ri <- ri + 1
+
+    jtrs = cf.jt_text_relocs.slice ()
+
+    when jtrs.len > 0.
+        out_rels = text2.relocs.slice ()
+        jtri = local USize 0
+
+        while jtri < jtrs.len.
+            tr = jtrs[jtri]
+            out_rels[base_reloc + USize tr.text_reloc_idx].sym_idx <- jt_syms[USize tr.jt_idx]
+            jtri <- jtri + 1
+
+    obj.defineSym cf.func_sym_idx cur_text_idx fn_off (U64 (cf.text_bytes.len ()))
+    cfis.append cf.cfi
+    debug_out.appendSlice (cf.debug_ranges.slice ())
+
+;;; Emits DWARF `.eh_frame` unwind metadata on non-Darwin `aarch64` targets.
+public finalizeUnwind = fun
+    obj: ptr $Ro (sec/ObjFile $R)
+    cfis: ptr $Rcfi slice eh/FuncCfi
+-> () with [
+    /mem/Read Rcfi
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless obj.target.os == .macos.
+        eh/emitEhFrame obj .aarch64 cfis
+
+;;; Emits all functions, static data, relocations, and unwind info in `mod` into `obj`,
+;;; optionally running per-function verification and optimization while reusing a single `CfgInfo`.
+public emitModuleWithPipeline = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    obj: ptr $Ro (sec/ObjFile R)
+    debug_out: ptr $Rd (/mem/ArrayList R vr/DebugRange)
+    verify_ir: Bool
+    opt_level: pipe/OptLevel
+-> ver/VerifyResult with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    text_idx = local U32 0
+    text_chunk_idx = local U32 0
+    rodata_idx = local U32 0
+    sym_to_obj = local (/mem/ArrayList R U32).empty
+    defer sym_to_obj.deinit ()
+
+    prepareIntoObj R mod obj @sym_to_obj @text_idx @rodata_idx
+
+    cfis = local (/mem/ArrayList R eh/FuncCfi).empty
+    defer cfis.deinit ()
+
+    sym_sl = sym_to_obj.slice ()
+    nf = mod.funcs.len ()
+    fi = local USize 0
+
+    while fi < nf.
+        fid = ids/FuncId.fromUSize fi
+        cf = local compileFuncWithPipeline R R mod sym_sl fid verify_ir opt_level .none
+        defer cf.deinit ()
+
+        unless ver/isOk cf.verify_res.
+            return cf.verify_res
+
+        mergeCompiledFunc R obj @text_idx @text_chunk_idx rodata_idx @cf @cfis debug_out
+        fi <- fi + 1
+
+    finalizeUnwind obj (cfis.slice ())
+    ver/VerifyResult{ .err = .ok }
+
+;;; Emits all functions, static data, relocations, and unwind info in `mod` into `obj`.
+public emitModule = fun
+    R: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    obj: ptr $Ro (sec/ObjFile R)
+    debug_out: ptr $Rd (/mem/ArrayList R vr/DebugRange)
+-> () with [
+    /mem/Read Rmod
+    /mem/ReadWrite Rm
+    /mem/Alloc Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    _ = emitModuleWithPipeline R mod obj debug_out false .none
+
+;;; Disassembles all functions in `.text` of `obj` into ARM UAL assembly using `/mica/aarch64`.
+public disassembleObj = fun
+    obj: ptr $Robj (sec/ObjFile $Rm)
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [
+    /mem/Read Robj
+    /mem/Read Rm
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    line_buf = local [U8 0] ** 128
+    hex_buf = local [U8 0] ** 20
+    sym_i = local USize 0
+
+    while sym_i < obj.syms.len ().
+        s = obj.syms[sym_i]
+
+        when
+            s.kind == .func
+            s.sec_idx != 0xFFFFFFFF
+            s.size > 0
+            obj.sections[USize s.sec_idx].kind == .text
+        .
+            text = (obj.getSectionPtr s.sec_idx).bytes.slice ()
+            out.appendSlice (obj.symName (/instr/castWrap U32 sym_i))
+            out.appendSlice ":\n"
+            base_off = /instr/castWrap USize s.offset
+            off = local base_off
+            end = /instr/castWrap USize (s.offset + s.size)
+
+            while off + 4 <= end and off + 4 <= text.len.
+                match a64/decodeBytes text[off ..< off + 4].
+                    .okay ix => do
+                        out.appendSlice "  "
+                        rel_pc = U64 (off - base_off)
+                        out.appendSlice (/str/formatUInt (@hex_buf)[0 ..< 20] rel_pc catch unreachable)
+                        out.appendSlice ": "
+                        opts = a64/FormatOptions{ .pc = rel_pc }
+                        n = a64/formatToSlice (@line_buf)[0 ..< 128] ix opts
+                        out.appendSlice (@line_buf)[0 ..< n]
+                        out.append (U8 '\n')
+
+                    .error _ => out.appendSlice "  <bad-word>\n"
+
+                off <- off + 4
+
+        sym_i <- sym_i + 1
 
 private FixupKind = enum [/attr/backing U8] {
     .b26 = 0
@@ -115,6 +1264,7 @@ private loadImm64 = fun
     h2 = (val_u64 bshr 32) band 0xFFFF
     h3 = (val_u64 bshr 48) band 0xFFFF
     emitA64 text a64/Instruction{ .op = .movz, .rd = rd, .imm = /instr/castWrap I64 h0, .imm2 = 0 }
+
     when h1 != 0. emitA64 text a64/Instruction{ .op = .movk, .rd = rd, .imm = /instr/castWrap I64 h1, .imm2 = 16 }
     when h2 != 0. emitA64 text a64/Instruction{ .op = .movk, .rd = rd, .imm = /instr/castWrap I64 h2, .imm2 = 32 }
     when h3 != 0. emitA64 text a64/Instruction{ .op = .movk, .rd = rd, .imm = /instr/castWrap I64 h3, .imm2 = 48 }
@@ -128,6 +1278,7 @@ private emitAddBaseOff = fun
     off: I64
 -> () with [/mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     rd = abi/xReg dst_idx
+
     if off == 0.
         when rd != base_reg.
             emitA64 text (a64/Instruction.movReg rd base_reg)
@@ -139,6 +1290,7 @@ private emitAddBaseOff = fun
         hi12 = (off bshr 12) band 0xFFF
         lo12 = off band 0xFFF
         emitA64 text a64/Instruction{ .op = .add_imm, .rd = rd, .rn = base_reg, .imm = hi12, .imm2 = 12 }
+
         when lo12 != 0.
             emitA64 text a64/Instruction{ .op = .add_imm, .rd = rd, .rn = rd, .imm = lo12 }
     else if off < 0 and -off <= 16777215.
@@ -146,6 +1298,7 @@ private emitAddBaseOff = fun
         hi12 = (mag bshr 12) band 0xFFF
         lo12 = mag band 0xFFF
         emitA64 text a64/Instruction{ .op = .sub_imm, .rd = rd, .rn = base_reg, .imm = hi12, .imm2 = 12 }
+
         when lo12 != 0.
             emitA64 text a64/Instruction{ .op = .sub_imm, .rd = rd, .rn = rd, .imm = lo12 }
     else if rd != base_reg.
@@ -166,6 +1319,7 @@ private emitLoadFromBaseOff = fun
     off: I64
 -> () with [/mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     is_fp = vr/regClassForType ty == .fpr
+
     if off >= -256 and off <= 255.
         if is_fp.
             emitA64 text a64/Instruction{ .op = .ldur_fp, .rd = abi/fpForType dst_idx ty, .rn = base_reg, .imm = off, .addr_mode = .unscaled }
@@ -184,7 +1338,9 @@ private emitLoadFromBaseOff = fun
             abi/scratch_gpr0
         else
             abi/scratch_gpr1
+
         emitAddBaseOff text addr_reg base_reg off
+
         if is_fp.
             emitA64 text a64/Instruction{ .op = .ldr_fp, .rd = abi/fpForType dst_idx ty, .rn = abi/xReg addr_reg, .imm = 0, .addr_mode = .uoff }
         else
@@ -202,6 +1358,7 @@ private emitStoreToBaseOff = fun
     off: I64
 -> () with [/mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     is_fp = vr/regClassForType ty == .fpr
+
     if off >= -256 and off <= 255.
         if is_fp.
             emitA64 text a64/Instruction{ .op = .stur_fp, .rd = abi/fpForType src_idx ty, .rn = base_reg, .imm = off, .addr_mode = .unscaled }
@@ -221,7 +1378,9 @@ private emitStoreToBaseOff = fun
             abi/scratch_gpr0
         else
             abi/scratch_gpr1
+
         emitAddBaseOff text addr_reg base_reg off
+
         if is_fp.
             emitA64 text a64/Instruction{ .op = .str_fp, .rd = abi/fpForType src_idx ty, .rn = abi/xReg addr_reg, .imm = 0, .addr_mode = .uoff }
         else
@@ -236,6 +1395,7 @@ private spillFpOff = fun ectx: ptr $Re (EmitCtx $R), slot: U32 -> I64 with [/mem
 
 private spillFpOffForType = fun ectx: ptr $Re (EmitCtx $R), slot: U32, ty: tgt/Type -> I64 with [/mem/Read Re].
     adj : U32 = if ty == .v128. slot + 1 else slot
+
     -(I64 ectx.spill_base + I64 adj * 8)
 
 private tmpFpOff = fun ectx: ptr $Re (EmitCtx $R), idx: I32 -> I64 with [/mem/Read Re].
@@ -256,6 +1416,7 @@ private loadGprTo = fun
     /ctrl/Err
 ].
     loc = alloc.locOf v
+
     if loc.kind == .reg.
         when loc.reg != dst_idx.
             emitA64 text (a64/Instruction.movReg (abi/xReg dst_idx) (abi/xReg loc.reg))
@@ -277,6 +1438,7 @@ private storeGprFrom = fun
     /ctrl/Err
 ].
     loc = alloc.locOf v
+
     if loc.kind == .reg.
         when loc.reg != src_idx.
             emitA64 text (a64/Instruction.movReg (abi/xReg loc.reg) (abi/xReg src_idx))
@@ -299,12 +1461,16 @@ private storeOvfPair = fun
 ].
     loc0 = alloc.locOf res0
     need_save = loc0.kind == .spill and (spillFpOff ectx loc0.spill_slot < -256 or spillFpOff ectx loc0.spill_slot > 255)
+
     when need_save.
         ;; Storing `x16` to a deep spill slot uses `x17` for address materialization; preserve `res1`.
         emitStoreToBaseOff text abi/scratch_gpr1 .i64 .x29 (tmpFpOff ectx 0)
+
     storeGprFrom text ectx alloc abi/scratch_gpr0 res0
+
     when need_save.
         emitLoadFromBaseOff text abi/scratch_gpr1 .i64 .x29 (tmpFpOff ectx 0)
+
     storeGprFrom text ectx alloc abi/scratch_gpr1 res1
 
 private emitFprRegMove = fun
@@ -336,6 +1502,7 @@ private loadFprTo = fun
     /ctrl/Err
 ].
     loc = alloc.locOf v
+
     if loc.kind == .reg.
         when loc.reg != dst_idx.
             emitFprRegMove text dst_idx loc.reg ty
@@ -358,6 +1525,7 @@ private storeFprFrom = fun
     /ctrl/Err
 ].
     loc = alloc.locOf v
+
     if loc.kind == .reg.
         when loc.reg != src_idx.
             emitFprRegMove text loc.reg src_idx ty
@@ -370,6 +1538,7 @@ private emitMoveLoc = fun
     mv: vr/ParallelMove
 -> () with [/mem/Read Re, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     when vr/locEql mv.src mv.dst. return
+
     if mv.dst.cls == .fpr or mv.src.cls == .fpr.
         if mv.src.kind == .reg and mv.dst.kind == .reg.
             emitFprRegMove text mv.dst.reg mv.src.reg mv.ty
@@ -384,6 +1553,7 @@ private emitMoveLoc = fun
             emitLoadFromBaseOff text mv.dst.reg .i64 .x29 (spillFpOff ectx mv.src.spill_slot)
         else when mv.src.kind == .reg and mv.dst.kind == .spill.
             off = spillFpOff ectx mv.dst.spill_slot
+
             if mv.src.reg == abi/scratch_gpr1 and (off < -256 or off > 255).
                 ;; Spill-to-spill copy inside a broken cycle: `x16` may hold the cycle-break value
                 ;; while `x17` holds the value being stored, so preserve `x9` in `tmpFpOff 0`
@@ -409,11 +1579,14 @@ private emitParallelMoves = fun
     /ctrl/Err
 ].
     when moves.len == 0. return
+
     ordered = local (/mem/ArrayList R vr/ParallelMove).empty
     defer ordered.deinit ()
+
     vr/resolveParallelMoves R moves abi/scratch_gpr0 abi/scratch_gpr1 abi/scratch_fpr0 abi/scratch_fpr1 @ordered
     os = ordered.slice ()
     i = local USize 0
+
     while i < os.len.
         emitMoveLoc text ectx os[i]
         i <- i + 1
@@ -425,6 +1598,7 @@ private emitMaskNarrow = fun
 -> () with [/mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     when ty == .i8.
         emitA64 text a64/Instruction{ .op = .ubfm, .rd = abi/wReg reg_idx, .rn = abi/wReg reg_idx, .imm = 0, .imm2 = 7 }
+
     when ty == .i16.
         emitA64 text a64/Instruction{ .op = .ubfm, .rd = abi/wReg reg_idx, .rn = abi/wReg reg_idx, .imm = 0, .imm2 = 15 }
 
@@ -473,12 +1647,19 @@ private tryConstI64 = fun f: ptr $Rf (m/Function $Rm), v: ids/ValueId -> opt I64
     /mem/Read Rm
 ].
     unless v.isValid (). return null
+
     vi = v.toUSize ()
+
     when vi >= f.values.len (). return null
+
     vd = f.values[vi]
+
     when vd.kind != .inst_result. return null
+
     dix = f.getInst (ids/InstId.fromRaw vd.owner)
+
     when dix.removed or dix.op != .iconst. return null
+
     /refl/bitCast I64 dix.aux_u64
 
 private tryImm12U = fun f: ptr $Rf (m/Function $Rm), v: ids/ValueId -> opt I64 with [
@@ -487,6 +1668,7 @@ private tryImm12U = fun f: ptr $Rf (m/Function $Rm), v: ids/ValueId -> opt I64 w
 ].
     when tryConstI64 f v is val iv, iv >= 0, iv <= 4095.
         return iv
+
     null
 
 private tryIcmpImm12 = fun
@@ -499,6 +1681,7 @@ private tryIcmpImm12 = fun
             when iv >= 0 and iv <= 127. return iv
         else
             when iv >= 0 and iv <= 4095. return iv
+
     null
 
 private tryFoldSlotFpOff = fun
@@ -508,12 +1691,19 @@ private tryFoldSlotFpOff = fun
     extra_off: I64
 -> opt I64 with [/mem/Read Re, /mem/Read R, /mem/Read Rf, /mem/Read Rm].
     unless ptr_v.isValid (). return null
+
     vi = ptr_v.toUSize ()
+
     when vi >= f.values.len (). return null
+
     vd = f.values[vi]
+
     when vd.kind != .inst_result. return null
+
     dix = f.getInst (ids/InstId.fromRaw vd.owner)
+
     when dix.removed or dix.op != .slot_addr. return null
+
     I64 ectx.slot_fp_off[USize dix.aux_u32] + /refl/bitCast I64 dix.aux_u64 + extra_off
 
 private emitIcmpFlagsA64 = fun
@@ -539,6 +1729,7 @@ private emitIcmpFlagsA64 = fun
     imm_val = local (opt I64) null
     reg_v = local ix.a
     eff_cond = local cond
+
     if tryIcmpImm12 f ix.b op_ty is val iv.
         imm_val <- iv
     else when tryIcmpImm12 f ix.a op_ty is val iv.
@@ -548,21 +1739,26 @@ private emitIcmpFlagsA64 = fun
 
     when imm_val is val iv.
         loadGprTo text ectx alloc reg_v abi/scratch_gpr0
+
         when op_ty == .i8.
             if is_signed.
                 emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .imm = 0, .imm2 = 7 }
             else
                 emitMaskNarrow text abi/scratch_gpr0 .i8
+
         when op_ty == .i16.
             if is_signed.
                 emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .imm = 0, .imm2 = 15 }
             else
                 emitMaskNarrow text abi/scratch_gpr0 .i16
+
         emitA64 text (a64/Instruction.cmpImm (abi/gpForType abi/scratch_gpr0 op_ty) iv)
+
         return condForIcmp eff_cond
 
     loadGprTo text ectx alloc ix.a abi/scratch_gpr0
     loadGprTo text ectx alloc ix.b abi/scratch_gpr1
+
     when op_ty == .i8.
         if is_signed.
             emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .imm = 0, .imm2 = 7 }
@@ -570,6 +1766,7 @@ private emitIcmpFlagsA64 = fun
         else
             emitMaskNarrow text abi/scratch_gpr0 .i8
             emitMaskNarrow text abi/scratch_gpr1 .i8
+
     when op_ty == .i16.
         if is_signed.
             emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .imm = 0, .imm2 = 15 }
@@ -577,6 +1774,7 @@ private emitIcmpFlagsA64 = fun
         else
             emitMaskNarrow text abi/scratch_gpr0 .i16
             emitMaskNarrow text abi/scratch_gpr1 .i16
+
     emitA64 text (a64/Instruction.cmpReg (abi/gpForType abi/scratch_gpr0 op_ty) (abi/gpForType abi/scratch_gpr1 op_ty))
     condForIcmp cond
 
@@ -604,15 +1802,19 @@ private emitSymAddrTo = fun
     rd = abi/xReg dst_idx
     p_off = U64 (text.bytes.len ())
     emitA64 text a64/Instruction{ .op = .adrp, .rd = rd, .imm = 0 }
+
     text.relocs.append sec/ObjReloc{
         .offset = p_off
         .sym_idx = obj_sym
         .addend = 0
         .kind = if use_got. .arm64_adr_got_page else .arm64_adr_prel_pg_hi21
     }
+
     lo_off = U64 (text.bytes.len ())
+
     if use_got.
         emitA64 text a64/Instruction{ .op = .ldr, .rd = rd, .rn = rd, .imm = 0, .addr_mode = .uoff }
+
         text.relocs.append sec/ObjReloc{
             .offset = lo_off
             .sym_idx = obj_sym
@@ -621,6 +1823,7 @@ private emitSymAddrTo = fun
         }
     else
         emitA64 text a64/Instruction{ .op = .add_imm, .rd = rd, .rn = rd, .imm = 0 }
+
         text.relocs.append sec/ObjReloc{
             .offset = lo_off
             .sym_idx = obj_sym
@@ -633,15 +1836,19 @@ private emitEpilogue = fun
     ectx: ptr $Re (EmitCtx R)
 -> () with [/mem/Read Re, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     gi = local USize 0
+
     while gi < USize ectx.saved_gpr_count.
         off = -(I64 ectx.callee_gpr_base + /instr/castWrap I64 gi * 8)
         emitLoadFromBaseOff text ectx.saved_gprs[gi] .i64 .x29 off
         gi <- gi + 1
+
     fi = local USize 0
+
     while fi < USize ectx.saved_fpr_count.
         off = -(I64 ectx.callee_fpr_base + /instr/castWrap I64 fi * 8)
         emitLoadFromBaseOff text ectx.saved_fprs[fi] .f64 .x29 off
         fi <- fi + 1
+
     emitA64 text (a64/Instruction.movReg .sp .x29)
     emitA64 text a64/Instruction{ .op = .ldp, .rd = .x29, .rm = .x30, .rn = .sp, .imm = 16, .addr_mode = .post }
     emitA64 text (a64/Instruction.ret .x30)
@@ -664,11 +1871,14 @@ private emitIntBitInst = fun
 ].
     r0 = abi/gpForType abi/scratch_gpr0 ix.ty
     r1 = abi/gpForType abi/scratch_gpr1 ix.ty
+
     zr : a64/Reg = if ix.ty == .i64 or ix.ty == .ptr. .xzr else .wzr
+
     match ix.op.
         .iconst => do
             loadImm64 text abi/scratch_gpr0 ix.aux_u64
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .fconst => do
             loadImm64 text abi/scratch_gpr0 ix.aux_u64
             if ix.ty == .f32.
@@ -676,6 +1886,7 @@ private emitIntBitInst = fun
             else
                 emitA64 text a64/Instruction{ .op = .fmov_gp_to_fp, .rd = abi/fpForType abi/scratch_fpr0 .f64, .rn = abi/xReg abi/scratch_gpr0 }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 ix.ty
+
         .copy => do
             if vr/regClassForType ix.ty == .fpr.
                 loadFprTo text ectx alloc ix.a ix.ty abi/scratch_fpr0
@@ -683,6 +1894,7 @@ private emitIntBitInst = fun
             else
                 loadGprTo text ectx alloc ix.a abi/scratch_gpr0
                 storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .add | .sub | .and_op | .or_op | .xor_op | .shl | .lshr | .ashr | .rotr => do
             ;; Fold 12-bit unsigned immediates into `add`/`sub` and constant shift counts into `lsl`/`lsr`/`asr`.
             when ix.op == .add, tryImm12U f ix.b is val iv.
@@ -690,18 +1902,21 @@ private emitIntBitInst = fun
                 emitA64 text a64/Instruction{ .op = .add_imm, .rd = r0, .rn = r0, .imm = iv }
                 emitMaskNarrow text abi/scratch_gpr0 ix.ty
                 storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
                 return
             when ix.op == .add, tryImm12U f ix.a is val iv.
                 loadGprTo text ectx alloc ix.b abi/scratch_gpr0
                 emitA64 text a64/Instruction{ .op = .add_imm, .rd = r0, .rn = r0, .imm = iv }
                 emitMaskNarrow text abi/scratch_gpr0 ix.ty
                 storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
                 return
             when ix.op == .sub, tryImm12U f ix.b is val iv.
                 loadGprTo text ectx alloc ix.a abi/scratch_gpr0
                 emitA64 text a64/Instruction{ .op = .sub_imm, .rd = r0, .rn = r0, .imm = iv }
                 emitMaskNarrow text abi/scratch_gpr0 ix.ty
                 storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
                 return
             when
                 ix.op == .shl or ix.op == .lshr or ix.op == .ashr
@@ -709,8 +1924,11 @@ private emitIntBitInst = fun
                 tryConstI64 f ix.b is val sv
             .
                 loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+
                 mask : U64 = if ix.ty == .i64 or ix.ty == .ptr. 63 else 31
+
                 sh = /instr/castWrap U8 ((/refl/bitCast U64 sv) band mask)
+
                 if sh != 0.
                     match ix.op.
                         .shl => emitA64 text (a64/Instruction.lslImm r0 r0 sh)
@@ -718,7 +1936,9 @@ private emitIntBitInst = fun
                         _ => emitA64 text (a64/Instruction.asrImm r0 r0 sh)
                 else when ix.ty == .i32.
                     emitA64 text (a64/Instruction.movReg (abi/wReg abi/scratch_gpr0) (abi/wReg abi/scratch_gpr0))
+
                 storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
                 return
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             loadGprTo text ectx alloc ix.b abi/scratch_gpr1
@@ -730,6 +1950,7 @@ private emitIntBitInst = fun
                 emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .imm = 0, .imm2 = 15 }
             if ix.op == .rotr and (ix.ty == .i8 or ix.ty == .i16).
                 bw : I64 = if ix.ty == .i8. 8 else 16
+
                 emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
                 emitStoreToBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
                 emitA64 text a64/Instruction{ .op = .ubfm, .rd = abi/wReg abi/scratch_gpr1, .rn = abi/wReg abi/scratch_gpr1, .imm = 0, .imm2 = if ix.ty == .i8. 2 else 3 }
@@ -751,14 +1972,17 @@ private emitIntBitInst = fun
                     .lshr => .lsrv
                     .ashr => .asrv
                     _ => .rorv
+
                 emitA64 text a64/Instruction{ .op = aop, .rd = r0, .rn = r0, .rm = r1 }
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .rotl => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             loadGprTo text ectx alloc ix.b abi/scratch_gpr1
             if ix.ty == .i8 or ix.ty == .i16.
                 bw : I64 = if ix.ty == .i8. 8 else 16
+
                 emitMaskNarrow text abi/scratch_gpr0 ix.ty
                 emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
                 emitStoreToBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
@@ -775,12 +1999,14 @@ private emitIntBitInst = fun
                 emitA64 text a64/Instruction{ .op = .rorv, .rd = r0, .rn = r0, .rm = r1 }
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .mul => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             loadGprTo text ectx alloc ix.b abi/scratch_gpr1
             emitA64 text (a64/Instruction.mul r0 r0 r1)
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .sdiv | .udiv => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             loadGprTo text ectx alloc ix.b abi/scratch_gpr1
@@ -788,6 +2014,7 @@ private emitIntBitInst = fun
                 when ix.ty == .i8.
                     emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .imm = 0, .imm2 = 7 }
                     emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr1, .rn = abi/wReg abi/scratch_gpr1, .imm = 0, .imm2 = 7 }
+
                 when ix.ty == .i16.
                     emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .imm = 0, .imm2 = 15 }
                     emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr1, .rn = abi/wReg abi/scratch_gpr1, .imm = 0, .imm2 = 15 }
@@ -797,6 +2024,7 @@ private emitIntBitInst = fun
             emitA64 text a64/Instruction{ .op = if ix.op == .sdiv. .sdiv else .udiv, .rd = r0, .rn = r0, .rm = r1 }
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .srem | .urem => do
             ;; `rem = a - (a / b) * b` via `sdiv`/`udiv` + `msub` (saving `x9` as temp quotient).
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
@@ -805,6 +2033,7 @@ private emitIntBitInst = fun
                 when ix.ty == .i8.
                     emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .imm = 0, .imm2 = 7 }
                     emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr1, .rn = abi/wReg abi/scratch_gpr1, .imm = 0, .imm2 = 7 }
+
                 when ix.ty == .i16.
                     emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .imm = 0, .imm2 = 15 }
                     emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/wReg abi/scratch_gpr1, .rn = abi/wReg abi/scratch_gpr1, .imm = 0, .imm2 = 15 }
@@ -818,16 +2047,19 @@ private emitIntBitInst = fun
             emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .neg => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             emitA64 text a64/Instruction{ .op = .sub_reg, .rd = r0, .rn = zr, .rm = r0 }
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .not_op => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             emitA64 text a64/Instruction{ .op = .orn_reg, .rd = r0, .rn = zr, .rm = r0 }
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .sadd_ovf | .uadd_ovf | .ssub_ovf | .usub_ovf => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             loadGprTo text ectx alloc ix.b abi/scratch_gpr1
@@ -835,6 +2067,7 @@ private emitIntBitInst = fun
             if ix.ty == .i8 or ix.ty == .i16.
                 top_bit : U16 = if ix.ty == .i8. 7 else 15
                 ext_op : a64/Op = if ix.op == .sadd_ovf or ix.op == .ssub_ovf. .sbfm else .ubfm
+
                 w0 = abi/wReg abi/scratch_gpr0
                 w1 = abi/wReg abi/scratch_gpr1
                 emitA64 text a64/Instruction{ .op = ext_op, .rd = w0, .rn = w0, .imm = 0, .imm2 = top_bit }
@@ -845,13 +2078,16 @@ private emitIntBitInst = fun
                 emitA64 text (a64/Instruction.cset w1 .ne)
             else
                 emitA64 text a64/Instruction{ .op = if is_add. .adds_reg else .subs_reg, .rd = r0, .rn = r0, .rm = r1 }
+
                 ov_cond : a64/Cond = match ix.op.
                     .sadd_ovf | .ssub_ovf => .vs
                     .uadd_ovf => .cs
                     _ => .cc
+
                 emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr1) ov_cond)
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeOvfPair text ectx alloc ix.res0 ix.res1
+
         .smul_ovf | .umul_ovf => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             loadGprTo text ectx alloc ix.b abi/scratch_gpr1
@@ -860,7 +2096,9 @@ private emitIntBitInst = fun
                     .i8 => 7
                     .i16 => 15
                     _ => 31
+
                 ext_op : a64/Op = if ix.op == .smul_ovf. .sbfm else .ubfm
+
                 x0 = abi/xReg abi/scratch_gpr0
                 x1 = abi/xReg abi/scratch_gpr1
                 emitA64 text a64/Instruction{ .op = ext_op, .rd = x0, .rn = x0, .imm = 0, .imm2 = top_bit }
@@ -869,11 +2107,13 @@ private emitIntBitInst = fun
                 emitA64 text a64/Instruction{ .op = ext_op, .rd = x1, .rn = x0, .imm = 0, .imm2 = top_bit }
                 emitA64 text (a64/Instruction.cmpReg x0 x1)
                 emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr1) .ne)
+
                 when ix.ty == .i32.
                     emitA64 text (a64/Instruction.movReg (abi/wReg abi/scratch_gpr0) (abi/wReg abi/scratch_gpr0))
             else
                 emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
                 emitA64 text (a64/Instruction.mul (abi/xReg 9) (abi/xReg abi/scratch_gpr0) (abi/xReg abi/scratch_gpr1))
+
                 if ix.op == .smul_ovf.
                     emitA64 text a64/Instruction{ .op = .smulh, .rd = abi/xReg abi/scratch_gpr1, .rn = abi/xReg abi/scratch_gpr0, .rm = abi/xReg abi/scratch_gpr1 }
                     emitA64 text (a64/Instruction.asrImm (abi/xReg abi/scratch_gpr0) (abi/xReg 9) 63)
@@ -883,10 +2123,12 @@ private emitIntBitInst = fun
                     emitA64 text a64/Instruction{ .op = .umulh, .rd = abi/xReg abi/scratch_gpr1, .rn = abi/xReg abi/scratch_gpr0, .rm = abi/xReg abi/scratch_gpr1 }
                     emitA64 text (a64/Instruction.cmpImm (abi/xReg abi/scratch_gpr1) 0)
                     emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr1) .ne)
+
                 emitA64 text (a64/Instruction.movReg (abi/xReg abi/scratch_gpr0) (abi/xReg 9))
                 emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeOvfPair text ectx alloc ix.res0 ix.res1
+
         .clz => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
@@ -896,6 +2138,7 @@ private emitIntBitInst = fun
             when ix.ty == .i16.
                 emitA64 text a64/Instruction{ .op = .sub_imm, .rd = r0, .rn = r0, .imm = 16 }
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .ctz => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             when ix.ty == .i8.
@@ -907,6 +2150,7 @@ private emitIntBitInst = fun
             emitA64 text a64/Instruction{ .op = .rbit, .rd = r0, .rn = r0 }
             emitA64 text a64/Instruction{ .op = .clz, .rd = r0, .rn = r0 }
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .popcnt => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             if ix.ty == .i32.
@@ -919,6 +2163,7 @@ private emitIntBitInst = fun
             emitA64 text a64/Instruction{ .op = .addv_vec, .rd = a64/reg/fpReg 8 abi/scratch_fpr0, .rn = v30, .arr = .b8 }
             emitA64 text a64/Instruction{ .op = .umov, .rd = abi/wReg abi/scratch_gpr0, .rn = v30, .imm2 = 0, .arr = .b8 }
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         _ => ()
 
 private emitFloatConvInst = fun
@@ -939,6 +2184,7 @@ private emitFloatConvInst = fun
 ].
     f0 = abi/fpForType abi/scratch_fpr0 ix.ty
     f1 = abi/fpForType abi/scratch_fpr1 ix.ty
+
     match ix.op.
         .fadd | .fsub | .fmul | .fdiv | .fmin | .fmax => do
             loadFprTo text ectx alloc ix.a ix.ty abi/scratch_fpr0
@@ -952,6 +2198,7 @@ private emitFloatConvInst = fun
                 _ => .fmaxnm
             emitA64 text a64/Instruction{ .op = aop, .rd = f0, .rn = f0, .rm = f1 }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 ix.ty
+
         .fneg | .fabs | .fsqrt | .ffloor | .fceil | .ftrunc | .fround => do
             loadFprTo text ectx alloc ix.a ix.ty abi/scratch_fpr0
             aop : a64/Op = match ix.op.
@@ -964,6 +2211,7 @@ private emitFloatConvInst = fun
                 _ => .frintn
             emitA64 text a64/Instruction{ .op = aop, .rd = f0, .rn = f0 }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 ix.ty
+
         .fma => do
             loadFprTo text ectx alloc ix.a ix.ty abi/scratch_fpr0
             loadFprTo text ectx alloc ix.b ix.ty abi/scratch_fpr1
@@ -972,10 +2220,12 @@ private emitFloatConvInst = fun
             emitA64 text a64/Instruction{ .op = .fmadd, .rd = f0, .rn = f0, .rm = f1, .ra = abi/fpForType 29 ix.ty }
             emitLoadFromBaseOff text 29 .f64 .x29 (tmpFpOff ectx 0)
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 ix.ty
+
         .icmp => do
             cc = emitIcmpFlagsA64 text ectx alloc f ix
             emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr0) cc)
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .fcmp => do
             op_ty = f.valueType ix.a
             loadFprTo text ectx alloc ix.a op_ty abi/scratch_fpr0
@@ -988,10 +2238,12 @@ private emitFloatConvInst = fun
                     emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr0) .mi)
                     emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr1) .gt)
                     emitA64 text a64/Instruction{ .op = .orr_reg, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .rm = abi/wReg abi/scratch_gpr1 }
+
                 .ueq => do
                     emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr0) .eq)
                     emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr1) .vs)
                     emitA64 text a64/Instruction{ .op = .orr_reg, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/wReg abi/scratch_gpr0, .rm = abi/wReg abi/scratch_gpr1 }
+
                 _ => do
                     ac : a64/Cond = match cond.
                         .oeq => .eq
@@ -1008,6 +2260,7 @@ private emitFloatConvInst = fun
                         _ => .vs
                     emitA64 text (a64/Instruction.cset (abi/wReg abi/scratch_gpr0) ac)
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .select => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             emitA64 text (a64/Instruction.cmpImm (abi/wReg abi/scratch_gpr0) 0)
@@ -1028,6 +2281,7 @@ private emitFloatConvInst = fun
                 loadGprTo text ectx alloc ix.c abi/scratch_gpr1
                 emitA64 text a64/Instruction{ .op = .csel, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/xReg abi/scratch_gpr0, .rm = abi/xReg abi/scratch_gpr1, .cond = .ne }
                 storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .sext => do
             src_ty = f.valueType ix.a
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
@@ -1037,6 +2291,7 @@ private emitFloatConvInst = fun
                 _ => 31
             emitA64 text a64/Instruction{ .op = .sbfm, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/xReg abi/scratch_gpr0, .imm = 0, .imm2 = top_bit }
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .zext => do
             src_ty = f.valueType ix.a
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
@@ -1046,6 +2301,7 @@ private emitFloatConvInst = fun
                 _ => 31
             emitA64 text a64/Instruction{ .op = .ubfm, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/xReg abi/scratch_gpr0, .imm = 0, .imm2 = top_bit }
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .trunc => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             if ix.ty == .i32.
@@ -1053,6 +2309,7 @@ private emitFloatConvInst = fun
             else
                 emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .sitofp | .uitofp => do
             src_ty = f.valueType ix.a
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
@@ -1063,17 +2320,20 @@ private emitFloatConvInst = fun
             when ix.op == .uitofp. emitMaskNarrow text abi/scratch_gpr0 src_ty
             emitA64 text a64/Instruction{ .op = if ix.op == .sitofp. .scvtf else .ucvtf, .rd = f0, .rn = abi/gpForType abi/scratch_gpr0 src_ty }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 ix.ty
+
         .fptosi | .fptoui => do
             src_ty = f.valueType ix.a
             loadFprTo text ectx alloc ix.a src_ty abi/scratch_fpr0
             emitA64 text a64/Instruction{ .op = if ix.op == .fptosi. .fcvtzs else .fcvtzu, .rd = abi/gpForType abi/scratch_gpr0 ix.ty, .rn = abi/fpForType abi/scratch_fpr0 src_ty }
             emitMaskNarrow text abi/scratch_gpr0 ix.ty
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .fpext | .fptrunc => do
             src_ty = f.valueType ix.a
             loadFprTo text ectx alloc ix.a src_ty abi/scratch_fpr0
             emitA64 text a64/Instruction{ .op = .fcvt, .rd = f0, .rn = abi/fpForType abi/scratch_fpr0 src_ty }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 ix.ty
+
         .bitcast => do
             src_ty = f.valueType ix.a
             src_fp = vr/regClassForType src_ty == .fpr
@@ -1092,6 +2352,7 @@ private emitFloatConvInst = fun
             else
                 loadFprTo text ectx alloc ix.a src_ty abi/scratch_fpr0
                 storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 ix.ty
+
         _ => ()
 
 private a64ArrForLane = fun lane: op/VecLane -> a64/Arrangement.
@@ -1136,23 +2397,28 @@ private emitSimdInst = fun
                 loadImm64 text abi/scratch_gpr0 vc.hi
                 emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = 1 }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vsplat => do
             match lane.
                 .f32x4 => do
                     loadFprTo text ectx alloc ix.a .f32 abi/scratch_fpr0
                     emitA64 text a64/Instruction{ .op = .fmov_fp_to_gp, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/fpForType abi/scratch_fpr0 .f32 }
                     emitA64 text a64/Instruction{ .op = .dup_gen, .rd = v0, .rn = abi/wReg abi/scratch_gpr0, .arr = .s4 }
+
                 .f64x2 => do
                     loadFprTo text ectx alloc ix.a .f64 abi/scratch_fpr0
                     emitA64 text a64/Instruction{ .op = .fmov_fp_to_gp, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/fpForType abi/scratch_fpr0 .f64 }
                     emitA64 text a64/Instruction{ .op = .dup_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2 }
+
                 .i64x2 => do
                     loadGprTo text ectx alloc ix.a abi/scratch_gpr0
                     emitA64 text a64/Instruction{ .op = .dup_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2 }
+
                 _ => do
                     loadGprTo text ectx alloc ix.a abi/scratch_gpr0
                     emitA64 text a64/Instruction{ .op = .dup_gen, .rd = v0, .rn = abi/wReg abi/scratch_gpr0, .arr = arr }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vextract => do
             lidx = /instr/castWrap U16 ((ix.aux_u32 bshr 8) band 0xFF)
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
@@ -1161,16 +2427,20 @@ private emitSimdInst = fun
                     emitA64 text a64/Instruction{ .op = .umov, .rd = abi/wReg abi/scratch_gpr0, .rn = v0, .arr = .s4, .imm2 = lidx }
                     emitA64 text a64/Instruction{ .op = .fmov_gp_to_fp, .rd = abi/fpForType abi/scratch_fpr0 .f32, .rn = abi/wReg abi/scratch_gpr0 }
                     storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .f32
+
                 .f64x2 => do
                     emitA64 text a64/Instruction{ .op = .umov, .rd = abi/xReg abi/scratch_gpr0, .rn = v0, .arr = .d2, .imm2 = lidx }
                     emitA64 text a64/Instruction{ .op = .fmov_gp_to_fp, .rd = abi/fpForType abi/scratch_fpr0 .f64, .rn = abi/xReg abi/scratch_gpr0 }
                     storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .f64
+
                 .i64x2 => do
                     emitA64 text a64/Instruction{ .op = .umov, .rd = abi/xReg abi/scratch_gpr0, .rn = v0, .arr = .d2, .imm2 = lidx }
                     storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
                 _ => do
                     emitA64 text a64/Instruction{ .op = .umov, .rd = abi/wReg abi/scratch_gpr0, .rn = v0, .arr = arr, .imm2 = lidx }
                     storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .vinsert => do
             lidx = /instr/castWrap U16 ((ix.aux_u32 bshr 8) band 0xFF)
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
@@ -1179,17 +2449,21 @@ private emitSimdInst = fun
                     loadFprTo text ectx alloc ix.b .f32 abi/scratch_fpr1
                     emitA64 text a64/Instruction{ .op = .fmov_fp_to_gp, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/fpForType abi/scratch_fpr1 .f32 }
                     emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/wReg abi/scratch_gpr0, .arr = .s4, .imm2 = lidx }
+
                 .f64x2 => do
                     loadFprTo text ectx alloc ix.b .f64 abi/scratch_fpr1
                     emitA64 text a64/Instruction{ .op = .fmov_fp_to_gp, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/fpForType abi/scratch_fpr1 .f64 }
                     emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = lidx }
+
                 .i64x2 => do
                     loadGprTo text ectx alloc ix.b abi/scratch_gpr0
                     emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = lidx }
+
                 _ => do
                     loadGprTo text ectx alloc ix.b abi/scratch_gpr0
                     emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/wReg abi/scratch_gpr0, .arr = arr, .imm2 = lidx }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vadd | .vsub | .vdiv => do
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
             loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
@@ -1200,6 +2474,7 @@ private emitSimdInst = fun
                 _ => .fdiv_vec
             emitA64 text a64/Instruction{ .op = aop, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vmul => do
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
             loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
@@ -1215,8 +2490,10 @@ private emitSimdInst = fun
                 emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = 1 }
             else
                 aop : a64/Op = if op/vecLaneIsFloat lane. .fmul_vec else .mul_vec
+
                 emitA64 text a64/Instruction{ .op = aop, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vneg | .vabs | .vsqrt => do
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
             is_fp = op/vecLaneIsFloat lane
@@ -1226,6 +2503,7 @@ private emitSimdInst = fun
                 _ => .fsqrt_vec
             emitA64 text a64/Instruction{ .op = aop, .rd = v0, .rn = v0, .arr = arr }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vsmin | .vsmax | .vumin | .vumax => do
             emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
             v29 = a64/reg/vecReg 29
@@ -1243,6 +2521,7 @@ private emitSimdInst = fun
             emitFprRegMove text abi/scratch_fpr0 29 .v128
             emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vfmin | .vfmax => do
             ;; Deterministic IEEE-754 `minimumNumber`/`maximumNumber` (non-NaN wins, `-0.0 < +0.0`).
             emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
@@ -1263,6 +2542,7 @@ private emitSimdInst = fun
             emitLoadFromBaseOff text 28 .v128 .x29 (tmpFpOff ectx 3)
             emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vand | .vor | .vxor => do
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
             loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
@@ -1272,19 +2552,23 @@ private emitSimdInst = fun
                 _ => .eor_vec
             emitA64 text a64/Instruction{ .op = aop, .rd = v0, .rn = v0, .rm = v1, .arr = .b16 }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vnot => do
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
             emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vicmp => do
             cond : op/IcmpCond = /unsafe/eraseAction (/refl/bitCast op/IcmpCond (/instr/castWrap U8 ((ix.aux_u32 bshr 8) band 0xFF)))
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
             loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
             match cond.
                 .eq => emitA64 text a64/Instruction{ .op = .cmeq_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+
                 .ne => do
                     emitA64 text a64/Instruction{ .op = .cmeq_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
                     emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+
                 .sgt => emitA64 text a64/Instruction{ .op = .cmgt_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
                 .sge => emitA64 text a64/Instruction{ .op = .cmge_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
                 .slt => emitA64 text a64/Instruction{ .op = .cmgt_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
@@ -1294,6 +2578,7 @@ private emitSimdInst = fun
                 .ult => emitA64 text a64/Instruction{ .op = .cmhi_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
                 .ule => emitA64 text a64/Instruction{ .op = .cmhs_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vfcmp => do
             cond : op/FcmpCond = /unsafe/eraseAction (/refl/bitCast op/FcmpCond (/instr/castWrap U8 ((ix.aux_u32 bshr 8) band 0xFF)))
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
@@ -1304,21 +2589,27 @@ private emitSimdInst = fun
                 .oge => emitA64 text a64/Instruction{ .op = .fcmge_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
                 .olt => emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
                 .ole => emitA64 text a64/Instruction{ .op = .fcmge_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+
                 .une => do
                     emitA64 text a64/Instruction{ .op = .fcmeq_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
                     emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+
                 .ule => do
                     emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
                     emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+
                 .ult => do
                     emitA64 text a64/Instruction{ .op = .fcmge_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
                     emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+
                 .uge => do
                     emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
                     emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+
                 .ugt => do
                     emitA64 text a64/Instruction{ .op = .fcmge_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
                     emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+
                 .one => do
                     emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
                     v29 = a64/reg/vecReg 29
@@ -1326,6 +2617,7 @@ private emitSimdInst = fun
                     emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
                     emitA64 text a64/Instruction{ .op = .orr_vec, .rd = v0, .rn = v0, .rm = v29, .arr = .b16 }
                     emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+
                 .ueq => do
                     emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
                     v29 = a64/reg/vecReg 29
@@ -1334,6 +2626,7 @@ private emitSimdInst = fun
                     emitA64 text a64/Instruction{ .op = .orr_vec, .rd = v0, .rn = v0, .rm = v29, .arr = .b16 }
                     emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
                     emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+
                 .ord | .uno => do
                     emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
                     v29 = a64/reg/vecReg 29
@@ -1344,6 +2637,7 @@ private emitSimdInst = fun
                         emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
                     emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vbitselect => do
             emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
             v29 = a64/reg/vecReg 29
@@ -1353,6 +2647,7 @@ private emitSimdInst = fun
             emitA64 text a64/Instruction{ .op = .bsl_vec, .rd = v0, .rn = v1, .rm = v29, .arr = .b16 }
             emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
             storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+
         .vbitmask => do
             loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
             x16 = abi/xReg abi/scratch_gpr0
@@ -1366,6 +2661,7 @@ private emitSimdInst = fun
                     emitA64 text a64/Instruction{ .op = .umov, .rd = x17, .rn = v0, .arr = .d2, .imm2 = 1 }
                     emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x17, .imm = 63, .imm2 = 63 }
                     emitA64 text a64/Instruction{ .op = .orr_reg, .rd = w16, .rn = w16, .rm = w17, .shift = .lsl, .imm2 = 1 }
+
                 .i32x4 | .f32x4 => do
                     emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
                     x9 = abi/xReg 9
@@ -1379,6 +2675,7 @@ private emitSimdInst = fun
                     emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x9, .imm = 63, .imm2 = 63 }
                     emitA64 text a64/Instruction{ .op = .orr_reg, .rd = w16, .rn = w16, .rm = w17, .shift = .lsl, .imm2 = 3 }
                     emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+
                 .i16x8 => do
                     ;; Gather the 4 lane MSBs of each 64-bit half via SWAR multiply (`0x1000200040008000`).
                     emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
@@ -1400,6 +2697,7 @@ private emitSimdInst = fun
                     emitA64 text a64/Instruction{ .op = .orr_reg, .rd = w16, .rn = w16, .rm = w17, .shift = .lsl, .imm2 = 4 }
                     emitLoadFromBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
                     emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+
                 .i8x16 => do
                     ;; Gather the 8 byte MSBs of each 64-bit half via SWAR multiply (`0x0102040810204080`).
                     emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
@@ -1422,6 +2720,7 @@ private emitSimdInst = fun
                     emitLoadFromBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
                     emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         _ => ()
 
 private emitMemAtomicInst = fun
@@ -1450,9 +2749,11 @@ private emitMemAtomicInst = fun
             tot = I64 base_off + /refl/bitCast I64 ix.aux_u64
             emitAddBaseOff text abi/scratch_gpr0 .x29 tot
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .sym_addr => do
             emitSymAddrTo text ectx sym_to_obj mod (ids/SymId.fromRaw ix.aux_u32) abi/scratch_gpr0
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .tls_addr => do
             obj_sym = sym_to_obj[USize ix.aux_u32]
             if ectx.is_darwin.
@@ -1476,6 +2777,7 @@ private emitMemAtomicInst = fun
                 emitA64 text a64/Instruction{ .op = .add_imm, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/xReg abi/scratch_gpr0, .imm = 0 }
                 text.relocs.append sec/ObjReloc{ .offset = lo_off, .sym_idx = obj_sym, .addend = 0, .kind = .arm64_tlsle_lo12 }
                 storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .load => do
             off = /refl/bitCast I64 ix.aux_u64
             if tryFoldSlotFpOff ectx f ix.a off is val fp_off.
@@ -1487,12 +2789,14 @@ private emitMemAtomicInst = fun
                     storeGprFrom text ectx alloc abi/scratch_gpr1 ix.res0
             else
                 loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+
                 if vr/regClassForType ix.ty == .fpr.
                     emitLoadFromBaseOff text abi/scratch_fpr0 ix.ty (abi/xReg abi/scratch_gpr0) off
                     storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 ix.ty
                 else
                     emitLoadFromBaseOff text abi/scratch_gpr1 ix.ty (abi/xReg abi/scratch_gpr0) off
                     storeGprFrom text ectx alloc abi/scratch_gpr1 ix.res0
+
         .store => do
             vty = f.valueType ix.b
             off = /refl/bitCast I64 ix.aux_u64
@@ -1505,39 +2809,48 @@ private emitMemAtomicInst = fun
                     emitStoreToBaseOff text abi/scratch_gpr1 vty .x29 fp_off
             else
                 loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+
                 if vr/regClassForType vty == .fpr.
                     loadFprTo text ectx alloc ix.b vty abi/scratch_fpr0
                     emitStoreToBaseOff text abi/scratch_fpr0 vty (abi/xReg abi/scratch_gpr0) off
                 else
                     loadGprTo text ectx alloc ix.b abi/scratch_gpr1
                     emitStoreToBaseOff text abi/scratch_gpr1 vty (abi/xReg abi/scratch_gpr0) off
+
         .memcpy => do
             when tryConstI64 f ix.c is val clen, clen >= 0, clen <= 128.
                 when clen == 0. return
+
                 emitStoreToBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
                 loadGprTo text ectx alloc ix.a abi/scratch_gpr0
                 loadGprTo text ectx alloc ix.b abi/scratch_gpr1
                 off = local I64 0
                 rem = local clen
+
                 while rem >= 8.
                     emitA64 text a64/Instruction{ .op = .ldr, .rd = abi/xReg 10, .rn = abi/xReg abi/scratch_gpr1, .imm = off, .addr_mode = .uoff }
                     emitA64 text a64/Instruction{ .op = .str, .rd = abi/xReg 10, .rn = abi/xReg abi/scratch_gpr0, .imm = off, .addr_mode = .uoff }
                     off <- off + 8
                     rem <- rem - 8
+
                 when rem >= 4.
                     emitA64 text a64/Instruction{ .op = .ldr, .rd = abi/wReg 10, .rn = abi/xReg abi/scratch_gpr1, .imm = off, .addr_mode = .uoff }
                     emitA64 text a64/Instruction{ .op = .str, .rd = abi/wReg 10, .rn = abi/xReg abi/scratch_gpr0, .imm = off, .addr_mode = .uoff }
                     off <- off + 4
                     rem <- rem - 4
+
                 when rem >= 2.
                     emitA64 text a64/Instruction{ .op = .ldrh, .rd = abi/wReg 10, .rn = abi/xReg abi/scratch_gpr1, .imm = off, .addr_mode = .uoff }
                     emitA64 text a64/Instruction{ .op = .strh, .rd = abi/wReg 10, .rn = abi/xReg abi/scratch_gpr0, .imm = off, .addr_mode = .uoff }
                     off <- off + 2
                     rem <- rem - 2
+
                 when rem == 1.
                     emitA64 text a64/Instruction{ .op = .ldrb, .rd = abi/wReg 10, .rn = abi/xReg abi/scratch_gpr1, .imm = off, .addr_mode = .uoff }
                     emitA64 text a64/Instruction{ .op = .strb, .rd = abi/wReg 10, .rn = abi/xReg abi/scratch_gpr0, .imm = off, .addr_mode = .uoff }
+
                 emitLoadFromBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
+
                 return
             ;; 8-byte word loop followed by 1-byte tail using `x9` (len), `x10` (tmp), `x16` (dst), `x17` (src).
             emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
@@ -1560,6 +2873,7 @@ private emitMemAtomicInst = fun
             emitA64 text a64/Instruction{ .op = .b, .imm = -16 }
             emitLoadFromBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
             emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+
         .memfill => do
             emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
@@ -1571,6 +2885,7 @@ private emitMemAtomicInst = fun
             emitA64 text a64/Instruction{ .op = .sub_imm, .rd = abi/xReg 9, .rn = abi/xReg 9, .imm = 1 }
             emitA64 text a64/Instruction{ .op = .b, .imm = -12 }
             emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+
         .atomic_load => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             aop : a64/Op = match ix.ty.
@@ -1579,6 +2894,7 @@ private emitMemAtomicInst = fun
                 _ => .ldar
             emitA64 text a64/Instruction{ .op = aop, .rd = abi/gpForType abi/scratch_gpr1 ix.ty, .rn = abi/xReg abi/scratch_gpr0 }
             storeGprFrom text ectx alloc abi/scratch_gpr1 ix.res0
+
         .atomic_store => do
             vty = f.valueType ix.b
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
@@ -1588,6 +2904,7 @@ private emitMemAtomicInst = fun
                 .i16 => .stlrh
                 _ => .stlr
             emitA64 text a64/Instruction{ .op = aop, .rd = abi/gpForType abi/scratch_gpr1 vty, .rn = abi/xReg abi/scratch_gpr0 }
+
         .atomic_rmw => do
             ;; Baseline ARMv8.0 LL/SC loop (`ldaxr` / op / `stlxr` / `cbnz`).
             rmw : op/AtomicRmwOp = /unsafe/eraseAction (/refl/bitCast op/AtomicRmwOp (/instr/castWrap U8 (ix.aux_u32 band 0xFF)))
@@ -1616,6 +2933,7 @@ private emitMemAtomicInst = fun
             emitLoadFromBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
             emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .atomic_cas => do
             emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
             emitStoreToBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
@@ -1639,30 +2957,40 @@ private emitMemAtomicInst = fun
             emitLoadFromBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
             emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .fence => do
             ;; `dmb ish` (CRm = 11).
             emitA64 text a64/Instruction{ .op = .dmb, .imm = 11 }
+
         .frame_addr => do
             emitA64 text (a64/Instruction.movReg (abi/xReg abi/scratch_gpr0) .x29)
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .return_addr => do
             emitLoadFromBaseOff text abi/scratch_gpr0 .i64 .x29 8
             storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+
         .inline_asm => emitInlineAsmA64 R text ectx sym_to_obj alloc f ix
         _ => ()
 
 private pickFreeAsmRegA64 = fun used_mask: U64, is_fpr: Bool -> U8.
     if is_fpr.
         r = local U8 0
+
         while r < 8.
             when used_mask band (U64 1 bshl U64 r) == 0. return r
+
             r <- r + 1
+
         0
     else
         r = local U8 0
+
         while r < 16.
             when used_mask band (U64 1 bshl U64 r) == 0. return r
+
             r <- r + 1
+
         0
 
 private substituteAsmTemplateA64 = fun
@@ -1684,25 +3012,36 @@ private substituteAsmTemplateA64 = fun
     /ctrl/Err
 ].
     i = local USize 0
+
     while i < tmpl.len.
         if tmpl[i] == '{'.
             j = local i + 1
+
             while j < tmpl.len and tmpl[j] != '}'. j <- j + 1
+
             if j < tmpl.len.
                 ph = tmpl[i + 1 ..< j]
                 matched = local false
                 k = local USize 0
+
                 while k < ops.len.
                     onm = f.asmBytes ops[k].name_start ops[k].name_len
+
                     when /str/eql ph onm.
                         is_fp = ops[k].kind == .in_fpr or ops[k].kind == .out_fpr or ops[k].kind == .in_fixed_fpr or ops[k].kind == .out_fixed_fpr
+
                         r_enum = if is_fp. abi/fpForType assigned_regs[k] ops[k].ty else abi/gpForType assigned_regs[k] ops[k].ty
+
                         out.appendSlice (a64/regName r_enum)
                         matched <- true
+
                         break
+
                     k <- k + 1
+
                 unless matched.
                     out.appendSlice tmpl[i ..< j + 1]
+
                 i <- j + 1
             else
                 out.append tmpl[i]
@@ -1731,36 +3070,47 @@ private emitAssembledBlockA64 = fun
     base_off = text.bytes.len ()
     ares = local a64/parse/assembleBlock R src
     defer ares.deinit ()
+
     unless ares.ok.
         /ctrl/fail 'GraniteInlineAsm ares.err_msg
+
     text.bytes.appendSlice (ares.bytes.slice ())
     asyms = f.asmSyms asm_idx
     fxs = ares.fixups.slice ()
     fi = local USize 0
+
     while fi < fxs.len.
         fx = fxs[fi]
         snm = src[USize fx.sym_start ..< USize fx.sym_start + USize fx.sym_len]
         found_sym = local (opt U32) null
         si = local USize 0
+
         while si < asyms.len.
             anm = f.asmBytes asyms[si].name_start asyms[si].name_len
+
             when /str/eql snm anm.
                 sidx = asyms[si].sym.toUSize ()
                 found_sym <- sym_to_obj[sidx]
+
                 break
+
             si <- si + 1
+
         osym = found_sym orelse /ctrl/fail 'GraniteInlineAsm "unbound symbol placeholder in aarch64 inline assembly"
+
         rkind : sec/ObjRelocKind = match fx.kind.
             .call26 => .arm64_call26
             .jump26 => .arm64_jump26
             .adrp_hi21 => .arm64_adr_prel_pg_hi21
             .add_lo12 => .arm64_add_abs_lo12_nc
+
         text.relocs.append sec/ObjReloc{
             .offset = U64 (base_off + USize fx.offset)
             .sym_idx = osym
             .addend = I64 fx.addend
             .kind = rkind
         }
+
         fi <- fi + 1
 
 private emitInlineAsmA64 = fun
@@ -1791,60 +3141,76 @@ private emitInlineAsmA64 = fun
     used_fpr = local desc.clobber_fpr_mask
     assigned = local (/mem/ArrayList R U8).empty
     defer assigned.deinit ()
+
     assigned.ensureCapacity ops.len
 
     i0 = local USize 0
+
     while i0 < ops.len.
         op_i = ops[i0]
+
         match op_i.kind.
             .in_fixed_gpr | .out_fixed_gpr => do
                 used_gpr <- used_gpr bor (U64 1 bshl U64 op_i.fixed_reg)
                 assigned.append op_i.fixed_reg
+
             .in_fixed_fpr | .out_fixed_fpr => do
                 used_fpr <- used_fpr bor (U64 1 bshl U64 op_i.fixed_reg)
                 assigned.append op_i.fixed_reg
+
             _ => assigned.append 0xFF
+
         i0 <- i0 + 1
 
     in_moves = local (/mem/ArrayList R vr/ParallelMove).empty
     defer in_moves.deinit ()
+
     out_reg = local U8 0xFF
     out_is_fpr = local false
     as_sl = assigned.slice ()
     i1 = local USize 0
+
     while i1 < ops.len.
         op_i = ops[i1]
+
         match op_i.kind.
             .in_gpr => do
                 r = pickFreeAsmRegA64 used_gpr false
                 used_gpr <- used_gpr bor (U64 1 bshl U64 r)
                 as_sl[i1] <- r
                 in_moves.append vr/ParallelMove{ .ty = op_i.ty, .src = alloc.locOf args[USize op_i.arg_index], .dst = vr/locReg .gpr r }
+
             .in_fpr => do
                 r = pickFreeAsmRegA64 used_fpr true
                 used_fpr <- used_fpr bor (U64 1 bshl U64 r)
                 as_sl[i1] <- r
                 in_moves.append vr/ParallelMove{ .ty = op_i.ty, .src = alloc.locOf args[USize op_i.arg_index], .dst = vr/locReg .fpr r }
+
             .in_fixed_gpr => in_moves.append vr/ParallelMove{ .ty = op_i.ty, .src = alloc.locOf args[USize op_i.arg_index], .dst = vr/locReg .gpr op_i.fixed_reg }
             .in_fixed_fpr => in_moves.append vr/ParallelMove{ .ty = op_i.ty, .src = alloc.locOf args[USize op_i.arg_index], .dst = vr/locReg .fpr op_i.fixed_reg }
+
             .out_gpr => do
                 r = pickFreeAsmRegA64 used_gpr false
                 used_gpr <- used_gpr bor (U64 1 bshl U64 r)
                 as_sl[i1] <- r
                 out_reg <- r
                 out_is_fpr <- false
+
             .out_fpr => do
                 r = pickFreeAsmRegA64 used_fpr true
                 used_fpr <- used_fpr bor (U64 1 bshl U64 r)
                 as_sl[i1] <- r
                 out_reg <- r
                 out_is_fpr <- true
+
             .out_fixed_gpr => do
                 out_reg <- op_i.fixed_reg
                 out_is_fpr <- false
+
             .out_fixed_fpr => do
                 out_reg <- op_i.fixed_reg
                 out_is_fpr <- true
+
         i1 <- i1 + 1
 
     when in_moves.len () > 0.
@@ -1853,6 +3219,7 @@ private emitInlineAsmA64 = fun
     tmpl = f.asmBytes desc.template_start desc.template_len
     expanded = local (/mem/ArrayList R U8).empty
     defer expanded.deinit ()
+
     substituteAsmTemplateA64 R f tmpl ops as_sl @expanded
     emitAssembledBlockA64 R text sym_to_obj f asm_idx (expanded.slice ())
 
@@ -1882,6 +3249,7 @@ private emitCopyFixedA64 = fun
 -> () with [/mem/Read Re, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     ;; Copies `size` bytes from `[x16]` (src) to `[x17]` (dst) while preserving `x9`, `x10`, `x11`.
     when size == 0. return
+
     emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
     emitStoreToBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
     emitStoreToBaseOff text 11 .i64 .x29 (tmpFpOff ectx 2)
@@ -1913,10 +3281,13 @@ private emitLoadChunkA64 = fun
         ;; Exact byte-by-byte load into `dst_gpr` (caller guarantees `dst_gpr != x17`, `base_reg != x17`).
         loadImm64 text dst_gpr 0
         k = local n
+
         while k > 0.
             k <- k - 1
+
             when k < n - 1.
                 emitA64 text a64/Instruction{ .op = .ubfm, .rd = abi/xReg dst_gpr, .rn = abi/xReg dst_gpr, .imm = 56, .imm2 = 55 }
+
             emitLoadFromBaseOff text abi/scratch_gpr1 .i8 base_reg (off + I64 k)
             emitA64 text a64/Instruction{ .op = .orr_reg, .rd = abi/xReg dst_gpr, .rn = abi/xReg dst_gpr, .rm = abi/xReg abi/scratch_gpr1 }
 
@@ -1934,10 +3305,13 @@ private emitStoreChunkA64 = fun
     else when n > 0.
         emitA64 text (a64/Instruction.movReg (abi/xReg abi/scratch_gpr1) (abi/xReg src_gpr))
         k = local U32 0
+
         while k < n.
             emitStoreToBaseOff text abi/scratch_gpr1 .i8 base_reg (off + I64 k)
+
             when k + 1 < n.
                 emitA64 text a64/Instruction{ .op = .ubfm, .rd = abi/xReg abi/scratch_gpr1, .rn = abi/xReg abi/scratch_gpr1, .imm = 8, .imm2 = 63 }
+
             k <- k + 1
 
 private emitCall = fun
@@ -1964,25 +3338,30 @@ private emitCall = fun
     when ix.op == .call_indirect.
         loadGprTo text ectx alloc ix.a abi/scratch_gpr1
         emitStoreToBaseOff text abi/scratch_gpr1 .i64 .x29 (tmpFpOff ectx 3)
+
     when ix.b.isValid ().
         loadGprTo text ectx alloc ix.b abi/scratch_gpr1
         emitStoreToBaseOff text abi/scratch_gpr1 .i64 .x29 (tmpFpOff ectx 4)
 
     has_sig = ix.aux_u64 != 0
+
     sig_id = if has_sig. /instr/castWrap U32 (ix.aux_u64 - 1) else U32 0
     sig_params = if has_sig. mod.callSigParams sig_id else /mem/emptySlice Rm tgt/AbiParam
     fixed_params : U32 = if has_sig. mod.call_sigs[USize sig_id].fixed_params else 0xFFFFFFFF
     ret_abi = if has_sig. mod.call_sigs[USize sig_id].ret else tgt/AbiParam{}
+
     ret_cls = if
         has_sig
         ret_abi.kind == .by_val
     .
         abi/classifyAgg mod (ids/AggId.fromRaw ret_abi.agg_id) else abi/AapcsAggInfo{}
+
     has_sret = has_sig and ret_abi.kind == .by_val and ret_cls.cls == .indirect_x8
 
     args = f.instArgs ix
     reg_moves = local (/mem/ArrayList R vr/ParallelMove).empty
     defer reg_moves.deinit ()
+
     post_loads = local (/mem/ArrayList R A64PostArg).empty
     defer post_loads.deinit ()
 
@@ -1995,14 +3374,17 @@ private emitCall = fun
     stage_i = local I64 0
     copy_off = local I64 0
     ai = local USize 0
+
     while ai < args.len.
         av = args[ai]
         aty = f.valueType av
         is_byval = has_sig and ai < sig_params.len and sig_params[ai].kind == .by_val
+
         if is_byval.
             aid = ids/AggId.fromRaw sig_params[ai].agg_id
             al = mod.aggs[aid.toUSize ()]
             acls = abi/classifyAgg mod aid
+
             match acls.cls.
                 .hfa_f32 | .hfa_f64 => do
                     fty : tgt/Type = if acls.cls == .hfa_f32. .f32 else .f64
@@ -2010,6 +3392,7 @@ private emitCall = fun
                     if fpr_i + acls.reg_count <= 8.
                         loadGprTo text ectx alloc av abi/scratch_gpr0
                         k = local U8 0
+
                         while k < acls.reg_count.
                             soff = -(I64 ectx.agg_stage_base + stage_i * 8)
                             stage_i <- stage_i + 1
@@ -2017,6 +3400,7 @@ private emitCall = fun
                             emitStoreToBaseOff text abi/scratch_fpr0 fty .x29 soff
                             post_loads.append A64PostArg{ .reg = fpr_i + k, .ty = fty, .fp_off = soff }
                             k <- k + 1
+
                         fpr_i <- fpr_i + acls.reg_count
                     else
                         fpr_i <- 8
@@ -2024,15 +3408,19 @@ private emitCall = fun
                         emitAddBaseOff text abi/scratch_gpr1 .sp (stk_i * 8)
                         emitCopyFixedA64 text ectx al.size
                         stk_i <- stk_i + I64 ((al.size + 7) / 8)
+
                 .gpr_direct => do
                     if gpr_i + acls.reg_count <= 8.
                         loadGprTo text ectx alloc av abi/scratch_gpr0
                         k = local U8 0
+
                         while k < acls.reg_count.
                             soff = -(I64 ectx.agg_stage_base + stage_i * 8)
                             stage_i <- stage_i + 1
                             rem_b = al.size - U32 k * 8
+
                             cn = if rem_b > 8. U32 8 else rem_b
+
                             ;; Load chunk into `x9` (preserved via tmp slot 0) so `x16`/`x17` stay distinct.
                             emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
                             emitLoadChunkA64 text (abi/xReg abi/scratch_gpr0) (I64 k * 8) cn 9
@@ -2040,6 +3428,7 @@ private emitCall = fun
                             emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
                             post_loads.append A64PostArg{ .reg = gpr_i + k, .ty = .i64, .fp_off = soff }
                             k <- k + 1
+
                         gpr_i <- gpr_i + acls.reg_count
                     else
                         gpr_i <- 8
@@ -2047,6 +3436,7 @@ private emitCall = fun
                         emitAddBaseOff text abi/scratch_gpr1 .sp (stk_i * 8)
                         emitCopyFixedA64 text ectx al.size
                         stk_i <- stk_i + I64 ((al.size + 7) / 8)
+
                 .indirect_x8 => do
                     al_sz = I64 (if al.size == 0. U32 8 else al.size)
                     rem = al_sz % 16
@@ -2065,9 +3455,11 @@ private emitCall = fun
                     else
                         emitStoreToBaseOff text abi/scratch_gpr1 .i64 .sp (stk_i * 8)
                         stk_i <- stk_i + 1
+
                 .empty => ()
         else if vr/regClassForType aty == .fpr.
             is_dvar = ectx.is_darwin and has_sig and ai >= USize fixed_params
+
             if not is_dvar and fpr_i < 8.
                 reg_moves.append vr/ParallelMove{ .ty = aty, .src = alloc.locOf av, .dst = vr/locReg .fpr fpr_i }
                 fpr_i <- fpr_i + 1
@@ -2077,6 +3469,7 @@ private emitCall = fun
                 stk_i <- stk_i + 1
         else
             is_dvar = ectx.is_darwin and has_sig and ai >= USize fixed_params
+
             if not is_dvar and gpr_i < 8.
                 reg_moves.append vr/ParallelMove{ .ty = aty, .src = alloc.locOf av, .dst = vr/locReg .gpr gpr_i }
                 gpr_i <- gpr_i + 1
@@ -2084,12 +3477,14 @@ private emitCall = fun
                 loadGprTo text ectx alloc av abi/scratch_gpr0
                 emitStoreToBaseOff text abi/scratch_gpr0 .i64 .sp (stk_i * 8)
                 stk_i <- stk_i + 1
+
         ai <- ai + 1
 
     emitParallelMoves R text ectx (reg_moves.slice ())
 
     pls = post_loads.slice ()
     pli = local USize 0
+
     while pli < pls.len.
         pl = pls[pli]
         emitLoadFromBaseOff text pl.reg pl.ty .x29 pl.fp_off
@@ -2108,6 +3503,7 @@ private emitCall = fun
         aid = ids/AggId.fromRaw ret_abi.agg_id
         al = mod.aggs[aid.toUSize ()]
         emitLoadFromBaseOff text abi/scratch_gpr0 .i64 .x29 (tmpFpOff ectx 4)
+
         match ret_cls.cls.
             .hfa_f32 | .hfa_f64 => do
                 fty : tgt/Type = if ret_cls.cls == .hfa_f32. .f32 else .f64
@@ -2116,13 +3512,17 @@ private emitCall = fun
                 while k < ret_cls.reg_count.
                     emitStoreToBaseOff text k fty (abi/xReg abi/scratch_gpr0) (I64 k * step)
                     k <- k + 1
+
             .gpr_direct => do
                 k = local U8 0
                 while k < ret_cls.reg_count.
                     rem_b = al.size - U32 k * 8
+
                     cn = if rem_b > 8. U32 8 else rem_b
+
                     emitStoreChunkA64 text (abi/xReg abi/scratch_gpr0) (I64 k * 8) cn k
                     k <- k + 1
+
             _ => ()
     else when ix.res0.isValid ().
         if vr/regClassForType ix.ty == .fpr.
@@ -2139,11 +3539,13 @@ private emitBranchTo = fun
     target_blk: ids/BlockId
 -> () with [/mem/ReadWrite Rt, /mem/ReadWrite Re, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     woff = text.bytes.len ()
+
     match kind.
         .b26 => emitA64 text a64/Instruction{ .op = .b, .imm = 0 }
         .b19_cond => emitA64 text a64/Instruction{ .op = .b_cond, .cond = cond, .imm = 0 }
         .cbz_19 => emitA64 text a64/Instruction{ .op = .cbz, .rd = reg, .imm = 0 }
         .cbnz_19 => emitA64 text a64/Instruction{ .op = .cbnz, .rd = reg, .imm = 0 }
+
     ectx.fixups.append BranchFixup{
         .word_off = woff
         .kind = kind
@@ -2177,11 +3579,13 @@ private emitCtrlMetaInst = fun
 ].
     match ix.op.
         .call | .call_indirect => emitCall R text ectx sym_to_obj alloc mod f ix
+
         .jmp => do
             emitParallelMoves R text ectx (alloc.edgeMoves0 bid)
             fallthrough = if next_blk_opt is val nb. nb == ix.target0 else false
             unless fallthrough.
                 emitBranchTo text ectx .b26 .al .x0 ix.target0
+
         .br_if => do
             mvs0 = alloc.edgeMoves0 bid
             mvs1 = alloc.edgeMoves1 bid
@@ -2189,12 +3593,15 @@ private emitCtrlMetaInst = fun
             if cmp_iid.isValid ().
                 cix = f.getInst cmp_iid
                 inv_cc = invCondA64 (emitIcmpFlagsA64 text ectx alloc f cix)
+
                 if mvs0.len == 0.
                     ;; Keep the 26-bit `b` behind a short `b.<inv>` skip so targets beyond +-1 MiB never overflow 19-bit range.
                     emitA64 text a64/Instruction{ .op = .b_cond, .cond = inv_cc, .imm = 8 }
                     emitBranchTo text ectx .b26 .al .x0 ix.target0
                     emitParallelMoves R text ectx mvs1
+
                     fallthrough = if next_blk_opt is val nb. nb == ix.target1 else false
+
                     unless fallthrough.
                         emitBranchTo text ectx .b26 .al .x0 ix.target1
                 else
@@ -2204,23 +3611,30 @@ private emitCtrlMetaInst = fun
                     emitBranchTo text ectx .b26 .al .x0 ix.target0
                     else_off = text.bytes.len ()
                     disp = /instr/castWrap I64 else_off - /instr/castWrap I64 bc_off
+
                     bc_w = match a64/encode a64/Instruction{ .op = .b_cond, .cond = inv_cc, .imm = disp }.
                         .okay w => w
                         .error _ => /ctrl/fail 'A64Encode "b.cond trampoline patch failed"
+
                     sec/patchU32 (text.bytes.slice ()) bc_off bc_w
                     emitParallelMoves R text ectx mvs1
+
                     fallthrough = if next_blk_opt is val nb. nb == ix.target1 else false
+
                     unless fallthrough.
                         emitBranchTo text ectx .b26 .al .x0 ix.target1
             else
                 loadGprTo text ectx alloc ix.a abi/scratch_gpr0
                 emitMaskNarrow text abi/scratch_gpr0 .i8
+
                 if mvs0.len == 0.
                     ;; Use a 26-bit `b` behind a short `cbz` skip so targets beyond +-1 MiB never overflow 19-bit range.
                     emitA64 text a64/Instruction{ .op = .cbz, .rd = abi/wReg abi/scratch_gpr0, .imm = 8 }
                     emitBranchTo text ectx .b26 .al .x0 ix.target0
                     emitParallelMoves R text ectx mvs1
+
                     fallthrough = if next_blk_opt is val nb. nb == ix.target1 else false
+
                     unless fallthrough.
                         emitBranchTo text ectx .b26 .al .x0 ix.target1
                 else
@@ -2230,14 +3644,19 @@ private emitCtrlMetaInst = fun
                     emitBranchTo text ectx .b26 .al .x0 ix.target0
                     else_off = text.bytes.len ()
                     disp = /instr/castWrap I64 else_off - /instr/castWrap I64 cbz_off
+
                     cbz_w = match a64/encode a64/Instruction{ .op = .cbz, .rd = abi/wReg abi/scratch_gpr0, .imm = disp }.
                         .okay w => w
                         .error _ => /ctrl/fail 'A64Encode "cbz trampoline patch failed"
+
                     sec/patchU32 (text.bytes.slice ()) cbz_off cbz_w
                     emitParallelMoves R text ectx mvs1
+
                     fallthrough = if next_blk_opt is val nb. nb == ix.target1 else false
+
                     unless fallthrough.
                         emitBranchTo text ectx .b26 .al .x0 ix.target1
+
         .br_table => do
             jtid = ids/JtId.fromRaw ix.aux_u32
             jt = f.jump_tables[jtid.toUSize ()]
@@ -2288,16 +3707,19 @@ private emitCtrlMetaInst = fun
             while jpi2 < jps_mut.len.
                 jps_mut[jpi2].base_text_off <- adr_off
                 jpi2 <- jpi2 + 1
+
         .ret => do
             if f.abi_ret.kind == .by_val and ix.a.isValid ().
                 aid = ids/AggId.fromRaw f.abi_ret.agg_id
                 al = mod.aggs[aid.toUSize ()]
                 rcls = abi/classifyAgg mod aid
                 loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+
                 match rcls.cls.
                     .indirect_x8 => do
                         emitLoadFromBaseOff text abi/scratch_gpr1 .i64 .x29 (-(I64 ectx.sret_fp_off))
                         emitCopyFixedA64 text ectx al.size
+
                     .hfa_f32 | .hfa_f64 => do
                         fty : tgt/Type = if rcls.cls == .hfa_f32. .f32 else .f64
                         step : I64 = if fty == .f32. 4 else 8
@@ -2305,23 +3727,30 @@ private emitCtrlMetaInst = fun
                         while k < rcls.reg_count.
                             emitLoadFromBaseOff text k fty (abi/xReg abi/scratch_gpr0) (I64 k * step)
                             k <- k + 1
+
                     .gpr_direct => do
                         k = local U8 0
                         while k < rcls.reg_count.
                             rem_b = al.size - U32 k * 8
+
                             cn = if rem_b > 8. U32 8 else rem_b
+
                             emitLoadChunkA64 text (abi/xReg abi/scratch_gpr0) (I64 k * 8) cn k
                             k <- k + 1
+
                     .empty => ()
             else when ix.a.isValid ().
                 rty = f.valueType ix.a
+
                 if vr/regClassForType rty == .fpr.
                     loadFprTo text ectx alloc ix.a rty 0
                 else
                     loadGprTo text ectx alloc ix.a 0
             emitEpilogue text ectx
+
         .trap | .unreachable => do
             emitA64 text a64/Instruction{ .op = .brk, .imm = 1 }
+
         .dbg_value => do
             off = /instr/castWrap U32 (text.bytes.len () - ectx.func_start_off)
             loc = alloc.locOf ix.a
@@ -2335,13 +3764,19 @@ private emitCtrlMetaInst = fun
                 vid = ids/VarId.fromRaw ix.aux_u32
                 vls = ectx.var_locs.slice ()
                 vi = local vls.len
+
                 while vi > 0.
                     vi <- vi - 1
+
                     when vls[vi].var_id == vid and vls[vi].end_off == 0xFFFFFFFF.
                         vls[vi].end_off <- off
+
                         break
+
                 is_sp = loc.kind == .spill
+
                 fp_off = if is_sp. -(ectx.spill_base + /instr/castWrap I32 (loc.spill_slot * 8)) else I32 0
+
                 ectx.var_locs.append cf_mod/VarLocRange{
                     .var_id = vid
                     .start_off = off
@@ -2350,14 +3785,19 @@ private emitCtrlMetaInst = fun
                     .fp_off = fp_off
                     .is_slot = is_sp
                 }
+
         .dbg_declare => when ectx.debug_info == .full.
             s_raw = /instr/castWrap U32 (ix.aux_u64 band 0xFFFFFFFF)
             b_off = /instr/castWrap I32 (ix.aux_u64 bshr 32)
+
             when USize s_raw < ectx.slot_fp_off.len ().
                 s_off = ectx.slot_fp_off[USize s_raw]
+
                 when s_off != 0.
                     cur_off = /instr/castWrap U32 (text.bytes.len () - ectx.func_start_off)
+
                     st_off = if cur_off > ectx.prolog_end. cur_off else ectx.prolog_end
+
                     ectx.var_locs.append cf_mod/VarLocRange{
                         .var_id = ids/VarId.fromRaw ix.aux_u32
                         .start_off = st_off
@@ -2365,983 +3805,36 @@ private emitCtrlMetaInst = fun
                         .fp_off = s_off + b_off
                         .is_slot = true
                     }
+
         .frame_note => when ectx.debug_info == .full.
             off = /instr/castWrap U32 (text.bytes.len () - ectx.func_start_off)
+
             kind : op/FrameNoteKind = match ix.aux_u32.
                 1 => .cont_entry
                 2 => .cont_suspend
                 3 => .effect_handler
                 4 => .ev_slot_bind
                 _ => .safepoint
+
             ectx.frame_notes.append cf_mod/FrameNoteRecord{
                 .pc_off = off
                 .kind = kind
                 .tag = ix.aux_u64
             }
+
         _ => ()
 
-;;; Populates symbols and static data sections of `mod` into `obj` for `aarch64`.
-public prepareIntoObj = fun
-    R: Region
-    mod: ptr $Rmod (m/Module $Rm)
-    obj: ptr $Ro (sec/ObjFile R)
-    sym_to_obj: ptr $Rso (/mem/ArrayList R U32)
-    out_text_idx: ptr $Rt U32
-    out_rodata_idx: ptr $Rro U32
--> () with [
-    /mem/Read Rmod
-    /mem/Read Rm
-    /mem/ReadWrite Ro
-    /mem/ReadWrite Rso
-    /mem/ReadWrite Rt
-    /mem/ReadWrite Rro
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    text_idx = obj.getOrCreateSection ".text" .text 16
-    rodata_idx = obj.getOrCreateSection ".rodata" .rodata 16
-    out_text_idx.* <- text_idx
-    out_rodata_idx.* <- rodata_idx
-    is_pic = tgt/isPic mod.target
-    is_darwin = mod.target.os == .macos
-
-    nsyms = mod.symbols.len ()
-    sym_to_obj.ensureCapacity nsyms
-    has_tls = local false
-    syi = local USize 0
-    while syi < nsyms.
-        sym = mod.symbols[syi]
-        when sym.is_tls. has_tls <- true
-        oid = obj.getOrAddSym (mod.getStr sym.name) sym.kind sym.linkage sym.is_tls
-        sym_to_obj.append oid
-        syi <- syi + 1
-    tlv_bootstrap_sym = local U32 0xFFFFFFFF
-    when is_darwin and has_tls.
-        tlv_bootstrap_sym <- obj.getOrAddSym "_tlv_bootstrap" .func .import false
-
-    ;; Emit static data sections.
-    ds = mod.data.slice ()
-    di = local USize 0
-    while di < ds.len.
-        d = ds[di]
-        d_rels = mod.dataRelocs (ids/DataId.fromUSize di)
-        has_abs_reloc = local false
-        when d.kind == .rodata and is_pic and mod.target.os != .windows and d_rels.len > 0.
-            dri = local USize 0
-            while dri < d_rels.len.
-                when d_rels[dri].kind == .abs64.
-                    has_abs_reloc <- true
-                    break
-                dri <- dri + 1
-        sec_idx : U32 = match d.kind.
-            .rodata => if has_abs_reloc. obj.getOrCreateSection ".data.rel.ro" .data d.align else rodata_idx
-            .data => obj.getOrCreateSection ".data" .data d.align
-            .bss => obj.getOrCreateSection ".bss" .bss d.align
-            .tdata => obj.getOrCreateSection ".tdata" .tdata d.align
-            .tbss => obj.getOrCreateSection ".tbss" .tbss d.align
-            .init_array => obj.getOrCreateSection ".init_array" .init_array 8
-            .custom => if d.section_name.isValid ().
-                obj.getOrCreateSection (mod.getStr d.section_name) .custom_ro d.align
-            else
-                rodata_idx
-        oid = sym_to_obj[d.sym.toUSize ()]
-        if is_darwin and (d.kind == .tdata or d.kind == .tbss).
-            sp_init = obj.getSectionPtr sec_idx
-            init_off = sp_init.alignTo d.align 0
-            init_sz = if d.kind == .tbss. d.zero_len else U64 (mod.dataBytes (ids/DataId.fromUSize di)).len
-            if d.kind == .tbss.
-                sp_init.zero_len <- sp_init.zero_len + d.zero_len
-            else
-                sp_init.bytes.appendSlice (mod.dataBytes (ids/DataId.fromUSize di))
-            inm = local (/mem/ArrayList R U8).empty
-            inm.appendSlice (mod.symName d.sym)
-            inm.appendSlice "$tlv$init"
-            init_oid = obj.getOrAddSym (inm.slice ()) .data .internal false
-            inm.deinit ()
-            obj.defineSym init_oid sec_idx init_off init_sz
-            tlv_sec = obj.getOrCreateSection "__thread_vars" .tlv_vars 8
-            sp_tlv = obj.getSectionPtr tlv_sec
-            tlv_off = sp_tlv.alignTo 8 0
-            z24 = local [U8 0] ** 24
-            sp_tlv.bytes.appendSlice (@z24)[0 ..< 24]
-            sp_tlv.relocs.append sec/ObjReloc{ .offset = tlv_off, .sym_idx = tlv_bootstrap_sym, .addend = 0, .kind = .abs64 }
-            sp_tlv.relocs.append sec/ObjReloc{ .offset = tlv_off + 16, .sym_idx = init_oid, .addend = 0, .kind = .abs64 }
-            obj.defineSym oid tlv_sec tlv_off 24
-        else
-            sp = obj.getSectionPtr sec_idx
-            off = sp.alignTo d.align 0
-            if d.kind == .bss or d.kind == .tbss.
-                sp.zero_len <- sp.zero_len + d.zero_len
-                obj.defineSym oid sec_idx off d.zero_len
-            else
-                bs = mod.dataBytes (ids/DataId.fromUSize di)
-                sp.bytes.appendSlice bs
-                obj.defineSym oid sec_idx off (U64 bs.len)
-                rels = mod.dataRelocs (ids/DataId.fromUSize di)
-                ri = local USize 0
-                while ri < rels.len.
-                    r = rels[ri]
-                    sp.relocs.append sec/ObjReloc{
-                        .offset = off + U64 r.offset
-                        .sym_idx = sym_to_obj[r.target.toUSize ()]
-                        .addend = r.addend
-                        .kind = if r.kind == .abs64. .abs64 else .pc32
-                    }
-                    ri <- ri + 1
-        di <- di + 1
-
-;;; Prepares shared object file sections, symbols, and static data for staged `aarch64` compilation.
-public prepareObj = fun
-    R: Region
-    mod: ptr $Rmod (m/Module $Rm)
--> cf_mod/PreparedObj R with [
-    /mem/Read Rmod
-    /mem/Read Rm
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    prep = local (cf_mod/PreparedObj R).init mod.target
-    unwind defer prep.deinit ()
-    prepareIntoObj R mod @prep.obj @prep.sym_to_obj @prep.text_idx @prep.rodata_idx
-    prep
-
-;;; Compiles one `aarch64` SSA function independently into a self-contained `CompiledFunc R`,
-;;; allocating temporary analysis/regalloc/emission scratch in `Rs`.
-public compileFuncWithPipeline = fun
-    R: Region
-    Rs: Region
-    mod: ptr $Rmod (m/Module $Rm)
-    sym_to_obj: ptr $Rsym slice U32
-    fid: ids/FuncId
-    verify_ir: Bool
-    opt_level: pipe/OptLevel
-    debug_info: tgt/DebugInfoLevel
--> cf_mod/CompiledFunc R with [
-    /mem/Read Rmod
-    /mem/Read Rsym
-    /mem/ReadWrite Rm
-    /mem/Alloc Rm
-    /mem/ReadWrite Rs
-    /mem/Alloc Rs
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    out = local (cf_mod/CompiledFunc R).empty
-    unwind defer out.deinit ()
-
-    is_pic = tgt/isPic mod.target
-    is_darwin = mod.target.os == .macos
-    bank_cfg = local abi/aarch64RegBankConfig ()
-    when is_darwin. bank_cfg.tls_is_call <- true
-    f = mod.getFuncPtr fid
-
-    ;; Naked functions emit raw assembled `.inline_asm` blocks directly with zero prologue/epilogue.
-    when f.is_naked.
-        local_text = local (sec/ObjSection Rs).empty
-        defer local_text.deinit ()
-        when f.entry.isValid () and f.entry.toUSize () < f.blockCount ().
-            cur_i = local f.blocks[f.entry.toUSize ()].first
-            while cur_i.isValid ().
-                ix = f.getInst cur_i
-                when ix.op == .inline_asm.
-                    desc = f.inline_asms[USize ix.aux_u32]
-                    tmpl = f.asmBytes desc.template_start desc.template_len
-                    emitAssembledBlockA64 Rs @local_text sym_to_obj f ix.aux_u32 tmpl
-                cur_i <- ix.next
-        out.func_idx <- fid.raw ()
-        out.func_sym_idx <- sym_to_obj[f.sym.toUSize ()]
-        out.code_size <- /instr/castWrap U32 (local_text.bytes.len ())
-        out.text_bytes.appendSlice (local_text.bytes.slice ())
-        out.text_relocs.appendSlice (local_text.relocs.slice ())
-        out.cfi <- eh/FuncCfi{
-            .func_sym_idx = out.func_sym_idx
-            .func_size = out.code_size
-            .push_fp_end = 0
-            .set_fp_end = 0
-            .save_end_off = 0
-        }
-        return out
-
-    when verify_ir.
-        nb = f.blockCount ()
-        when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb or f.blocks[f.entry.toUSize ()].dead.
-            out.verify_res <- ver/verifyFunc Rs mod fid
-            return out
-    cinfo = local cfg/analyzeWithOpts Rs f cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
-    defer cinfo.deinit ()
-
-    when verify_ir.
-        vr_res = ver/verifyFuncWithCfg Rs mod fid @cinfo
-        unless ver/isOk vr_res.
-            out.verify_res <- vr_res
-            return out
-
-    when opt_level != .none.
-        pipe/optimizeFuncWithCfg Rs f @cinfo opt_level (debug_info == .full and opt_level != .full)
-
-    alloc = local ra/allocateWithCfg Rs f bank_cfg @cinfo
-    defer alloc.deinit ()
-
-    ectx = local (EmitCtx Rs){
-        .is_pic = is_pic
-        .is_darwin = is_darwin
-        .func_sym_idx = sym_to_obj[f.sym.toUSize ()]
-    }
-    defer ectx.deinit ()
-
-    ;; Compute stack frame layout below `x29` (FP).
-    cur_depth = local I32 0
-    ectx.callee_gpr_base <- 8
-    ci = local USize 0
-    while ci < 10.
-        r = abi/calleeGpr ci
-        when alloc.used_callee_gpr_mask band (U64 1 bshl U64 r) != 0.
-            ectx.saved_gprs[USize ectx.saved_gpr_count] <- r
-            ectx.saved_gpr_count <- ectx.saved_gpr_count + 1
-            cur_depth <- cur_depth + 8
-        ci <- ci + 1
-
-    ectx.callee_fpr_base <- cur_depth + 8
-    cfi_i = local USize 0
-    while cfi_i < 8.
-        r = abi/calleeFpr cfi_i
-        when alloc.used_callee_fpr_mask band (U64 1 bshl U64 r) != 0.
-            ectx.saved_fprs[USize ectx.saved_fpr_count] <- r
-            ectx.saved_fpr_count <- ectx.saved_fpr_count + 1
-            cur_depth <- cur_depth + 8
-        cfi_i <- cfi_i + 1
-
-    ;; Reserve 5 internal temp-save slots (40 bytes) for LL/SC, rem, memcpy, call_indirect, ret_ptr.
-    ectx.tmp_save_base <- cur_depth + 8
-    cur_depth <- cur_depth + 40
-
-    ;; Reserve `x8` sret save slot when returning a >16B aggregate.
-    fn_ret_cls = if f.abi_ret.kind == .by_val. abi/classifyAgg mod (ids/AggId.fromRaw f.abi_ret.agg_id) else abi/AapcsAggInfo{}
-    fn_has_sret = f.abi_ret.kind == .by_val and fn_ret_cls.cls == .indirect_x8
-    when fn_has_sret.
-        cur_depth <- cur_depth + 8
-        ectx.sret_fp_off <- cur_depth
-
-    ;; Reserve callee-side local copy slots for register-passed `.by_val` aggregate parameters.
-    eparams = f.blockParams f.entry
-    abi_ps = f.abi_params.slice ()
-    ectx.param_agg_fp_off.ensureCapacity eparams.len
-    pi_sz = local USize 0
-    while pi_sz < eparams.len.
-        if pi_sz < abi_ps.len and abi_ps[pi_sz].kind == .by_val.
-            aid = ids/AggId.fromRaw abi_ps[pi_sz].agg_id
-            al = mod.aggs[aid.toUSize ()]
-            acls = abi/classifyAgg mod aid
-            if acls.cls != .indirect_x8 and al.size > 0.
-                al_a = /instr/castWrap I32 (if al.align < 8. U32 8 else al.align)
-                al_s = /instr/castWrap I32 (if al.size < 8. U32 8 else al.size)
-                cur_depth <- cur_depth + al_s
-                rem_a = cur_depth % al_a
-                when rem_a != 0. cur_depth <- cur_depth + (al_a - rem_a)
-                ectx.param_agg_fp_off.append cur_depth
-            else
-                ectx.param_agg_fp_off.append 0
-        else
-            ectx.param_agg_fp_off.append 0
-        pi_sz <- pi_sz + 1
-
-    ;; Regalloc spill slots.
-    ectx.spill_base <- cur_depth + 8
-    cur_depth <- cur_depth + /instr/castWrap I32 (alloc.num_spill_slots * 8)
-
-    ;; Scan reachable blocks for outgoing call frame requirements.
-    max_out_stk = local I32 0
-    max_stage_slots = local U32 0
-    max_agg_copy = local I32 0
-    rpo = cinfo.rpo_order.slice ()
-    ri_s = local USize 0
-    while ri_s < rpo.len.
-        cur_i = local f.blocks[rpo[ri_s].toUSize ()].first
-        while cur_i.isValid ().
-            ix = f.getInst cur_i
-            when ix.op == .call or ix.op == .call_indirect.
-                cargs = f.instArgs ix
-                has_sig = ix.aux_u64 != 0
-                sig_id = if has_sig. /instr/castWrap U32 (ix.aux_u64 - 1) else U32 0
-                sig_ps = if has_sig. mod.callSigParams sig_id else /mem/emptySlice Rm tgt/AbiParam
-                fixed_p : U32 = if has_sig. mod.call_sigs[USize sig_id].fixed_params else 0xFFFFFFFF
-                cg = local USize 0
-                cf = local USize 0
-                cs = local I32 0
-                st = local U32 0
-                cp = local I32 0
-                cai = local USize 0
-                while cai < cargs.len.
-                    if has_sig and cai < sig_ps.len and sig_ps[cai].kind == .by_val.
-                        aid = ids/AggId.fromRaw sig_ps[cai].agg_id
-                        al = mod.aggs[aid.toUSize ()]
-                        acls = abi/classifyAgg mod aid
-                        match acls.cls.
-                            .hfa_f32 | .hfa_f64 => do
-                                if cf + USize acls.reg_count <= 8.
-                                    cf <- cf + USize acls.reg_count
-                                    st <- st + U32 acls.reg_count
-                                else
-                                    cf <- 8
-                                    cs <- cs + /instr/castWrap I32 ((al.size + 7) / 8)
-                            .gpr_direct => do
-                                if cg + USize acls.reg_count <= 8.
-                                    cg <- cg + USize acls.reg_count
-                                    st <- st + U32 acls.reg_count
-                                else
-                                    cg <- 8
-                                    cs <- cs + /instr/castWrap I32 ((al.size + 7) / 8)
-                            .indirect_x8 => do
-                                al_sz = /instr/castWrap I32 (if al.size == 0. U32 8 else al.size)
-                                rem_c = al_sz % 16
-                                cp <- cp + al_sz + (if rem_c != 0. 16 - rem_c else I32 0)
-                                if cg < 8.
-                                    cg <- cg + 1
-                                    st <- st + 1
-                                else
-                                    cs <- cs + 1
-                            .empty => ()
-                    else if vr/regClassForType (f.valueType cargs[cai]) == .fpr.
-                        is_dv = is_darwin and has_sig and cai >= USize fixed_p
-                        if not is_dv and cf < 8. cf <- cf + 1 else cs <- cs + 1
-                    else
-                        is_dv = is_darwin and has_sig and cai >= USize fixed_p
-                        if not is_dv and cg < 8. cg <- cg + 1 else cs <- cs + 1
-                    cai <- cai + 1
-                when cs * 8 > max_out_stk. max_out_stk <- cs * 8
-                when st > max_stage_slots. max_stage_slots <- st
-                when cp > max_agg_copy. max_agg_copy <- cp
-            cur_i <- ix.next
-        ri_s <- ri_s + 1
-
-    ;; User stack slots: skip dead slots and color non-escaping slots by CFG liveness.
-    vr/layoutStackSlots Rs mod f @cinfo @cur_depth @ectx.slot_fp_off
-    when max_stage_slots > 0.
-        ectx.agg_stage_base <- cur_depth + 8
-        cur_depth <- cur_depth + /instr/castWrap I32 (max_stage_slots * 8)
-    when max_agg_copy > 0.
-        rem_ac = cur_depth % 16
-        when rem_ac != 0. cur_depth <- cur_depth + (16 - rem_ac)
-        ectx.agg_copy_base <- cur_depth
-        cur_depth <- cur_depth + max_agg_copy
-    cur_depth <- cur_depth + max_out_stk
-
-    rem16 = cur_depth % 16
-    when rem16 != 0. cur_depth <- cur_depth + (16 - rem16)
-    ectx.frame_size <- cur_depth
-
-    local_text = local (sec/ObjSection Rs).empty
-    defer local_text.deinit ()
-    ectx.func_start_off <- 0
-    ectx.debug_info <- debug_info
-
-    ;; Prologue: `stp x29, x30, [sp, #-16]! ; mov x29, sp ; sub sp, sp, #frame_size`.
-    emitA64 @local_text a64/Instruction{ .op = .stp, .rd = .x29, .rm = .x30, .rn = .sp, .imm = -16, .addr_mode = .pre }
-    emitA64 @local_text (a64/Instruction.movReg .x29 .sp)
-    fp_end = /instr/castWrap U32 (local_text.bytes.len ())
-    when ectx.frame_size > 0.
-        if ectx.frame_size <= 4095.
-            emitA64 @local_text a64/Instruction{ .op = .sub_imm, .rd = .sp, .rn = .sp, .imm = I64 ectx.frame_size }
-        else
-            loadImm64 @local_text abi/scratch_gpr0 (U64 (/instr/castWrap U32 ectx.frame_size))
-            emitA64 @local_text a64/Instruction{ .op = .sub_ext, .rd = .sp, .rn = .sp, .rm = abi/xReg abi/scratch_gpr0, .extend = .uxtx }
-
-    cfi = local eh/FuncCfi{
-        .func_sym_idx = ectx.func_sym_idx
-        .set_fp_end = fp_end
-        .saved_regs_count = 2
-    }
-    cfi.saved_dwarf_reg[0] <- 29
-    cfi.saved_cfa_off[0] <- 16
-    cfi.saved_dwarf_reg[1] <- 30
-    cfi.saved_cfa_off[1] <- 8
-
-    gi = local USize 0
-    while gi < USize ectx.saved_gpr_count.
-        off = -(I64 ectx.callee_gpr_base + /instr/castWrap I64 gi * 8)
-        emitStoreToBaseOff @local_text ectx.saved_gprs[gi] .i64 .x29 off
-        when cfi.saved_regs_count < 16.
-            k = USize cfi.saved_regs_count
-            cfi.saved_dwarf_reg[k] <- ectx.saved_gprs[gi]
-            cfi.saved_cfa_off[k] <- /instr/castWrap U32 (16 + ectx.callee_gpr_base + /instr/castWrap I32 gi * 8)
-            cfi.saved_regs_count <- cfi.saved_regs_count + 1
-        gi <- gi + 1
-    fi2 = local USize 0
-    while fi2 < USize ectx.saved_fpr_count.
-        off = -(I64 ectx.callee_fpr_base + /instr/castWrap I64 fi2 * 8)
-        emitStoreToBaseOff @local_text ectx.saved_fprs[fi2] .f64 .x29 off
-        fi2 <- fi2 + 1
-    ectx.prolog_end <- /instr/castWrap U32 (local_text.bytes.len ())
-
-    ;; Save `x8` indirect result pointer before moving incoming arguments.
-    when fn_has_sret.
-        emitStoreToBaseOff @local_text 8 .i64 .x29 (-(I64 ectx.sret_fp_off))
-
-    ;; Move incoming AAPCS64 parameters (`x0..x7`, `v0..v7`, `[x29 + 16 + k*8]`) in 3 no-clobber phases.
-    in_moves = local (/mem/ArrayList Rs vr/ParallelMove).empty
-    defer in_moves.deinit ()
-    in_def = local (/mem/ArrayList Rs A64IncomingDef).empty
-    defer in_def.deinit ()
-    eg = local U8 0
-    ef = local U8 0
-    es = local I64 0
-    epi = local USize 0
-    while epi < eparams.len.
-        pv = eparams[epi]
-        pty = f.valueType pv
-        dst_loc = alloc.locOf pv
-        is_byval = epi < abi_ps.len and abi_ps[epi].kind == .by_val
-        if is_byval.
-            aid = ids/AggId.fromRaw abi_ps[epi].agg_id
-            al = mod.aggs[aid.toUSize ()]
-            acls = abi/classifyAgg mod aid
-            match acls.cls.
-                .hfa_f32 | .hfa_f64 => do
-                    fty : tgt/Type = if acls.cls == .hfa_f32. .f32 else .f64
-                    step : I64 = if fty == .f32. 4 else 8
-                    if ef + acls.reg_count <= 8.
-                        off = -(I64 ectx.param_agg_fp_off[epi])
-                        k = local U8 0
-                        while k < acls.reg_count.
-                            emitStoreToBaseOff @local_text (ef + k) fty .x29 (off + I64 k * step)
-                            k <- k + 1
-                        ef <- ef + acls.reg_count
-                        in_def.append A64IncomingDef{ .kind = 2, .val = pv, .ty = .ptr, .fp_off = off }
-                    else
-                        ef <- 8
-                        in_def.append A64IncomingDef{ .kind = 2, .val = pv, .ty = .ptr, .fp_off = 16 + es * 8 }
-                        es <- es + I64 ((al.size + 7) / 8)
-                .gpr_direct => do
-                    if eg + acls.reg_count <= 8.
-                        off = -(I64 ectx.param_agg_fp_off[epi])
-                        k = local U8 0
-                        while k < acls.reg_count.
-                            rem_b = al.size - U32 k * 8
-                            cn = if rem_b > 8. U32 8 else rem_b
-                            emitStoreChunkA64 @local_text .x29 (off + I64 k * 8) cn (eg + k)
-                            k <- k + 1
-                        eg <- eg + acls.reg_count
-                        in_def.append A64IncomingDef{ .kind = 2, .val = pv, .ty = .ptr, .fp_off = off }
-                    else
-                        eg <- 8
-                        in_def.append A64IncomingDef{ .kind = 2, .val = pv, .ty = .ptr, .fp_off = 16 + es * 8 }
-                        es <- es + I64 ((al.size + 7) / 8)
-                .indirect_x8 => do
-                    if eg < 8.
-                        in_moves.append vr/ParallelMove{ .ty = .ptr, .src = vr/locReg .gpr eg, .dst = dst_loc }
-                        eg <- eg + 1
-                    else
-                        in_def.append A64IncomingDef{ .kind = 0, .val = pv, .ty = .ptr, .fp_off = 16 + es * 8 }
-                        es <- es + 1
-                .empty => ()
-        else if vr/regClassForType pty == .fpr.
-            if ef < 8.
-                in_moves.append vr/ParallelMove{ .ty = pty, .src = vr/locReg .fpr ef, .dst = dst_loc }
-                ef <- ef + 1
-            else
-                in_def.append A64IncomingDef{ .kind = 1, .val = pv, .ty = pty, .fp_off = 16 + es * 8 }
-                es <- es + 1
-        else
-            if eg < 8.
-                in_moves.append vr/ParallelMove{ .ty = pty, .src = vr/locReg .gpr eg, .dst = dst_loc }
-                eg <- eg + 1
-            else
-                in_def.append A64IncomingDef{ .kind = 0, .val = pv, .ty = pty, .fp_off = 16 + es * 8 }
-                es <- es + 1
-        epi <- epi + 1
-    emitParallelMoves Rs @local_text @ectx (in_moves.slice ())
-    dfs = in_def.slice ()
-    dfi = local USize 0
-    while dfi < dfs.len.
-        d = dfs[dfi]
-        if d.kind == 0.
-            emitLoadFromBaseOff @local_text abi/scratch_gpr0 .i64 .x29 d.fp_off
-            storeGprFrom @local_text @ectx @alloc abi/scratch_gpr0 d.val
-        else if d.kind == 1.
-            emitLoadFromBaseOff @local_text abi/scratch_fpr0 d.ty .x29 d.fp_off
-            storeFprFrom @local_text @ectx @alloc abi/scratch_fpr0 d.val d.ty
-        else
-            emitAddBaseOff @local_text abi/scratch_gpr0 .x29 d.fp_off
-            storeGprFrom @local_text @ectx @alloc abi/scratch_gpr0 d.val
-        dfi <- dfi + 1
-
-    ;; Precompute fused compare-branches and all-folded `.iconst`/`.slot_addr` instructions so
-    ;; single-use comparisons and immediate/slot operands do not emit dead materialization code.
-    nb = f.blockCount ()
-    ni_tot = f.insts.len ()
-    nv_tot = f.valueCount ()
-    ectx.skip_inst.resizeFill ni_tot false
-    ectx.fused_br_cmp.resizeFill nb ids/InstId.invalid
-    val_uses_buf = local (/mem/ArrayList Rs U32).empty
-    defer val_uses_buf.deinit ()
-    folded_uses_buf = local (/mem/ArrayList Rs U32).empty
-    defer folded_uses_buf.deinit ()
-    val_uses_buf.resizeFill nv_tot 0
-    folded_uses_buf.resizeFill nv_tot 0
-    vu_sl = val_uses_buf.slice ()
-    fu_sl = folded_uses_buf.slice ()
-    skip_sl = ectx.skip_inst.slice ()
-    fused_sl = ectx.fused_br_cmp.slice ()
-
-    ri0 = local USize 0
-    while ri0 < rpo.len.
-        b_id0 = rpo[ri0]
-        ci0 = local f.blocks[b_id0.toUSize ()].first
-        while ci0.isValid ().
-            ix0 = f.getInst ci0
-            unless ix0.removed.
-                when
-                    ix0.a.isValid ()
-                    ix0.a.toUSize () < nv_tot
-                .
-                    vu_sl[ix0.a.toUSize ()] <- vu_sl[ix0.a.toUSize ()] + 1
-                when
-                    ix0.b.isValid ()
-                    ix0.b.toUSize () < nv_tot
-                .
-                    vu_sl[ix0.b.toUSize ()] <- vu_sl[ix0.b.toUSize ()] + 1
-                when
-                    ix0.c.isValid ()
-                    ix0.c.toUSize () < nv_tot
-                .
-                    vu_sl[ix0.c.toUSize ()] <- vu_sl[ix0.c.toUSize ()] + 1
-                iargs = f.instArgs ix0
-                ai0 = local USize 0
-                while ai0 < iargs.len.
-                    av = iargs[ai0]
-                    when
-                        av.isValid ()
-                        av.toUSize () < nv_tot
-                    .
-                        vu_sl[av.toUSize ()] <- vu_sl[av.toUSize ()] + 1
-                    ai0 <- ai0 + 1
-            ci0 <- ix0.next
-        ri0 <- ri0 + 1
-
-    ri1 = local USize 0
-    while ri1 < rpo.len.
-        b_id1 = rpo[ri1]
-        prev_nd = local ids/InstId.invalid
-        ci1 = local f.blocks[b_id1.toUSize ()].first
-        while ci1.isValid ().
-            ix1 = f.getInst ci1
-            unless ix1.removed or op/isDebugMetaOp ix1.op.
-                match ix1.op.
-                    .add => do
-                        if tryImm12U f ix1.b is val _.
-                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
-                        else when tryImm12U f ix1.a is val _.
-                            fu_sl[ix1.a.toUSize ()] <- fu_sl[ix1.a.toUSize ()] + 1
-                    .sub => do
-                        when tryImm12U f ix1.b is val _.
-                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
-                    .shl | .lshr | .ashr => do
-                        when
-                            ix1.ty == .i32 or ix1.ty == .i64 or ix1.ty == .ptr
-                            tryConstI64 f ix1.b is val _
-                        .
-                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
-                    .icmp => do
-                        op_ty = f.valueType ix1.a
-                        if tryIcmpImm12 f ix1.b op_ty is val _.
-                            fu_sl[ix1.b.toUSize ()] <- fu_sl[ix1.b.toUSize ()] + 1
-                        else when tryIcmpImm12 f ix1.a op_ty is val _.
-                            fu_sl[ix1.a.toUSize ()] <- fu_sl[ix1.a.toUSize ()] + 1
-                    .load | .store => do
-                        off1 = /refl/bitCast I64 ix1.aux_u64
-                        when tryFoldSlotFpOff @ectx f ix1.a off1 is val _.
-                            fu_sl[ix1.a.toUSize ()] <- fu_sl[ix1.a.toUSize ()] + 1
-                    .memcpy => do
-                        when tryConstI64 f ix1.c is val clen, clen >= 0, clen <= 128.
-                            fu_sl[ix1.c.toUSize ()] <- fu_sl[ix1.c.toUSize ()] + 1
-                    .br_if => when prev_nd.isValid ().
-                        pix = f.getInst prev_nd
-                        when pix.op == .icmp and pix.res0 == ix1.a and vu_sl[ix1.a.toUSize ()] == 1.
-                            skip_sl[prev_nd.toUSize ()] <- true
-                            fused_sl[b_id1.toUSize ()] <- prev_nd
-                    _ => ()
-                prev_nd <- ci1
-            ci1 <- ix1.next
-        ri1 <- ri1 + 1
-
-    ii_sk = local USize 0
-    while ii_sk < ni_tot.
-        ix_s = f.getInst (ids/InstId.fromUSize ii_sk)
-        when
-            not ix_s.removed
-            ix_s.op == .iconst or ix_s.op == .slot_addr
-            ix_s.res0.isValid ()
-        .
-            rv_u = ix_s.res0.toUSize ()
-            when rv_u < nv_tot and vu_sl[rv_u] > 0 and fu_sl[rv_u] == vu_sl[rv_u].
-                skip_sl[ii_sk] <- true
-        ii_sk <- ii_sk + 1
-
-    ;; Emit basic blocks in RPO order.
-    ectx.block_off.ensureCapacity nb
-    b0 = local USize 0
-    while b0 < nb.
-        ectx.block_off.append 0
-        b0 <- b0 + 1
-
-    ri = local USize 0
-    while ri < rpo.len.
-        bid = rpo[ri]
-        next_blk : opt ids/BlockId = if ri + 1 < rpo.len. rpo[ri + 1] else null
-        (ectx.block_off.slice ())[bid.toUSize ()] <- local_text.bytes.len ()
-        cur_i = local f.blocks[bid.toUSize ()].first
-        while cur_i.isValid ().
-            ix = f.getInst cur_i
-            when ectx.skip_inst[cur_i.toUSize ()].
-                cur_i <- ix.next
-                continue
-            when ectx.debug_info != .none and not op/isDebugMetaOp ix.op and op/hasSourceLoc ix.loc.
-                when ix.loc.file_id != ectx.last_loc_file or ix.loc.line != ectx.last_loc_line or ix.loc.col != ectx.last_loc_col.
-                    pc_off = /instr/castWrap U32 (local_text.bytes.len () - ectx.func_start_off)
-                    n_pl = ectx.pc_locs.len ()
-                    if n_pl > 0 and ectx.pc_locs[n_pl - 1].pc_off == pc_off.
-                        (ectx.pc_locs.slice ())[n_pl - 1].loc <- ix.loc
-                    else
-                        ectx.pc_locs.append cf_mod/PcLoc{ .pc_off = pc_off, .loc = ix.loc }
-                    ectx.last_loc_file <- ix.loc.file_id
-                    ectx.last_loc_line <- ix.loc.line
-                    ectx.last_loc_col <- ix.loc.col
-            oc = U8 ix.op
-            if oc <= 28.
-                emitIntBitInst @local_text @ectx @alloc f ix
-            else if oc <= 55.
-                emitFloatConvInst @local_text @ectx @alloc f ix
-            else if oc >= 82.
-                emitSimdInst @local_text @ectx @alloc f ix
-            else if oc <= 67 or oc >= 79.
-                emitMemAtomicInst @local_text @ectx sym_to_obj @alloc mod f ix
-            else
-                emitCtrlMetaInst Rs @local_text @ectx sym_to_obj @alloc mod f bid next_blk ix
-            when
-                ectx.debug_info == .full
-                not op/isDebugMetaOp ix.op
-                ectx.var_locs.len () > 0
-            .
-                clob_off = /instr/castWrap U32 (local_text.bytes.len () - ectx.func_start_off)
-                vls_c = ectx.var_locs.slice ()
-                if ix.op == .call or ix.op == .call_indirect.
-                    vci = local USize 0
-                    while vci < vls_c.len.
-                        when
-                            vls_c[vci].end_off == 0xFFFFFFFF
-                            not vls_c[vci].is_slot
-                            vls_c[vci].loc.kind == .reg
-                        .
-                            r_id = vls_c[vci].loc.reg
-                            r_cls = vls_c[vci].loc.cls
-                            is_saved = local false
-                            if r_cls == .gpr.
-                                sci_c = local USize 0
-                                while sci_c < USize ectx.saved_gpr_count.
-                                    when ectx.saved_gprs[sci_c] == r_id. is_saved <- true; break
-                                    sci_c <- sci_c + 1
-                            else
-                                sfi_c = local USize 0
-                                while sfi_c < USize ectx.saved_fpr_count.
-                                    when ectx.saved_fprs[sfi_c] == r_id. is_saved <- true; break
-                                    sfi_c <- sfi_c + 1
-                            unless is_saved.
-                                vls_c[vci].end_off <- clob_off
-                        vci <- vci + 1
-                else when ix.res0.isValid ().
-                    rloc = alloc.locOf ix.res0
-                    when rloc.kind == .reg.
-                        vci = local USize 0
-                        while vci < vls_c.len.
-                            when
-                                vls_c[vci].end_off == 0xFFFFFFFF
-                                not vls_c[vci].is_slot
-                                vls_c[vci].loc.kind == .reg
-                                vls_c[vci].loc.cls == rloc.cls
-                                vls_c[vci].loc.reg == rloc.reg
-                            .
-                                vls_c[vci].end_off <- clob_off
-                            vci <- vci + 1
-            cur_i <- ix.next
-        ri <- ri + 1
-
-    ;; Pass 2: patch all intra-function branch displacements (`b`, `b.cond`, `cbz`, `cbnz`).
-    fxs = ectx.fixups.slice ()
-    fxi = local USize 0
-    while fxi < fxs.len.
-        fx = fxs[fxi]
-        tgt_off = ectx.block_off[fx.target_blk.toUSize ()]
-        disp = /instr/castWrap I64 tgt_off - /instr/castWrap I64 fx.word_off
-        patched_ix = match fx.kind.
-            .b26 => a64/Instruction{ .op = .b, .imm = disp }
-            .b19_cond => a64/Instruction{ .op = .b_cond, .cond = fx.cond, .imm = disp }
-            .cbz_19 => a64/Instruction{ .op = .cbz, .rd = fx.reg, .imm = disp }
-            .cbnz_19 => a64/Instruction{ .op = .cbnz, .rd = fx.reg, .imm = disp }
-        word = match a64/encode patched_ix.
-            .okay w => w
-            .error _ => /ctrl/fail 'A64Encode "failed to patch aarch64 branch offset"
-        sec/patchU32 (local_text.bytes.slice ()) fx.word_off word
-        fxi <- fxi + 1
-
-    ;; Pre-compute PIC jump-table `.rodata` relative offsets (`target_off - adr_off`, zero relocations).
-    jps = ectx.jt_patches.slice ()
-    when jps.len > 0.
-        out.jt_a64_bytes.ensureCapacity (jps.len * 4)
-        jpi = local USize 0
-        while jpi < jps.len.
-            jp = jps[jpi]
-            rel_off = /instr/castWrap I32 (/instr/castWrap I64 (ectx.block_off[jp.target_blk.toUSize ()]) - /instr/castWrap I64 jp.base_text_off)
-            sec/pushU32 @out.jt_a64_bytes (/refl/bitCast U32 rel_off)
-            jpi <- jpi + 1
-
-    fn_size = local_text.bytes.len ()
-    fn_size_u32 = /instr/castWrap U32 fn_size
-    when ectx.debug_info == .full.
-        vls_fin = ectx.var_locs.slice ()
-        vfi = local USize 0
-        while vfi < vls_fin.len.
-            when vls_fin[vfi].end_off == 0xFFFFFFFF.
-                vls_fin[vfi].end_off <- fn_size_u32
-            when vls_fin[vfi].start_off > vls_fin[vfi].end_off.
-                vls_fin[vfi].start_off <- vls_fin[vfi].end_off
-            vfi <- vfi + 1
-    cfi.func_size <- fn_size_u32
-    out.verify_res <- ver/VerifyResult{ .err = .ok }
-    out.func_idx <- fid.raw ()
-    out.func_sym_idx <- ectx.func_sym_idx
-    out.prolog_end <- if ectx.pc_locs.len () > 0 and ectx.pc_locs[0].pc_off > ectx.prolog_end.
-        ectx.pc_locs[0].pc_off else ectx.prolog_end
-    out.frame_size <- /instr/castWrap U32 ectx.frame_size
-    out.spill_base <- /instr/castWrap U32 ectx.spill_base
-    out.text_bytes.appendSlice (local_text.bytes.slice ())
-    out.text_relocs.appendSlice (local_text.relocs.slice ())
-    out.jt_tables.appendSlice (ectx.jt_tables.slice ())
-    out.jt_text_relocs.appendSlice (ectx.jt_text_relocs.slice ())
-    out.cfi <- cfi
-    out.debug_ranges.appendSlice (ectx.debug_ranges.slice ())
-    when ectx.debug_info != .none.
-        out.pc_locs.appendSlice (ectx.pc_locs.slice ())
-    when ectx.debug_info == .full.
-        out.var_locs.appendSlice (ectx.var_locs.slice ())
-        out.frame_notes.appendSlice (ectx.frame_notes.slice ())
-    out
-
-;;; Deterministically merges one `aarch64` `CompiledFunc` into `obj` in function-ID order.
-public mergeCompiledFunc = fun
-    R: Region
-    obj: ptr $Ro (sec/ObjFile R)
-    text_idx_ptr: ptr $Rt U32
-    text_chunk_ptr: ptr $Rc U32
-    rodata_idx: U32
-    cf: ptr $Rcf (cf_mod/CompiledFunc R)
-    cfis: ptr $Rcfi (/mem/ArrayList R eh/FuncCfi)
-    debug_out: ptr $Rd (/mem/ArrayList R vr/DebugRange)
--> () with [
-    /mem/Read Rcf
-    /mem/ReadWrite Ro
-    /mem/ReadWrite Rt
-    /mem/ReadWrite Rc
-    /mem/ReadWrite Rcfi
-    /mem/ReadWrite Rd
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    is_darwin = obj.target.os == .macos
-    ;; On ELF AArch64, split `.text` into <= 32 MiB chunk sections so `ld`/`lld` can
-    ;; insert ARM64 branch-island veneers between input sections when total code > 128 MiB.
-    when not is_darwin and (obj.getSectionPtr text_idx_ptr.*).bytes.len () >= 33_554_432.
-        text_chunk_ptr.* <- text_chunk_ptr.* + 1
-        cnm = local (/mem/ArrayList R U8).empty
-        defer cnm.deinit ()
-        cnm.appendSlice ".text."
-        cbuf = local [U8 0] ** 20
-        cnm.appendSlice (/str/formatUInt (@cbuf)[0 ..< 20] (U64 text_chunk_ptr.*) catch unreachable)
-        text_idx_ptr.* <- obj.getOrCreateSection (cnm.slice ()) .text 16
-
-    cur_text_idx = text_idx_ptr.*
-    text = obj.getSectionPtr cur_text_idx
-    ;; Align function entry to 16 bytes with AArch64 `nop` (`0xD503201F`).
-    while text.bytes.len () % 16 != 0.
-        emitA64 text (a64/Instruction.nop ())
-    fn_off = U64 (text.bytes.len ())
-    text.bytes.appendSlice (cf.text_bytes.slice ())
-
-    ;; Emit local switch jump tables into `.rodata` and resolve jump-table symbols in order.
-    jts = cf.jt_tables.slice ()
-    jt_syms = local (/mem/ArrayList R U32).empty
-    defer jt_syms.deinit ()
-    when jts.len > 0.
-        jt_syms.ensureCapacity jts.len
-        jt_bs = cf.jt_a64_bytes.slice ()
-        jt_nm = local (/mem/ArrayList R U8).empty
-        defer jt_nm.deinit ()
-        buf_n = local [U8 0] ** 20
-        jti = local USize 0
-        while jti < jts.len.
-            jt = jts[jti]
-            ro = obj.getSectionPtr rodata_idx
-            jt_off = ro.alignTo 4 0
-            jt_nm.clear ()
-            jt_nm.appendSlice (if is_darwin. "l_jt_" else ".Ljt_")
-            jt_nm.appendSlice (/str/formatUInt (@buf_n)[0 ..< 20] (U64 cf.func_sym_idx) catch unreachable)
-            jt_nm.append (U8 '_')
-            jt_nm.appendSlice (/str/formatUInt (@buf_n)[0 ..< 20] (U64 jt.jt_idx) catch unreachable)
-            jt_sym = obj.getOrAddSym (jt_nm.slice ()) .data .internal false
-            obj.defineSym jt_sym rodata_idx jt_off (U64 (jt.entries_len * 4))
-            jt_syms.append jt_sym
-            ro2 = obj.getSectionPtr rodata_idx
-            b_start = USize jt.entries_start * 4
-            b_end = b_start + USize jt.entries_len * 4
-            ro2.bytes.appendSlice jt_bs[b_start ..< b_end]
-            jti <- jti + 1
-
-    ;; Append function `.text` relocations shifted by `fn_off`, patching local jump-table targets.
-    text2 = obj.getSectionPtr cur_text_idx
-    base_reloc = text2.relocs.len ()
-    rels = cf.text_relocs.slice ()
-    ri = local USize 0
-    while ri < rels.len.
-        r = rels[ri]
-        text2.relocs.append sec/ObjReloc{
-            .offset = r.offset + fn_off
-            .sym_idx = r.sym_idx
-            .addend = r.addend
-            .kind = r.kind
-        }
-        ri <- ri + 1
-    jtrs = cf.jt_text_relocs.slice ()
-    when jtrs.len > 0.
-        out_rels = text2.relocs.slice ()
-        jtri = local USize 0
-        while jtri < jtrs.len.
-            tr = jtrs[jtri]
-            out_rels[base_reloc + USize tr.text_reloc_idx].sym_idx <- jt_syms[USize tr.jt_idx]
-            jtri <- jtri + 1
-
-    obj.defineSym cf.func_sym_idx cur_text_idx fn_off (U64 (cf.text_bytes.len ()))
-    cfis.append cf.cfi
-    debug_out.appendSlice (cf.debug_ranges.slice ())
-
-;;; Emits DWARF `.eh_frame` unwind metadata on non-Darwin `aarch64` targets.
-public finalizeUnwind = fun
-    obj: ptr $Ro (sec/ObjFile $R)
-    cfis: ptr $Rcfi slice eh/FuncCfi
--> () with [
-    /mem/Read Rcfi
-    /mem/ReadWrite Ro
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    unless obj.target.os == .macos.
-        eh/emitEhFrame obj .aarch64 cfis
-
-;;; Emits all functions, static data, relocations, and unwind info in `mod` into `obj`,
-;;; optionally running per-function verification and optimization while reusing a single `CfgInfo`.
-public emitModuleWithPipeline = fun
-    R: Region
-    mod: ptr $Rmod (m/Module $Rm)
-    obj: ptr $Ro (sec/ObjFile R)
-    debug_out: ptr $Rd (/mem/ArrayList R vr/DebugRange)
-    verify_ir: Bool
-    opt_level: pipe/OptLevel
--> ver/VerifyResult with [
-    /mem/Read Rmod
-    /mem/ReadWrite Rm
-    /mem/Alloc Rm
-    /mem/ReadWrite Ro
-    /mem/ReadWrite Rd
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    text_idx = local U32 0
-    text_chunk_idx = local U32 0
-    rodata_idx = local U32 0
-    sym_to_obj = local (/mem/ArrayList R U32).empty
-    defer sym_to_obj.deinit ()
-    prepareIntoObj R mod obj @sym_to_obj @text_idx @rodata_idx
-
-    cfis = local (/mem/ArrayList R eh/FuncCfi).empty
-    defer cfis.deinit ()
-
-    sym_sl = sym_to_obj.slice ()
-    nf = mod.funcs.len ()
-    fi = local USize 0
-    while fi < nf.
-        fid = ids/FuncId.fromUSize fi
-        cf = local compileFuncWithPipeline R R mod sym_sl fid verify_ir opt_level .none
-        defer cf.deinit ()
-        unless ver/isOk cf.verify_res.
-            return cf.verify_res
-        mergeCompiledFunc R obj @text_idx @text_chunk_idx rodata_idx @cf @cfis debug_out
-        fi <- fi + 1
-
-    finalizeUnwind obj (cfis.slice ())
-    ver/VerifyResult{ .err = .ok }
-
-;;; Emits all functions, static data, relocations, and unwind info in `mod` into `obj`.
-public emitModule = fun
-    R: Region
-    mod: ptr $Rmod (m/Module $Rm)
-    obj: ptr $Ro (sec/ObjFile R)
-    debug_out: ptr $Rd (/mem/ArrayList R vr/DebugRange)
--> () with [
-    /mem/Read Rmod
-    /mem/ReadWrite Rm
-    /mem/Alloc Rm
-    /mem/ReadWrite Ro
-    /mem/ReadWrite Rd
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    _ = emitModuleWithPipeline R mod obj debug_out false .none
-
-;;; Disassembles all functions in `.text` of `obj` into ARM UAL assembly using `/mica/aarch64`.
-public disassembleObj = fun
-    obj: ptr $Robj (sec/ObjFile $Rm)
-    out: ptr $Ro (/mem/ArrayList $R U8)
--> () with [
-    /mem/Read Robj
-    /mem/Read Rm
-    /mem/ReadWrite Ro
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    line_buf = local [U8 0] ** 128
-    hex_buf = local [U8 0] ** 20
-    sym_i = local USize 0
-    while sym_i < obj.syms.len ().
-        s = obj.syms[sym_i]
-        when
-            s.kind == .func
-            s.sec_idx != 0xFFFFFFFF
-            s.size > 0
-            obj.sections[USize s.sec_idx].kind == .text
-        .
-            text = (obj.getSectionPtr s.sec_idx).bytes.slice ()
-            out.appendSlice (obj.symName (/instr/castWrap U32 sym_i))
-            out.appendSlice ":\n"
-            base_off = /instr/castWrap USize s.offset
-            off = local base_off
-            end = /instr/castWrap USize (s.offset + s.size)
-            while off + 4 <= end and off + 4 <= text.len.
-                match a64/decodeBytes text[off ..< off + 4].
-                    .okay ix => do
-                        out.appendSlice "  "
-                        rel_pc = U64 (off - base_off)
-                        out.appendSlice (/str/formatUInt (@hex_buf)[0 ..< 20] rel_pc catch unreachable)
-                        out.appendSlice ": "
-                        opts = a64/FormatOptions{ .pc = rel_pc }
-                        n = a64/formatToSlice (@line_buf)[0 ..< 128] ix opts
-                        out.appendSlice (@line_buf)[0 ..< n]
-                        out.append (U8 '\n')
-                    .error _ => out.appendSlice "  <bad-word>\n"
-                off <- off + 4
-        sym_i <- sym_i + 1
+a64 = /mica/aarch64/mod
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+ver = ~/ir/verify
+cfg = ~/opt/cfg
+pipe = ~/opt/pipeline
+vr = ~/regalloc/vreg
+ra = ~/regalloc/braun_hack
+sec = ~/obj/section
+cf_mod = ~/obj/compiled_func
+eh = ~/obj/eh_frame
+abi = ~/arch/aarch64/abi

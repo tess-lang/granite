@@ -5,9 +5,11 @@
     .entry = "src/lib.tess"
     .build = "build.tess"
     .target = "native"
+
     .deps = {
         .mica = "../mica"
     }
+
     .targets = {
         .libgranite = {
             .entry = "src/c_api.tess"

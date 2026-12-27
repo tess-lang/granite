@@ -1,185 +1,6 @@
 ;;; Pure-Tess freestanding Mach-O 64 relocatable object file (`MH_OBJECT`) emitter
 ;;; supporting `CPU_TYPE_ARM64` (Apple Silicon) and `CPU_TYPE_X86_64` (Intel macOS).
 
-tgt = ~/target
-sec = ~/obj/section
-
-private MH_MAGIC_64 : U32 = 0xFEEDFACF
-private CPU_TYPE_X86_64 : U32 = 0x01000007
-private CPU_TYPE_ARM64 : U32 = 0x0100000C
-private CPU_SUBTYPE_X86_64_ALL : U32 = 3
-private CPU_SUBTYPE_ARM64_ALL : U32 = 0
-private MH_OBJECT : U32 = 1
-private MH_SUBSECTIONS_VIA_SYMBOLS : U32 = 0x2000
-
-private LC_SYMTAB : U32 = 0x02
-private LC_DYSYMTAB : U32 = 0x0B
-private LC_SEGMENT_64 : U32 = 0x19
-private LC_BUILD_VERSION : U32 = 0x32
-
-private PLATFORM_MACOS : U32 = 1
-
-private S_REGULAR : U32 = 0x0
-private S_ZEROFILL : U32 = 0x1
-private S_MOD_INIT_FUNC_POINTERS : U32 = 0x9
-private S_THREAD_LOCAL_REGULAR : U32 = 0x11
-private S_THREAD_LOCAL_ZEROFILL : U32 = 0x12
-private S_THREAD_LOCAL_VARIABLES : U32 = 0x13
-private S_ATTR_PURE_INSTRUCTIONS : U32 = 0x80000000
-private S_ATTR_SOME_INSTRUCTIONS : U32 = 0x00000400
-private S_ATTR_DEBUG : U32 = 0x02000000
-
-private N_UNDF : U8 = 0x00
-private N_SECT : U8 = 0x0E
-private N_EXT : U8 = 0x01
-private N_WEAK_DEF : U16 = 0x0080
-
-private MachoSecInfo = struct {
-    .sectname: array 16 U8 = [U8 0] ** 16
-    .segname: array 16 U8 = [U8 0] ** 16
-    .vm_addr: U64 = 0
-    .size: U64 = 0
-    .file_off: U32 = 0
-    .align_log2: U32 = 0
-    .reloff: U32 = 0
-    .nreloc: U32 = 0
-    .flags: U32 = 0
-    .is_zerofill: Bool = false
-}
-
-private copyFixed16 = fun s: str $Rs -> array 16 U8 with [/mem/Read Rs].
-    out = local [U8 0] ** 16
-    n = if s.len < 16. s.len else USize 16
-    i = local USize 0
-    while i < n.
-        out[i] <- s[i]
-        i <- i + 1
-    out
-
-private log2Align = fun al: U32 -> U32.
-    a = local (if al == 0. U32 1 else al)
-    p = local U32 0
-    while a > 1.
-        a <- a bshr 1
-        p <- p + 1
-    p
-
-private machoSegName = fun kind: sec/SectionKind -> str 'Constant.
-    match kind.
-        .text | .rodata | .eh_frame | .custom_ro => "__TEXT"
-        .debug => "__DWARF"
-        _ => "__DATA"
-
-private machoSectName = fun kind: sec/SectionKind, name: str $Rn -> str 'Constant
-    with [/mem/Read Rn].
-        when /str/eql name ".data.rel.ro". return "__const"
-        when kind == .debug.
-            if /str/eql name ".debug_info". return "__debug_info"
-            else if /str/eql name ".debug_abbrev". return "__debug_abbrev"
-            else if /str/eql name ".debug_line". return "__debug_line"
-            else if /str/eql name ".debug_str". return "__debug_str"
-            else if /str/eql name ".debug_loc". return "__debug_loc"
-            else if /str/eql name ".debug_ranges". return "__debug_ranges"
-            else return "__tess_dbg"
-        match kind.
-            .text => "__text"
-            .rodata => "__const"
-            .data => "__data"
-            .bss => "__bss"
-            .tdata => "__thread_data"
-            .tbss => "__thread_bss"
-            .tlv_vars => "__thread_vars"
-            .init_array => "__mod_init_func"
-            .eh_frame => "__eh_frame"
-            .custom_ro => "__tess_meta"
-            _ => "__tess_data"
-
-private machoSecFlags = fun kind: sec/SectionKind -> U32.
-    match kind.
-        .text => S_REGULAR bor S_ATTR_PURE_INSTRUCTIONS bor S_ATTR_SOME_INSTRUCTIONS
-        .bss => S_ZEROFILL
-        .tdata => S_THREAD_LOCAL_REGULAR
-        .tbss => S_THREAD_LOCAL_ZEROFILL
-        .tlv_vars => S_THREAD_LOCAL_VARIABLES
-        .init_array => S_MOD_INIT_FUNC_POINTERS
-        .debug => S_REGULAR bor S_ATTR_DEBUG
-        _ => S_REGULAR
-
-private addMachoStr = fun tab: ptr $Rt (/mem/ArrayList $R U8), s: str $Rs, add_underscore: Bool -> U32
-    with [/mem/Read Rs, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        off = /instr/castWrap U32 (tab.len ())
-        ;; Mach-O prefixes every external C/Tess symbol with `_`, even when the symbol name already begins with `_`.
-        when add_underscore and (s.len == 0 or s[0] != U8 '.').
-            tab.append (U8 '_')
-        tab.appendSlice s
-        tab.append 0
-        off
-
-private padAlign = fun out: ptr $Ro (/mem/ArrayList $R U8), align: USize -> USize
-    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        al = if align == 0. USize 1 else align
-        rem = out.len () % al
-        when rem != 0.
-            pad = al - rem
-            i = local USize 0
-            while i < pad.
-                out.append 0
-                i <- i + 1
-        out.len ()
-
-private encodeRelocWord = fun symnum: U32, pcrel: U32, len_log2: U32, is_extern: U32, rtype: U32 -> U32.
-    (symnum band 0x00FFFFFF) bor ((pcrel band 1) bshl 24) bor ((len_log2 band 3) bshl 25) bor ((is_extern band 1) bshl 27) bor ((rtype band 0xF) bshl 28)
-
-private appendMachoReloc = fun
-    out: ptr $Ro (/mem/ArrayList $R U8)
-    arch: tgt/Arch
-    rel: sec/ObjReloc
-    macho_sym: U32
--> U32 with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    count = local U32 0
-    if arch == .aarch64.
-        ;; Emit `ARM64_RELOC_ADDEND` (type 10) ahead of PAGE21/PAGEOFF12 when addend != 0.
-        when
-            rel.addend != 0
-            rel.kind == .arm64_adr_prel_pg_hi21 or rel.kind == .arm64_add_abs_lo12_nc
-        .
-            sec/pushU32 out (/instr/castWrap U32 rel.offset)
-            add_u = /instr/castWrap U32 (/refl/bitCast U64 rel.addend)
-            sec/pushU32 out (encodeRelocWord (add_u band 0x00FFFFFF) 0 2 0 10)
-            count <- count + 1
-
-        rtype : U32 = match rel.kind.
-            .abs64 | .abs32 => 0
-            .arm64_call26 | .arm64_jump26 => 2
-            .arm64_adr_prel_pg_hi21 => 3
-            .arm64_add_abs_lo12_nc => 4
-            .arm64_adr_got_page => 5
-            .arm64_ld64_got_lo12_nc => 6
-            .arm64_tlsle_hi12 | .macho_arm64_tlvp_page21 => 8
-            .arm64_tlsle_lo12 | .macho_arm64_tlvp_pageoff12 => 9
-            _ => 0
-        pcrel : U32 = match rel.kind.
-            .arm64_call26 | .arm64_jump26 | .arm64_adr_prel_pg_hi21 | .arm64_adr_got_page | .arm64_tlsle_hi12 | .macho_arm64_tlvp_page21 => 1
-            _ => 0
-        len_log2 : U32 = if rel.kind == .abs64. 3 else 2
-        sec/pushU32 out (/instr/castWrap U32 rel.offset)
-        sec/pushU32 out (encodeRelocWord macho_sym pcrel len_log2 1 rtype)
-        count <- count + 1
-    else
-        rtype : U32 = match rel.kind.
-            .abs64 | .abs32 => 0
-            .pc32 => 1
-            .plt32 => 2
-            .gotpcrel => 3
-            .gottpoff | .macho_x64_tlv => 9
-            _ => 0
-        pcrel : U32 = if rel.kind == .abs64 or rel.kind == .abs32. 0 else 1
-        len_log2 : U32 = if rel.kind == .abs64. 3 else 2
-        sec/pushU32 out (/instr/castWrap U32 rel.offset)
-        sec/pushU32 out (encodeRelocWord macho_sym pcrel len_log2 1 rtype)
-        count <- count + 1
-    count
-
 ;;; Serializes `obj` into a complete Mach-O 64 relocatable object file (`MH_OBJECT`) inside `out`.
 public emitMachO64 = fun
     R: Region
@@ -199,17 +20,22 @@ public emitMachO64 = fun
     ;; Compute section VM addresses sequentially and prepare section headers.
     m_secs = local (/mem/ArrayList R MachoSecInfo).empty
     defer m_secs.deinit ()
+
     m_secs.ensureCapacity n_secs
 
     vm_cur = local U64 0
     si0 = local USize 0
+
     while si0 < n_secs.
         s = obj.getSectionPtr (/instr/castWrap U32 si0)
         al = U64 (if s.align == 0. U32 1 else s.align)
         rem = vm_cur % al
+
         when rem != 0. vm_cur <- vm_cur + (al - rem)
+
         sz = s.size ()
         is_zf = s.kind == .bss or s.kind == .tbss
+
         m_secs.append MachoSecInfo{
             .sectname = copyFixed16 (machoSectName s.kind (obj.sectionName (/instr/castWrap U32 si0)))
             .segname = copyFixed16 (machoSegName s.kind)
@@ -219,6 +45,7 @@ public emitMachO64 = fun
             .flags = machoSecFlags s.kind
             .is_zerofill = is_zf
         }
+
         vm_cur <- vm_cur + sz
         si0 <- si0 + 1
 
@@ -236,6 +63,7 @@ public emitMachO64 = fun
 
     ;; Reserve header + load commands (patched once payloads, relocs, and symtab offsets are known).
     z0 = local USize 0
+
     while z0 < hdr_and_cmds_end.
         out.append 0
         z0 <- z0 + 1
@@ -243,15 +71,21 @@ public emitMachO64 = fun
     ;; Emit section raw payloads (non-zerofill sections), aligned to max section alignment.
     max_sec_al = local USize 16
     si_al = local USize 0
+
     while si_al < n_secs.
         s_al = obj.getSectionPtr (/instr/castWrap U32 si_al)
         al_v = USize s_al.align
+
         when al_v > max_sec_al. max_sec_al <- al_v
+
         si_al <- si_al + 1
+
     seg_fileoff = padAlign out max_sec_al
     si1 = local USize 0
+
     while si1 < n_secs.
         ms = m_secs.getPtr si1 catch unreachable
+
         unless ms.is_zerofill.
             s = obj.getSectionPtr (/instr/castWrap U32 si1)
             al = USize (if s.align == 0. U32 1 else s.align)
@@ -261,43 +95,57 @@ public emitMachO64 = fun
             ;; Mach-O stores `.abs64` (`UNSIGNED`) addends in-place inside the section payload.
             srels = s.relocs.slice ()
             sri = local USize 0
+
             while sri < srels.len.
                 sr = srels[sri]
+
                 when sr.kind == .abs64 and sr.addend != 0.
                     patch_pos = foff + /instr/castWrap USize sr.offset
+
                     when patch_pos + 8 <= out.len ().
                         out_sl = out.slice ()
                         existing = U64 out_sl[patch_pos] bor (U64 out_sl[patch_pos + 1] bshl 8) bor (U64 out_sl[patch_pos + 2] bshl 16) bor (U64 out_sl[patch_pos + 3] bshl 24) bor (U64 out_sl[patch_pos + 4] bshl 32) bor (U64 out_sl[patch_pos + 5] bshl 40) bor (U64 out_sl[patch_pos + 6] bshl 48) bor (U64 out_sl[patch_pos + 7] bshl 56)
                         patched = /instr/addWrap U64 existing (/refl/bitCast U64 sr.addend)
                         bi = local USize 0
+
                         while bi < 8.
                             out_sl[patch_pos + bi] <- /instr/castWrap U8 ((patched bshr (bi * 8)) band 0xFF)
                             bi <- bi + 1
+
                 when sr.kind == .abs32 and sr.addend != 0.
                     patch_pos = foff + /instr/castWrap USize sr.offset
+
                     when patch_pos + 4 <= out.len ().
                         out_sl = out.slice ()
                         existing = U32 out_sl[patch_pos] bor (U32 out_sl[patch_pos + 1] bshl 8) bor (U32 out_sl[patch_pos + 2] bshl 16) bor (U32 out_sl[patch_pos + 3] bshl 24)
                         patched = /instr/addWrap U32 existing (/instr/castWrap U32 (/refl/bitCast U64 sr.addend))
                         sec/patchU32 out_sl patch_pos patched
+
                 sri <- sri + 1
+
         si1 <- si1 + 1
+
     seg_filesize = U64 (out.len () - seg_fileoff)
+
     seg_vmsize = if seg_filesize > vm_cur. seg_filesize else vm_cur
 
     ;; Build symbol table order: locals -> extdefs -> undefs, with string table (`strtab`).
     strtab = local (/mem/ArrayList R U8).empty
     defer strtab.deinit ()
+
     strtab.append 0
 
     n_syms = obj.syms.len ()
     sym_to_macho = local (/mem/ArrayList R U32).empty
     defer sym_to_macho.deinit ()
+
     sym_to_macho.ensureCapacity n_syms
     s0 = local USize 0
+
     while s0 < n_syms.
         sym_to_macho.append 0
         s0 <- s0 + 1
+
     s2m = sym_to_macho.slice ()
 
     nlist_bytes = local (/mem/ArrayList R U8).empty
@@ -306,8 +154,10 @@ public emitMachO64 = fun
     ;; Pass 1: Local defined symbols.
     n_locals = local U32 0
     i1 = local USize 0
+
     while i1 < n_syms.
         sym = obj.syms[i1]
+
         when sym.linkage == .internal and sym.sec_idx != 0xFFFFFFFF.
             s2m[i1] <- n_locals
             strx = addMachoStr @strtab (obj.symName (/instr/castWrap U32 i1)) false
@@ -319,34 +169,42 @@ public emitMachO64 = fun
             sec/pushU16 @nlist_bytes 0
             sec/pushU64 @nlist_bytes vaddr
             n_locals <- n_locals + 1
+
         i1 <- i1 + 1
 
     ;; Pass 2: External defined symbols (`export` / `weak`).
     iextdefsym = n_locals
     n_extdefs = local U32 0
     i2 = local USize 0
+
     while i2 < n_syms.
         sym = obj.syms[i2]
+
         when sym.linkage != .internal and sym.sec_idx != 0xFFFFFFFF.
             s2m[i2] <- iextdefsym + n_extdefs
             strx = addMachoStr @strtab (obj.symName (/instr/castWrap U32 i2)) true
             sect_ord = /instr/castWrap U8 (sym.sec_idx + 1)
             vaddr = m_secs[USize sym.sec_idx].vm_addr + sym.offset
+
             desc : U16 = if sym.linkage == .weak. N_WEAK_DEF else 0
+
             sec/pushU32 @nlist_bytes strx
             nlist_bytes.append (N_SECT bor N_EXT)
             nlist_bytes.append sect_ord
             sec/pushU16 @nlist_bytes desc
             sec/pushU64 @nlist_bytes vaddr
             n_extdefs <- n_extdefs + 1
+
         i2 <- i2 + 1
 
     ;; Pass 3: Undefined external imports.
     iundefsym = iextdefsym + n_extdefs
     n_undefs = local U32 0
     i3 = local USize 0
+
     while i3 < n_syms.
         sym = obj.syms[i3]
+
         when sym.sec_idx == 0xFFFFFFFF.
             s2m[i3] <- iundefsym + n_undefs
             strx = addMachoStr @strtab (obj.symName (/instr/castWrap U32 i3)) true
@@ -356,27 +214,33 @@ public emitMachO64 = fun
             sec/pushU16 @nlist_bytes 0
             sec/pushU64 @nlist_bytes 0
             n_undefs <- n_undefs + 1
+
         i3 <- i3 + 1
 
     total_nsyms = n_locals + n_extdefs + n_undefs
 
     ;; Emit per-section relocation tables.
     si2 = local USize 0
+
     while si2 < n_secs.
         s = obj.getSectionPtr (/instr/castWrap U32 si2)
         rels = s.relocs.slice ()
+
         when rels.len > 0.
             roff = padAlign out 4
             ms = m_secs.getPtr si2 catch unreachable
             ms.reloff <- /instr/castWrap U32 roff
             cnt = local U32 0
             ri = local USize 0
+
             while ri < rels.len.
                 rel = rels[ri]
                 msym = s2m[USize rel.sym_idx]
                 cnt <- cnt + appendMachoReloc out obj.target.arch rel msym
                 ri <- ri + 1
+
             ms.nreloc <- cnt
+
         si2 <- si2 + 1
 
     ;; Emit symbol table (`nlist_64[]`) and string table.
@@ -389,6 +253,7 @@ public emitMachO64 = fun
     ;; Serialize header + load commands into temporary buffer and copy into `out[0 ..< hdr_and_cmds_end]`.
     hdr = local (/mem/ArrayList R U8).empty
     defer hdr.deinit ()
+
     hdr.ensureCapacity hdr_and_cmds_end
 
     cputype = if obj.target.arch == .aarch64. CPU_TYPE_ARM64 else CPU_TYPE_X86_64
@@ -401,10 +266,12 @@ public emitMachO64 = fun
     sec/pushU32 @hdr MH_OBJECT
     sec/pushU32 @hdr 4
     sec/pushU32 @hdr sizeofcmds
+
     ;; Enable `MH_SUBSECTIONS_VIA_SYMBOLS` on AArch64 so `ld64` splits `__text` at per-function atoms
     ;; and can insert ARM64 branch islands when `__text` exceeds the +/-128 MiB `arm64_b26` range.
     ;; Keep it unset on x86_64 where jump tables use `pc32` relocations targeting `.text`.
     mh_flags : U32 = if obj.target.arch == .aarch64. MH_SUBSECTIONS_VIA_SYMBOLS else 0
+
     sec/pushU32 @hdr mh_flags
     sec/pushU32 @hdr 0
 
@@ -413,9 +280,11 @@ public emitMachO64 = fun
     sec/pushU32 @hdr seg_cmd_size
     ;; segname[16] = "" for MH_OBJECT
     k0 = local USize 0
+
     while k0 < 16.
         hdr.append 0
         k0 <- k0 + 1
+
     sec/pushU64 @hdr 0
     sec/pushU64 @hdr seg_vmsize
     sec/pushU64 @hdr (U64 seg_fileoff)
@@ -427,6 +296,7 @@ public emitMachO64 = fun
     sec/pushU32 @hdr 0
 
     si3 = local USize 0
+
     while si3 < n_secs.
         ms = m_secs.getPtr si3 catch unreachable
         hdr.appendSlice (@ms.sectname)[0 ..< 16]
@@ -470,8 +340,205 @@ public emitMachO64 = fun
     sec/pushU32 @hdr n_undefs
     ;; Remaining 12 U32 fields = 0 (toc, modtab, extref, indirect, extrel, locrel)
     d0 = local USize 0
+
     while d0 < 12.
         sec/pushU32 @hdr 0
         d0 <- d0 + 1
 
     /mem/copy (out.slice ())[0 ..< hdr_and_cmds_end] (hdr.slice ())[0 ..< hdr_and_cmds_end]
+
+private MH_MAGIC_64 : U32 = 0xFEEDFACF
+private CPU_TYPE_X86_64 : U32 = 0x01000007
+private CPU_TYPE_ARM64 : U32 = 0x0100000C
+private CPU_SUBTYPE_X86_64_ALL : U32 = 3
+private CPU_SUBTYPE_ARM64_ALL : U32 = 0
+private MH_OBJECT : U32 = 1
+private MH_SUBSECTIONS_VIA_SYMBOLS : U32 = 0x2000
+private LC_SYMTAB : U32 = 0x02
+private LC_DYSYMTAB : U32 = 0x0B
+private LC_SEGMENT_64 : U32 = 0x19
+private LC_BUILD_VERSION : U32 = 0x32
+private PLATFORM_MACOS : U32 = 1
+private S_REGULAR : U32 = 0x0
+private S_ZEROFILL : U32 = 0x1
+private S_MOD_INIT_FUNC_POINTERS : U32 = 0x9
+private S_THREAD_LOCAL_REGULAR : U32 = 0x11
+private S_THREAD_LOCAL_ZEROFILL : U32 = 0x12
+private S_THREAD_LOCAL_VARIABLES : U32 = 0x13
+private S_ATTR_PURE_INSTRUCTIONS : U32 = 0x80000000
+private S_ATTR_SOME_INSTRUCTIONS : U32 = 0x00000400
+private S_ATTR_DEBUG : U32 = 0x02000000
+private N_UNDF : U8 = 0x00
+private N_SECT : U8 = 0x0E
+private N_EXT : U8 = 0x01
+private N_WEAK_DEF : U16 = 0x0080
+
+private MachoSecInfo = struct {
+    .sectname: array 16 U8 = [U8 0] ** 16
+    .segname: array 16 U8 = [U8 0] ** 16
+    .vm_addr: U64 = 0
+    .size: U64 = 0
+    .file_off: U32 = 0
+    .align_log2: U32 = 0
+    .reloff: U32 = 0
+    .nreloc: U32 = 0
+    .flags: U32 = 0
+    .is_zerofill: Bool = false
+}
+
+private copyFixed16 = fun s: str $Rs -> array 16 U8 with [/mem/Read Rs].
+    out = local [U8 0] ** 16
+
+    n = if s.len < 16. s.len else USize 16
+
+    i = local USize 0
+
+    while i < n.
+        out[i] <- s[i]
+        i <- i + 1
+
+    out
+
+private log2Align = fun al: U32 -> U32.
+    a = local (if al == 0. U32 1 else al)
+    p = local U32 0
+
+    while a > 1.
+        a <- a bshr 1
+        p <- p + 1
+
+    p
+
+private machoSegName = fun kind: sec/SectionKind -> str 'Constant.
+    match kind.
+        .text | .rodata | .eh_frame | .custom_ro => "__TEXT"
+        .debug => "__DWARF"
+        _ => "__DATA"
+
+private machoSectName = fun kind: sec/SectionKind, name: str $Rn -> str 'Constant
+    with [/mem/Read Rn].
+        when /str/eql name ".data.rel.ro". return "__const"
+
+        when kind == .debug.
+            if /str/eql name ".debug_info". return "__debug_info"
+            else if /str/eql name ".debug_abbrev". return "__debug_abbrev"
+            else if /str/eql name ".debug_line". return "__debug_line"
+            else if /str/eql name ".debug_str". return "__debug_str"
+            else if /str/eql name ".debug_loc". return "__debug_loc"
+            else if /str/eql name ".debug_ranges". return "__debug_ranges"
+            else return "__tess_dbg"
+
+        match kind.
+            .text => "__text"
+            .rodata => "__const"
+            .data => "__data"
+            .bss => "__bss"
+            .tdata => "__thread_data"
+            .tbss => "__thread_bss"
+            .tlv_vars => "__thread_vars"
+            .init_array => "__mod_init_func"
+            .eh_frame => "__eh_frame"
+            .custom_ro => "__tess_meta"
+            _ => "__tess_data"
+
+private machoSecFlags = fun kind: sec/SectionKind -> U32.
+    match kind.
+        .text => S_REGULAR bor S_ATTR_PURE_INSTRUCTIONS bor S_ATTR_SOME_INSTRUCTIONS
+        .bss => S_ZEROFILL
+        .tdata => S_THREAD_LOCAL_REGULAR
+        .tbss => S_THREAD_LOCAL_ZEROFILL
+        .tlv_vars => S_THREAD_LOCAL_VARIABLES
+        .init_array => S_MOD_INIT_FUNC_POINTERS
+        .debug => S_REGULAR bor S_ATTR_DEBUG
+        _ => S_REGULAR
+
+private addMachoStr = fun tab: ptr $Rt (/mem/ArrayList $R U8), s: str $Rs, add_underscore: Bool -> U32
+    with [/mem/Read Rs, /mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        off = /instr/castWrap U32 (tab.len ())
+
+        ;; Mach-O prefixes every external C/Tess symbol with `_`, even when the symbol name already begins with `_`.
+        when add_underscore and (s.len == 0 or s[0] != U8 '.').
+            tab.append (U8 '_')
+
+        tab.appendSlice s
+        tab.append 0
+        off
+
+private padAlign = fun out: ptr $Ro (/mem/ArrayList $R U8), align: USize -> USize
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        al = if align == 0. USize 1 else align
+
+        rem = out.len () % al
+
+        when rem != 0.
+            pad = al - rem
+            i = local USize 0
+
+            while i < pad.
+                out.append 0
+                i <- i + 1
+
+        out.len ()
+
+private encodeRelocWord = fun symnum: U32, pcrel: U32, len_log2: U32, is_extern: U32, rtype: U32 -> U32.
+    (symnum band 0x00FFFFFF) bor ((pcrel band 1) bshl 24) bor ((len_log2 band 3) bshl 25) bor ((is_extern band 1) bshl 27) bor ((rtype band 0xF) bshl 28)
+
+private appendMachoReloc = fun
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    arch: tgt/Arch
+    rel: sec/ObjReloc
+    macho_sym: U32
+-> U32 with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    count = local U32 0
+
+    if arch == .aarch64.
+        ;; Emit `ARM64_RELOC_ADDEND` (type 10) ahead of PAGE21/PAGEOFF12 when addend != 0.
+        when
+            rel.addend != 0
+            rel.kind == .arm64_adr_prel_pg_hi21 or rel.kind == .arm64_add_abs_lo12_nc
+        .
+            sec/pushU32 out (/instr/castWrap U32 rel.offset)
+            add_u = /instr/castWrap U32 (/refl/bitCast U64 rel.addend)
+            sec/pushU32 out (encodeRelocWord (add_u band 0x00FFFFFF) 0 2 0 10)
+            count <- count + 1
+
+        rtype : U32 = match rel.kind.
+            .abs64 | .abs32 => 0
+            .arm64_call26 | .arm64_jump26 => 2
+            .arm64_adr_prel_pg_hi21 => 3
+            .arm64_add_abs_lo12_nc => 4
+            .arm64_adr_got_page => 5
+            .arm64_ld64_got_lo12_nc => 6
+            .arm64_tlsle_hi12 | .macho_arm64_tlvp_page21 => 8
+            .arm64_tlsle_lo12 | .macho_arm64_tlvp_pageoff12 => 9
+            _ => 0
+
+        pcrel : U32 = match rel.kind.
+            .arm64_call26 | .arm64_jump26 | .arm64_adr_prel_pg_hi21 | .arm64_adr_got_page | .arm64_tlsle_hi12 | .macho_arm64_tlvp_page21 => 1
+            _ => 0
+
+        len_log2 : U32 = if rel.kind == .abs64. 3 else 2
+
+        sec/pushU32 out (/instr/castWrap U32 rel.offset)
+        sec/pushU32 out (encodeRelocWord macho_sym pcrel len_log2 1 rtype)
+        count <- count + 1
+    else
+        rtype : U32 = match rel.kind.
+            .abs64 | .abs32 => 0
+            .pc32 => 1
+            .plt32 => 2
+            .gotpcrel => 3
+            .gottpoff | .macho_x64_tlv => 9
+            _ => 0
+
+        pcrel : U32 = if rel.kind == .abs64 or rel.kind == .abs32. 0 else 1
+        len_log2 : U32 = if rel.kind == .abs64. 3 else 2
+
+        sec/pushU32 out (/instr/castWrap U32 rel.offset)
+        sec/pushU32 out (encodeRelocWord macho_sym pcrel len_log2 1 rtype)
+        count <- count + 1
+
+    count
+
+tgt = ~/target
+sec = ~/obj/section

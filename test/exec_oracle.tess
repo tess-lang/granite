@@ -2,16 +2,108 @@
 ;;; (both `small` and `pic` code models), writes `.o` files to the requested output directory,
 ;;; and verifies clean `readelf` / `objdump` / linked native execution via `test/x86_64_harness.c`.
 
-tgt = ~/target
-ids = ~/ir/ids
-m = ~/ir/module
-bld = ~/ir/builder
-comp = ~/compile
+public main = fun -> () with [/host/Interop].
+    :'Work do
+        do
+            (/mem/systemAllocator 'Work).run fun.
+                (/fs/hostFsWrite 'Work).run fun.
+                    out_dir : str 'Constant = if /host/argsCount () > 0.
+                        /host/arg 0
+                    else
+                        "tess-out/tmp/x86_64_exec"
+
+                    /fs/mkdir 'Work out_dir
+
+                    ;; Emit `small` x86_64 Linux ELF64 object
+                    m_small = local buildOracleModule 'Work tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
+                    defer m_small.deinit ()
+
+                    c_small = local comp/compileModule 'Work @m_small comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_small.deinit ()
+
+                    unless c_small.isOk (). /ctrl/fail 'OracleEmit "failed to compile x86_64 small ELF64 module"
+
+                    p_small = local (/mem/ArrayList 'Work U8).empty
+                    defer p_small.deinit ()
+
+                    p_small.appendSlice out_dir
+                    p_small.appendSlice "/ssa_small.o"
+                    /fs/writeBytes 'Work (p_small.slice ()) (c_small.obj_bytes.slice ())
+
+                    ;; Emit `pic` x86_64 Linux ELF64 object
+                    m_pic = local buildOracleModule 'Work tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .pic }
+                    defer m_pic.deinit ()
+
+                    c_pic = local comp/compileModule 'Work @m_pic comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_pic.deinit ()
+
+                    unless c_pic.isOk (). /ctrl/fail 'OracleEmit "failed to compile x86_64 pic ELF64 module"
+
+                    p_pic = local (/mem/ArrayList 'Work U8).empty
+                    defer p_pic.deinit ()
+
+                    p_pic.appendSlice out_dir
+                    p_pic.appendSlice "/ssa_pic.o"
+                    /fs/writeBytes 'Work (p_pic.slice ()) (c_pic.obj_bytes.slice ())
+
+                    ;; Emit `aarch64` Linux ELF64 object
+                    m_arm_elf = local buildOracleModule 'Work tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
+                    defer m_arm_elf.deinit ()
+
+                    c_arm_elf = local comp/compileModule 'Work @m_arm_elf comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_arm_elf.deinit ()
+
+                    unless c_arm_elf.isOk (). /ctrl/fail 'OracleEmit "failed to compile aarch64 ELF64 module"
+
+                    p_arm_elf = local (/mem/ArrayList 'Work U8).empty
+                    defer p_arm_elf.deinit ()
+
+                    p_arm_elf.appendSlice out_dir
+                    p_arm_elf.appendSlice "/ssa_aarch64_linux.o"
+                    /fs/writeBytes 'Work (p_arm_elf.slice ()) (c_arm_elf.obj_bytes.slice ())
+
+                    ;; Emit `aarch64` macOS Mach-O 64 object
+                    m_arm_mac = local buildOracleModule 'Work tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
+                    defer m_arm_mac.deinit ()
+
+                    c_arm_mac = local comp/compileModule 'Work @m_arm_mac comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_arm_mac.deinit ()
+
+                    unless c_arm_mac.isOk (). /ctrl/fail 'OracleEmit "failed to compile aarch64 Mach-O module"
+
+                    p_arm_mac = local (/mem/ArrayList 'Work U8).empty
+                    defer p_arm_mac.deinit ()
+
+                    p_arm_mac.appendSlice out_dir
+                    p_arm_mac.appendSlice "/ssa_aarch64_macos.o"
+                    /fs/writeBytes 'Work (p_arm_mac.slice ()) (c_arm_mac.obj_bytes.slice ())
+
+                    ;; Emit `x86_64` Windows COFF/PE64 object
+                    m_win64 = local buildOracleModule 'Work tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
+                    defer m_win64.deinit ()
+
+                    c_win64 = local comp/compileModule 'Work @m_win64 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
+                    defer c_win64.deinit ()
+
+                    unless c_win64.isOk (). /ctrl/fail 'OracleEmit "failed to compile x86_64 Win64 COFF module"
+
+                    p_win64 = local (/mem/ArrayList 'Work U8).empty
+                    defer p_win64.deinit ()
+
+                    p_win64.appendSlice out_dir
+                    p_win64.appendSlice "/ssa_win64.obj"
+                    /fs/writeBytes 'Work (p_win64.slice ()) (c_win64.obj_bytes.slice ())
+        where
+            /ctrl/Unwind err => do
+                /io/stderr.writeAll "exec_oracle error: "
+                /io/stderr.println err.msg
+                /host/exit 1
 
 private buildOracleModule = fun R: Region, target: tgt/Target -> m/Module R
     with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         mod = local (m/Module R).init target
         unwind defer mod.deinit ()
+
         cc = tgt/defaultCallConv target
 
         c_helper_sym = mod.declareSymbol "c_helper" .func .import false
@@ -515,83 +607,8 @@ private buildOracleModule = fun R: Region, target: tgt/Target -> m/Module R
 
         mod
 
-public main = fun -> () with [/host/Interop].
-    :'Work do
-        do
-            (/mem/systemAllocator 'Work).run fun.
-                (/fs/hostFsWrite 'Work).run fun.
-                    out_dir : str 'Constant = if /host/argsCount () > 0.
-                        /host/arg 0
-                    else
-                        "tess-out/tmp/x86_64_exec"
-                    /fs/mkdir 'Work out_dir
-
-                    ;; Emit `small` x86_64 Linux ELF64 object
-                    m_small = local buildOracleModule 'Work tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
-                    defer m_small.deinit ()
-                    c_small = local comp/compileModule 'Work @m_small comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
-                    defer c_small.deinit ()
-                    unless c_small.isOk (). /ctrl/fail 'OracleEmit "failed to compile x86_64 small ELF64 module"
-
-                    p_small = local (/mem/ArrayList 'Work U8).empty
-                    defer p_small.deinit ()
-                    p_small.appendSlice out_dir
-                    p_small.appendSlice "/ssa_small.o"
-                    /fs/writeBytes 'Work (p_small.slice ()) (c_small.obj_bytes.slice ())
-
-                    ;; Emit `pic` x86_64 Linux ELF64 object
-                    m_pic = local buildOracleModule 'Work tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .pic }
-                    defer m_pic.deinit ()
-                    c_pic = local comp/compileModule 'Work @m_pic comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
-                    defer c_pic.deinit ()
-                    unless c_pic.isOk (). /ctrl/fail 'OracleEmit "failed to compile x86_64 pic ELF64 module"
-
-                    p_pic = local (/mem/ArrayList 'Work U8).empty
-                    defer p_pic.deinit ()
-                    p_pic.appendSlice out_dir
-                    p_pic.appendSlice "/ssa_pic.o"
-                    /fs/writeBytes 'Work (p_pic.slice ()) (c_pic.obj_bytes.slice ())
-
-                    ;; Emit `aarch64` Linux ELF64 object
-                    m_arm_elf = local buildOracleModule 'Work tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
-                    defer m_arm_elf.deinit ()
-                    c_arm_elf = local comp/compileModule 'Work @m_arm_elf comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
-                    defer c_arm_elf.deinit ()
-                    unless c_arm_elf.isOk (). /ctrl/fail 'OracleEmit "failed to compile aarch64 ELF64 module"
-
-                    p_arm_elf = local (/mem/ArrayList 'Work U8).empty
-                    defer p_arm_elf.deinit ()
-                    p_arm_elf.appendSlice out_dir
-                    p_arm_elf.appendSlice "/ssa_aarch64_linux.o"
-                    /fs/writeBytes 'Work (p_arm_elf.slice ()) (c_arm_elf.obj_bytes.slice ())
-
-                    ;; Emit `aarch64` macOS Mach-O 64 object
-                    m_arm_mac = local buildOracleModule 'Work tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
-                    defer m_arm_mac.deinit ()
-                    c_arm_mac = local comp/compileModule 'Work @m_arm_mac comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
-                    defer c_arm_mac.deinit ()
-                    unless c_arm_mac.isOk (). /ctrl/fail 'OracleEmit "failed to compile aarch64 Mach-O module"
-
-                    p_arm_mac = local (/mem/ArrayList 'Work U8).empty
-                    defer p_arm_mac.deinit ()
-                    p_arm_mac.appendSlice out_dir
-                    p_arm_mac.appendSlice "/ssa_aarch64_macos.o"
-                    /fs/writeBytes 'Work (p_arm_mac.slice ()) (c_arm_mac.obj_bytes.slice ())
-
-                    ;; Emit `x86_64` Windows COFF/PE64 object
-                    m_win64 = local buildOracleModule 'Work tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
-                    defer m_win64.deinit ()
-                    c_win64 = local comp/compileModule 'Work @m_win64 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
-                    defer c_win64.deinit ()
-                    unless c_win64.isOk (). /ctrl/fail 'OracleEmit "failed to compile x86_64 Win64 COFF module"
-
-                    p_win64 = local (/mem/ArrayList 'Work U8).empty
-                    defer p_win64.deinit ()
-                    p_win64.appendSlice out_dir
-                    p_win64.appendSlice "/ssa_win64.obj"
-                    /fs/writeBytes 'Work (p_win64.slice ()) (c_win64.obj_bytes.slice ())
-        where
-            /ctrl/Unwind err => do
-                /io/stderr.writeAll "exec_oracle error: "
-                /io/stderr.println err.msg
-                /host/exit 1
+tgt = ~/target
+ids = ~/ir/ids
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile

@@ -4,6 +4,28 @@
 ;;;   tess build --list-steps
 ;;;   tess build [libs|test|test-native|test-wasm|test-c|check|fmt-check|lint]
 
+public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
+    s_libs = b.addNamedTask "libs" "Build libgranite static/shared library and granite.h" buildLibGranite
+    s_native = b.addNamedTask "test-native" "Run SSA IR, optimizer, and ELF64 tests on native" testNative
+    s_wasm = b.addNamedTask "test-wasm" "Run SSA IR, optimizer, and ELF64 tests on wasm32" testWasm
+    s_exec = b.addNamedTask "test-exec" "Emit, inspect, link, and execute x86_64 ELF64 objects" testExec
+    s_c = b.addNamedTask "test-c" "Build and run C11/C++17 consumer tests against libgranite" testC
+    b.dependOn s_c s_libs
+
+    _ = b.addNamedTask "check" "Typecheck and lower granite/src/lib.tess (native & wasm32)" runCheck
+    s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across granite/" runFmtCheck
+    s_lint = b.addNamedTask "lint" "Verify zero tess lint warnings across granite/" runLint
+
+    s_test = b.step "test" "Run full SSA verification suite (libs, native, wasm32, exec, C11/C++17, fmt, lint)"
+    b.dependOn s_test s_native
+    b.dependOn s_test s_wasm
+    b.dependOn s_test s_exec
+    b.dependOn s_test s_c
+    b.dependOn s_test s_fmt
+    b.dependOn s_test s_lint
+
+    _ = b.aliasStep "default" "Default step (runs full SSA verification suite)" s_test
+
 private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
 
 private buildLibGranite = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
@@ -14,23 +36,28 @@ private buildLibGranite = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build
 
     lib_dir = local ctx.outPath "lib"
     defer lib_dir.deinit ()
+
     inc_dir = local ctx.outPath "include"
     defer inc_dir.deinit ()
+
     /fs/mkdir R (lib_dir.slice ())
     /fs/mkdir R (inc_dir.slice ())
 
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()
+
     entry_p = local ctx.path "src/c_api.tess"
     defer entry_p.deinit ()
 
     static_out = local ctx.outPath (if is_win. "lib/granite.lib" else "lib/libgranite.a")
     defer static_out.deinit ()
+
     hdr_out = local ctx.outPath "include/granite.h"
     defer hdr_out.deinit ()
 
     hdr_flag = local (OwnedStr R).empty
     defer hdr_flag.deinit ()
+
     hdr_flag.appendSlice "--emit-header="
     hdr_flag.appendSlice (hdr_out.slice ())
 
@@ -38,6 +65,7 @@ private buildLibGranite = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build
 
     cs = local ctx.tessCmd ()
     defer cs.deinit ()
+
     cs.arg "build"
     cs.arg "--no-build-script"
     cs.arg "--target=native"
@@ -57,10 +85,12 @@ private buildLibGranite = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build
     unless is_win.
         shared_out = local ctx.outPath (if is_mac. "lib/libgranite.dylib" else "lib/libgranite.so")
         defer shared_out.deinit ()
+
         ctx.log "Building shared library: lib/libgranite"
 
         cd = local ctx.tessCmd ()
         defer cd.deinit ()
+
         cd.arg "build"
         cd.arg "--no-build-script"
         cd.arg "--target=native"
@@ -82,25 +112,34 @@ private runTestTarget = fun
 -> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()
+
     ir_t = local ctx.path "test/ir_test.tess"
     defer ir_t.deinit ()
+
     opt_t = local ctx.path "test/opt_test.tess"
     defer opt_t.deinit ()
+
     x86_t = local ctx.path "test/x86_64_elf_test.tess"
     defer x86_t.deinit ()
+
     arm_t = local ctx.path "test/aarch64_macho_test.tess"
     defer arm_t.deinit ()
+
     win_t = local ctx.path "test/win64_coff_test.tess"
     defer win_t.deinit ()
+
     dbg_t = local ctx.path "test/debug_info_test.tess"
     defer dbg_t.deinit ()
+
     ar_t = local ctx.path "test/archive_test.tess"
     defer ar_t.deinit ()
+
     s3_t = local ctx.path "test/inline_asm_tls_atomic_test.tess"
     defer s3_t.deinit ()
 
     cmd = local ctx.tessCmd ()
     defer cmd.deinit ()
+
     cmd.arg "test"
     cmd.arg "--target"
     cmd.arg target
@@ -132,12 +171,16 @@ private checkHeaderClean = fun
 -> () with [/mem/Read Rp, ...(/build/NativeBuildEffects R)].
     data = /fs/readFile R hdr_path
     defer when data.len > 0. /mem/free data
+
     when /str/contains data "tess_t".
         /ctrl/fail 'HeaderHygiene "generated granite.h leaked internal tess_t typedef"
+
     unless /str/contains data "gr_module_new".
         /ctrl/fail 'HeaderHygiene "generated granite.h missing expected public API symbols"
+
     unless /str/contains data "typedef struct GrModule GrModule;".
         /ctrl/fail 'HeaderHygiene "generated granite.h missing distinct opaque GrModule handle"
+
     unless /str/contains data "const GrModule*".
         /ctrl/fail 'HeaderHygiene "generated granite.h missing capability-driven const GrModule* parameter"
 
@@ -150,58 +193,74 @@ private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBui
 
     inc_dir = local ctx.outPath "include"
     defer inc_dir.deinit ()
+
     lib_dir = local ctx.outPath "lib"
     defer lib_dir.deinit ()
+
     bin_dir = local ctx.outPath "bin"
     defer bin_dir.deinit ()
+
     /fs/mkdir R (bin_dir.slice ())
 
     granite_h = local ctx.outPath "include/granite.h"
     defer granite_h.deinit ()
+
     checkHeaderClean ctx (granite_h.slice ())
 
     c_src = local ctx.path "test/c_consumer.c"
     defer c_src.deinit ()
+
     granite_a = local ctx.outPath (if is_win. "lib/granite.lib" else "lib/libgranite.a")
     defer granite_a.deinit ()
+
     exe_static = local ctx.outPath (if is_win. "bin/c_consumer_static.exe" else "bin/c_consumer_static")
     defer exe_static.deinit ()
 
     cc1 = local (/process/Command R).init cc_bin
     defer cc1.deinit ()
+
     cc1.arg "-std=c11"
     cc1.arg "-Wall"
     cc1.arg "-Wextra"
     cc1.arg "-Werror"
     cc1.arg "-Wpedantic"
+
     when not is_win and not is_mac. cc1.arg "-no-pie"
+
     cc1.arg "-I"
     cc1.arg (inc_dir.slice ())
     cc1.arg (c_src.slice ())
     cc1.arg (granite_a.slice ())
+
     unless is_win.
         cc1.arg "-lm"
         cc1.arg "-lpthread"
+
     cc1.arg "-o"
     cc1.arg (exe_static.slice ())
     ctx.runChecked @cc1 "failed to compile/link static C11 consumer"
 
     r1 = local (/process/Command R).init (exe_static.slice ())
     defer r1.deinit ()
+
     ctx.runChecked @r1 "static C11 consumer failed"
 
     unless is_win.
         granite_so = local ctx.outPath (if is_mac. "lib/libgranite.dylib" else "lib/libgranite.so")
         defer granite_so.deinit ()
+
         exe_shared = local ctx.outPath "bin/c_consumer_shared"
         defer exe_shared.deinit ()
+
         rpath = local (OwnedStr R).empty
         defer rpath.deinit ()
+
         rpath.appendSlice "-Wl,-rpath,"
         rpath.appendSlice (lib_dir.slice ())
 
         cc2 = local (/process/Command R).init cc_bin
         defer cc2.deinit ()
+
         cc2.arg "-std=c11"
         cc2.arg "-Wall"
         cc2.arg "-Wextra"
@@ -220,20 +279,25 @@ private testC = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBui
 
         r2 = local (/process/Command R).init (exe_shared.slice ())
         defer r2.deinit ()
+
         ctx.runChecked @r2 "shared C11 consumer failed"
 
     cxx_bin : opt str 'Constant = if ctx.hasTool "c++". "c++"
         else if ctx.hasTool "g++". "g++"
         else if ctx.hasTool "clang++". "clang++"
         else null
+
     when cxx_bin is val cxx.
         cpp_chk = local ctx.outPath "bin/cpp_header_chk.cpp"
         defer cpp_chk.deinit ()
+
         cpp_obj = local ctx.outPath "bin/cpp_header_chk.o"
         defer cpp_obj.deinit ()
+
         /fs/writeBytes R (cpp_chk.slice ()) "#include \"granite.h\"\nstatic_assert(sizeof(GrType) == 1, \"GrType width\");\nstatic_assert(sizeof(GrOpcode) == 1, \"GrOpcode width\");\nstatic_assert(sizeof(GrVerifyError) == 1, \"GrVerifyError width\");\nconst char* chk_granite(const GrModule* m, const GrBuffer* b) {\n    (void)m;\n    return b ? gr_buffer_cstr(b) : gr_version();\n}\n"
         ccx = local (/process/Command R).init cxx
         defer ccx.deinit ()
+
         ccx.arg "-std=c++17"
         ccx.arg "-Wall"
         ccx.arg "-Wextra"
@@ -252,11 +316,13 @@ private checkTarget = fun
 -> () with [/mem/Read Rt, ...(/build/NativeBuildEffects R)].
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()
+
     entry_p = local ctx.path "src/lib.tess"
     defer entry_p.deinit ()
 
     cmd = local ctx.tessCmd ()
     defer cmd.deinit ()
+
     cmd.arg "check"
     cmd.arg "--target"
     cmd.arg target
@@ -274,20 +340,26 @@ private runCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeBuildEffects R).
     when ctx.hostOs () != .linux.
         ctx.log "Skipping Linux x86_64 ELF64 execution oracle on non-Linux host"
+
         return
+
     ctx.log "Building and executing x86_64 ELF64 native oracle (small + PIC/PIE + readelf)"
     cc_bin = ctx.resolveCc ()
     man_p = local ctx.path "package.tess"
     defer man_p.deinit ()
+
     drv_src = local ctx.path "test/exec_oracle.tess"
     defer drv_src.deinit ()
+
     h_src = local ctx.path "test/x86_64_harness.c"
     defer h_src.deinit ()
 
     bin_dir = local ctx.outPath "bin"
     defer bin_dir.deinit ()
+
     tmp_dir = local ctx.outPath "tmp/x86_64_exec"
     defer tmp_dir.deinit ()
+
     /fs/mkdir R (bin_dir.slice ())
     /fs/mkdir R (tmp_dir.slice ())
 
@@ -296,6 +368,7 @@ private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
     cb = local ctx.tessCmd ()
     defer cb.deinit ()
+
     cb.arg "build"
     cb.arg "--no-build-script"
     cb.arg "--target=native"
@@ -312,18 +385,21 @@ private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
     cr = local (/process/Command R).init (drv_bin.slice ())
     defer cr.deinit ()
+
     cr.arg (tmp_dir.slice ())
     cr.setCwd (ctx.rootDir ())
     ctx.runChecked @cr "exec_oracle object emission failed"
 
     o_small = local ctx.outPath "tmp/x86_64_exec/ssa_small.o"
     defer o_small.deinit ()
+
     o_pic = local ctx.outPath "tmp/x86_64_exec/ssa_pic.o"
     defer o_pic.deinit ()
 
     when ctx.hasTool "readelf".
         re = local (/process/Command R).init "readelf"
         defer re.deinit ()
+
         re.arg "-S"
         re.arg "-s"
         re.arg "-r"
@@ -333,8 +409,10 @@ private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
     exe_small = local ctx.outPath "tmp/x86_64_exec/harness_small"
     defer exe_small.deinit ()
+
     cs1 = local (/process/Command R).init cc_bin
     defer cs1.deinit ()
+
     cs1.arg "-std=c11"
     cs1.arg "-Wall"
     cs1.arg "-Wextra"
@@ -349,12 +427,15 @@ private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
     rs1 = local (/process/Command R).init (exe_small.slice ())
     defer rs1.deinit ()
+
     ctx.runChecked @rs1 "small x86_64 ELF64 execution failed"
 
     exe_pic = local ctx.outPath "tmp/x86_64_exec/harness_pic"
     defer exe_pic.deinit ()
+
     cs2 = local (/process/Command R).init cc_bin
     defer cs2.deinit ()
+
     cs2.arg "-std=c11"
     cs2.arg "-Wall"
     cs2.arg "-Wextra"
@@ -370,18 +451,22 @@ private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
     rs2 = local (/process/Command R).init (exe_pic.slice ())
     defer rs2.deinit ()
+
     ctx.runChecked @rs2 "PIC/PIE x86_64 ELF64 execution failed"
 
     o_arm_elf = local ctx.outPath "tmp/x86_64_exec/ssa_aarch64_linux.o"
     defer o_arm_elf.deinit ()
+
     o_arm_mac = local ctx.outPath "tmp/x86_64_exec/ssa_aarch64_macos.o"
     defer o_arm_mac.deinit ()
+
     o_win64 = local ctx.outPath "tmp/x86_64_exec/ssa_win64.obj"
     defer o_win64.deinit ()
 
     when ctx.hasTool "aarch64-linux-gnu-objdump".
         aod = local (/process/Command R).init "aarch64-linux-gnu-objdump"
         defer aod.deinit ()
+
         aod.arg "-dr"
         aod.arg (o_arm_elf.slice ())
         ctx.runChecked @aod "aarch64-linux-gnu-objdump rejected emitted aarch64 ELF64 object"
@@ -389,6 +474,7 @@ private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
     when ctx.hasTool "llvm-objdump".
         lod = local (/process/Command R).init "llvm-objdump"
         defer lod.deinit ()
+
         lod.arg "--macho"
         lod.arg "--private-headers"
         lod.arg "--syms"
@@ -399,6 +485,7 @@ private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
         wod = local (/process/Command R).init "llvm-objdump"
         defer wod.deinit ()
+
         wod.arg "--section-headers"
         wod.arg "--syms"
         wod.arg "--reloc"
@@ -410,8 +497,10 @@ private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
     when ctx.hasTool "zig" and ctx.hasTool "wine".
         exe_win = local ctx.outPath "tmp/x86_64_exec/harness_win64.exe"
         defer exe_win.deinit ()
+
         zc = local (/process/Command R).init "zig"
         defer zc.deinit ()
+
         zc.arg "cc"
         zc.arg "-target"
         zc.arg "x86_64-windows-gnu"
@@ -428,6 +517,7 @@ private testExec = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Native
 
         rw = local (/process/Command R).init "wine"
         defer rw.deinit ()
+
         rw.arg (exe_win.slice ())
         ctx.runChecked @rw "Win64 COFF PE64 execution under wine failed"
 
@@ -435,6 +525,7 @@ private runFmtCheck = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/Nat
     ctx.log "Checking Tess formatting across granite/"
     cmd = local ctx.tessCmd ()
     defer cmd.deinit ()
+
     cmd.arg "fmt"
     cmd.arg "--check"
     cmd.arg "src"
@@ -453,30 +544,9 @@ private runLint = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeB
     ctx.log "Linting Tess sources across granite/"
     cmd = local ctx.tessCmd ()
     defer cmd.deinit ()
+
     cmd.arg "lint"
     cmd.arg "-Werror"
     ctx.addStdlibFlag @cmd
     cmd.setCwd (ctx.rootDir ())
     ctx.runChecked @cmd "SSA lint check failed"
-
-public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R).
-    s_libs = b.addNamedTask "libs" "Build libgranite static/shared library and granite.h" buildLibGranite
-    s_native = b.addNamedTask "test-native" "Run SSA IR, optimizer, and ELF64 tests on native" testNative
-    s_wasm = b.addNamedTask "test-wasm" "Run SSA IR, optimizer, and ELF64 tests on wasm32" testWasm
-    s_exec = b.addNamedTask "test-exec" "Emit, inspect, link, and execute x86_64 ELF64 objects" testExec
-    s_c = b.addNamedTask "test-c" "Build and run C11/C++17 consumer tests against libgranite" testC
-    b.dependOn s_c s_libs
-
-    _ = b.addNamedTask "check" "Typecheck and lower granite/src/lib.tess (native & wasm32)" runCheck
-    s_fmt = b.addNamedTask "fmt-check" "Verify canonical Tess formatting across granite/" runFmtCheck
-    s_lint = b.addNamedTask "lint" "Verify zero tess lint warnings across granite/" runLint
-
-    s_test = b.step "test" "Run full SSA verification suite (libs, native, wasm32, exec, C11/C++17, fmt, lint)"
-    b.dependOn s_test s_native
-    b.dependOn s_test s_wasm
-    b.dependOn s_test s_exec
-    b.dependOn s_test s_c
-    b.dependOn s_test s_fmt
-    b.dependOn s_test s_lint
-
-    _ = b.aliasStep "default" "Default step (runs full SSA verification suite)" s_test

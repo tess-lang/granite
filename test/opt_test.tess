@@ -1,18 +1,5 @@
 ;;; Unit tests for SSA CFG analysis, constant folding, GVN/DCE, `mem2reg`, and optimization pipeline.
 
-t = /testing
-tgt = ~/target
-ids = ~/ir/ids
-op = ~/ir/op
-m = ~/ir/module
-bld = ~/ir/builder
-ver = ~/ir/verify
-cfg = ~/opt/cfg
-fold = ~/opt/fold
-gvn = ~/opt/gvn
-m2r = ~/opt/mem2reg
-pipe = ~/opt/pipeline
-
 private test_heap = shared (array 524288 U8) undefined
 
 private withHeap = fun body: fun -> () with [
@@ -32,15 +19,34 @@ private countOpcode = fun f: ptr $Rf (m/Function $Rm), opc: op/Opcode -> USize w
     total = local USize 0
     bs = f.blocks.slice ()
     bi = local USize 0
+
     while bi < bs.len.
         unless bs[bi].dead.
             cur = local bs[bi].first
+
             while cur.isValid ().
                 ix = f.getInst cur
+
                 when ix.op == opc. total <- total + 1
+
                 cur <- ix.next
+
         bi <- bi + 1
+
     total
+
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+ver = ~/ir/verify
+cfg = ~/opt/cfg
+fold = ~/opt/fold
+gvn = ~/opt/gvn
+m2r = ~/opt/mem2reg
+pipe = ~/opt/pipeline
 
 test cfg_dominators_loop_depth_and_critical_edge_split = fun -> () with [
     /mem/ReadWrite 'Shared
@@ -350,18 +356,25 @@ test address_offset_folding_into_slot_load_and_store = fun -> () with [
         found_big_add = local false
         found_slot_24 = local false
         cur = local fp.blocks[entry.toUSize ()].first
+
         while cur.isValid ().
             ix = fp.getInst cur
+
             unless ix.removed.
                 when ix.op == .load and ix.a == base and /refl/bitCast I64 ix.aux_u64 == 72.
                     found_load_72 <- true
+
                 when ix.op == .store and ix.a == base and /refl/bitCast I64 ix.aux_u64 == -8.
                     found_store_m8 <- true
+
                 when ix.op == .slot_addr and /refl/bitCast I64 ix.aux_u64 == 24.
                     found_slot_24 <- true
+
                 when ix.op == .add and ix.ty == .ptr.
                     found_big_add <- true
+
             cur <- ix.next
+
         t/expect. found_load_72
         t/expect. found_store_m8
         t/expect. found_slot_24

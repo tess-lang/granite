@@ -1,13 +1,6 @@
 ;;; Freestanding unit tests for the pure-Tess GNU and BSD `.a` archiver
 ;;; across ELF64 (`x86_64` Linux), COFF/PE64 (`x86_64` Windows), and Mach-O 64 (`aarch64` macOS).
 
-t = /testing
-tgt = ~/target
-m = ~/ir/module
-bld = ~/ir/builder
-comp = ~/compile
-arch = ~/obj/archive
-
 private test_heap = shared (array 4194304 U8) undefined
 
 private withHeap = fun body: fun -> () with [
@@ -40,6 +33,7 @@ private compileSingleFuncObj = fun
 -> /mem/ArrayList R U8 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     mod = local (m/Module R).init target
     defer mod.deinit ()
+
     cc = tgt/defaultCallConv target
     fid = mod.addFunc fn_name .export cc
     fp = mod.getFuncPtr fid
@@ -50,17 +44,27 @@ private compileSingleFuncObj = fun
     _ = b.ret (b.iconst .i64 ret_val)
     cout = local comp/compileModule R @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true }
     defer cout.deinit ()
+
     t/expect. cout.isOk ()
     out = local (/mem/ArrayList R U8).empty
     unwind defer out.deinit ()
+
     out.appendSlice (cout.obj_bytes.slice ())
     out
+
+t = /testing
+tgt = ~/target
+m = ~/ir/module
+bld = ~/ir/builder
+comp = ~/compile
+arch = ~/obj/archive
 
 test gnu_elf64_archive_short_and_long_names = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
     withHeap fun.
         target = tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
         o1 = local compileSingleFuncObj 'Shared target "alpha_fn" 11
         defer o1.deinit ()
+
         o2 = local compileSingleFuncObj 'Shared target "beta_fn" 22
         defer o2.deinit ()
 
@@ -68,8 +72,10 @@ test gnu_elf64_archive_short_and_long_names = fun -> () with [/mem/ReadWrite 'Sh
             (arch/ArchiveMember 'Constant 'Shared){ .name = "short.o", .bytes = o1.slice () }
             (arch/ArchiveMember 'Constant 'Shared){ .name = "very_long_member_object_name.o", .bytes = o2.slice () }
         ]
+
         ar = local (/mem/ArrayList 'Shared U8).empty
         defer ar.deinit ()
+
         arch/emitArchive 'Shared .gnu (@members)[0 ..< 2] @ar
         bs = ar.slice ()
 
@@ -95,6 +101,7 @@ test gnu_win64_coff_archive_symbol_index = fun -> () with [/mem/ReadWrite 'Share
         target = tgt/Target{ .arch = .x86_64, .os = .windows, .code_model = .pic }
         o1 = local compileSingleFuncObj 'Shared target "win_sym_one" 1
         defer o1.deinit ()
+
         o2 = local compileSingleFuncObj 'Shared target "win_sym_two_very_long_name" 2
         defer o2.deinit ()
 
@@ -102,8 +109,10 @@ test gnu_win64_coff_archive_symbol_index = fun -> () with [/mem/ReadWrite 'Share
             (arch/ArchiveMember 'Constant 'Shared){ .name = "one.obj", .bytes = o1.slice () }
             (arch/ArchiveMember 'Constant 'Shared){ .name = "two.obj", .bytes = o2.slice () }
         ]
+
         ar = local (/mem/ArrayList 'Shared U8).empty
         defer ar.deinit ()
+
         arch/emitArchive 'Shared (arch/formatForTarget target) (@members)[0 ..< 2] @ar
         bs = ar.slice ()
 
@@ -120,6 +129,7 @@ test bsd_macho_archive_sorted_symdef_and_alignment = fun -> () with [
         target = tgt/Target{ .arch = .aarch64, .os = .macos, .code_model = .pic }
         o1 = local compileSingleFuncObj 'Shared target "zeta_fn" 100
         defer o1.deinit ()
+
         o2 = local compileSingleFuncObj 'Shared target "alpha_fn" 200
         defer o2.deinit ()
 
@@ -127,8 +137,10 @@ test bsd_macho_archive_sorted_symdef_and_alignment = fun -> () with [
             (arch/ArchiveMember 'Constant 'Shared){ .name = "z.o", .bytes = o1.slice () }
             (arch/ArchiveMember 'Constant 'Shared){ .name = "a.o", .bytes = o2.slice () }
         ]
+
         ar = local (/mem/ArrayList 'Shared U8).empty
         defer ar.deinit ()
+
         arch/emitArchive 'Shared (arch/formatForTarget target) (@members)[0 ..< 2] @ar
         bs = ar.slice ()
 

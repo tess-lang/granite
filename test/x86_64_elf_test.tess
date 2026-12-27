@@ -1,17 +1,6 @@
 ;;; Freestanding unit tests for Braun-Hack SSA register allocation, parallel-move cycle resolution,
 ;;; `x86_64` SysV code generation via `/mica/x86_64`, and ELF64 `.o` emission (`native` & `wasm32`).
 
-t = /testing
-tgt = ~/target
-ids = ~/ir/ids
-op = ~/ir/op
-m = ~/ir/module
-bld = ~/ir/builder
-vr = ~/regalloc/vreg
-ra = ~/regalloc/braun_hack
-abi = ~/arch/x86_64/abi_sysv
-comp = ~/compile
-
 private test_heap = shared (array 1048576 U8) undefined
 
 private withHeap = fun body: fun -> () with [
@@ -23,6 +12,17 @@ private withHeap = fun body: fun -> () with [
         fl = local (/mem/FreeListAllocator 'Shared).empty
         t/expect. fl.initSlice test_heap[0 ..< 1048576]
         fl.run body
+
+t = /testing
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+bld = ~/ir/builder
+vr = ~/regalloc/vreg
+ra = ~/regalloc/braun_hack
+abi = ~/arch/x86_64/abi_sysv
+comp = ~/compile
 
 test parallel_move_cycle_and_spill_resolution = fun -> () with [
     /mem/ReadWrite 'Shared
@@ -36,8 +36,10 @@ test parallel_move_cycle_and_spill_resolution = fun -> () with [
             vr/ParallelMove{ .ty = .i64, .src = vr/locReg .gpr 1, .dst = vr/locReg .gpr 2 }
             vr/ParallelMove{ .ty = .i64, .src = vr/locSpill .gpr 0, .dst = vr/locSpill .gpr 1 }
         ]
+
         resolved = local (/mem/ArrayList 'Shared vr/ParallelMove).empty
         defer resolved.deinit ()
+
         vr/resolveParallelMoves 'Shared (@mvs)[0 ..< 4] abi/scratch_gpr0 abi/scratch_gpr1 abi/scratch_fpr0 abi/scratch_fpr1 @resolved
 
         ;; Simulate register file (0..15) and spill slots (0..3) to prove exact parallel semantics.
@@ -51,11 +53,15 @@ test parallel_move_cycle_and_spill_resolution = fun -> () with [
 
         rs = resolved.slice ()
         i = local USize 0
+
         while i < rs.len.
             mv = rs[i]
+
             val_v = if mv.src.kind == .reg. regs[USize mv.src.reg] else spills[USize mv.src.spill_slot]
+
             if mv.dst.kind == .reg. regs[USize mv.dst.reg] <- val_v
             else spills[USize mv.dst.spill_slot] <- val_v
+
             i <- i + 1
 
         t/expectEqual (I64 300) regs[0]
@@ -74,8 +80,10 @@ test parallel_move_cycle_with_spill_to_spill = fun -> () with [
             vr/ParallelMove{ .ty = .i64, .src = vr/locSpill .gpr 0, .dst = vr/locSpill .gpr 1 }
             vr/ParallelMove{ .ty = .i64, .src = vr/locSpill .gpr 1, .dst = vr/locReg .gpr 0 }
         ]
+
         resolved = local (/mem/ArrayList 'Shared vr/ParallelMove).empty
         defer resolved.deinit ()
+
         vr/resolveParallelMoves 'Shared (@mvs)[0 ..< 3] abi/scratch_gpr0 abi/scratch_gpr1 abi/scratch_fpr0 abi/scratch_fpr1 @resolved
 
         regs = local [I64 0] ** 16
@@ -86,11 +94,15 @@ test parallel_move_cycle_with_spill_to_spill = fun -> () with [
 
         rs = resolved.slice ()
         i = local USize 0
+
         while i < rs.len.
             mv = rs[i]
+
             val_v = if mv.src.kind == .reg. regs[USize mv.src.reg] else spills[USize mv.src.spill_slot]
+
             if mv.dst.kind == .reg. regs[USize mv.dst.reg] <- val_v
             else spills[USize mv.dst.spill_slot] <- val_v
+
             i <- i + 1
 
         t/expectEqual (I64 33) regs[0]
@@ -119,7 +131,9 @@ test braun_hack_high_register_pressure_and_call_spilling = fun -> () with [
         ;; Create 20 live values (exceeding the 12 allocatable GPRs and 5 callee-saved GPRs).
         vs = local (/mem/ArrayList 'Shared ids/ValueId).empty
         defer vs.deinit ()
+
         k = local U64 1
+
         while k <= 20.
             c = b.iconst .i64 k
             v = b.binary .add .i64 x c
@@ -134,9 +148,11 @@ test braun_hack_high_register_pressure_and_call_spilling = fun -> () with [
         acc = local h
         vsl = vs.slice ()
         i = local USize 0
+
         while i < vsl.len.
             acc <- b.binary .add .i64 acc vsl[i]
             i <- i + 1
+
         _ = b.ret acc
 
         alloc = local ra/allocate 'Shared fp (abi/sysvRegBankConfig ())
@@ -148,6 +164,7 @@ test braun_hack_high_register_pressure_and_call_spilling = fun -> () with [
 
         co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
         defer co.deinit ()
+
         t/expect. co.isOk ()
         t/expect. co.disasm.len () > 0
 
@@ -177,8 +194,10 @@ test x86_64_elf64_emit_header_and_determinism = fun -> () with [
 
         m1 = local buildDemo 'Shared
         defer m1.deinit ()
+
         c1 = local comp/compileModule 'Shared @m1 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
         defer c1.deinit ()
+
         t/expect. c1.isOk ()
 
         bs = c1.obj_bytes.slice ()
@@ -198,8 +217,10 @@ test x86_64_elf64_emit_header_and_determinism = fun -> () with [
         ;; Compiling an identical module must produce byte-identical ELF64 output.
         m2 = local buildDemo 'Shared
         defer m2.deinit ()
+
         c2 = local comp/compileModule 'Shared @m2 comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
         defer c2.deinit ()
+
         t/expect. c2.isOk ()
         t/expect. /mem/eql (c1.obj_bytes.slice ()) (c2.obj_bytes.slice ())
 
@@ -215,6 +236,7 @@ test x86_64_staged_reverse_order_matches_compile_module = fun -> () with [
         ].
             mod = local (m/Module R).init tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .pic }
             unwind defer mod.deinit ()
+
             _ = mod.addDataBytes "ro_tag" .internal .rodata 4 "TAG!" (/mem/emptySlice R m/DataReloc)
 
             ;; Function 0: switch jump table + calls.
@@ -268,30 +290,37 @@ test x86_64_staged_reverse_order_matches_compile_module = fun -> () with [
         opts = comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = false }
         m_seq = local buildSwitchPair 'Shared
         defer m_seq.deinit ()
+
         out_seq = local comp/compileModule 'Shared @m_seq opts
         defer out_seq.deinit ()
+
         t/expect. out_seq.isOk ()
 
         m_stg = local buildSwitchPair 'Shared
         defer m_stg.deinit ()
+
         pres = local comp/prepareModule 'Shared @m_stg opts
         defer pres.deinit ()
+
         t/expect. pres.isOk ()
 
         ;; Compile functions in reverse order (1 then 0), then merge in 0..1 order.
         cf1 = comp/compileFuncAt 'Shared 'Shared @m_stg @pres.prep (ids/FuncId.fromUSize 1) opts
         cf0 = comp/compileFuncAt 'Shared 'Shared @m_stg @pres.prep (ids/FuncId.fromUSize 0) opts
         cfs = local (/mem/ArrayList 'Shared (comp/CompiledFunc 'Shared)).empty
+
         defer do
             ci = local USize 0
             while ci < cfs.len ().
                 (cfs.slice ())[ci].deinit ()
                 ci <- ci + 1
             cfs.deinit ()
+
         cfs.append cf0
         cfs.append cf1
         out_stg = local comp/finishModule 'Shared @m_stg @pres.prep (cfs.slice ()) opts
         defer out_stg.deinit ()
+
         t/expect. out_stg.isOk ()
         t/expect. /mem/eql (out_seq.obj_bytes.slice ()) (out_stg.obj_bytes.slice ())
 
@@ -302,7 +331,9 @@ test debug_ops_preserve_identical_machine_code_and_collect_ranges = fun -> ()
                 with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                     mod = local (m/Module R).init tgt/Target{ .arch = .x86_64, .os = .linux }
                     unwind defer mod.deinit ()
+
                     file_id = if with_dbg. mod.addSourceFile "demo.tess" else ids/FileId.invalid
+
                     fid = mod.addFunc "calc" .export .sysv_x64
                     fp = mod.getFuncPtr fid
                     b = local (bld/FuncBuilder R).init fp
@@ -313,37 +344,49 @@ test debug_ops_preserve_identical_machine_code_and_collect_ranges = fun -> ()
                     p0 = b.addBlockParam entry .i64
                     p1 = b.addBlockParam entry .i64
                     b.switchTo entry
+
                     when with_dbg.
                         b.setLoc op/SourceLoc{ .file_id = file_id.raw (), .line = 10, .col = 5 }
+
                     slot = b.addNoEscapeStackSlot 8 8 (if with_dbg. mod.intern "acc" else ids/StrId.invalid)
                     sp = b.slotAddr slot 0
+
                     when with_dbg.
                         dv = b.addDebugVar m/DebugVar{ .name = mod.intern "acc", .ty = .i64, .decl_loc = op/SourceLoc{ .file_id = file_id.raw (), .line = 10, .col = 5 } }
                         _ = b.dbgDeclare dv slot 0
+
                     _ = b.store sp p0 0 8
+
                     when with_dbg.
                         b.setLoc op/SourceLoc{ .file_id = file_id.raw (), .line = 11, .col = 5 }
+
                     v0 = b.load .i64 sp 0 8
                     v1 = b.binary .add .i64 v0 p1
                     _ = b.store sp v1 0 8
+
                     when with_dbg.
                         b.setLoc op/SourceLoc{ .file_id = file_id.raw (), .line = 12, .col = 5 }
                         _ = b.frameNote .cont_suspend 7 (/mem/emptySlice 'Constant ids/ValueId)
+
                     v2 = b.load .i64 sp 0 8
                     _ = b.ret v2
                     mod
 
             m_plain = local buildMod 'Shared false
             defer m_plain.deinit ()
+
             p_plain = local comp/prepareModule 'Shared @m_plain comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .debug_info = .none }
             defer p_plain.deinit ()
+
             cf_plain = local comp/compileFuncAt 'Shared 'Shared @m_plain @p_plain.prep (ids/FuncId.fromUSize 0) comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .debug_info = .none }
             defer cf_plain.deinit ()
 
             m_dbg = local buildMod 'Shared true
             defer m_dbg.deinit ()
+
             p_dbg = local comp/prepareModule 'Shared @m_dbg comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .debug_info = .full }
             defer p_dbg.deinit ()
+
             cf_dbg = local comp/compileFuncAt 'Shared 'Shared @m_dbg @p_dbg.prep (ids/FuncId.fromUSize 0) comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .debug_info = .full }
             defer cf_dbg.deinit ()
 
@@ -403,6 +446,7 @@ test x86_64_imm_alu_shift_cmp_branch_fusion_and_slot_disp = fun -> () with [
 
         co = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .none, .verify_ir = true, .emit_disasm = true }
         defer co.deinit ()
+
         t/expect. co.isOk ()
         dis = co.disasm.slice ()
         ;; Immediate shift and fused compare-branch eliminate `set*` and `mov cl`.

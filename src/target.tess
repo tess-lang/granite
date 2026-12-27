@@ -62,6 +62,7 @@ public defaultCallConv = fun t: Target -> CallConv.
         .x86_64 => match t.os.
             .windows => .win64
             _ => .sysv_x64
+
         .aarch64 => match t.os.
             .macos => .darwin_aapcs64
             _ => .aapcs64
@@ -145,6 +146,7 @@ public parseTypeName = fun s: str $Rs -> opt Type with [/mem/Read Rs].
     when /str/eql s "f64". return .f64
     when /str/eql s "ptr". return .ptr
     when /str/eql s "v128". return .v128
+
     null
 
 ;;; Returns the canonical text spelling of `cc`.
@@ -163,6 +165,7 @@ public parseCallConv = fun s: str $Rs -> opt CallConv with [/mem/Read Rs].
     when /str/eql s "aapcs64". return .aapcs64
     when /str/eql s "darwin_aapcs64". return .darwin_aapcs64
     when /str/eql s "tess_fast". return .tess_fast
+
     null
 
 ;;; ABI passing extension/qualifier for scalar or aggregate function parameters and returns.

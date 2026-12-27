@@ -1,9 +1,6 @@
 ;;; Microsoft x64 (Win64 / COFF PE64) ABI configuration, register bank, aggregate classifier,
 ;;; and SEH `.pdata` / `.xdata` unwind info emission helpers.
 
-vr = ~/regalloc/vreg
-sec = ~/obj/section
-
 ;;; Returns the `i`-th Win64 argument GPR index (`rcx=1, rdx=2, r8=8, r9=9`).
 public win64ArgGpr = fun i: USize -> U8.
     match i.
@@ -33,6 +30,7 @@ public win64CalleeFpr = fun i: USize -> U8.
 
 ;;; Win64 uses caller-saved `xmm4` and `xmm5` as scratch FPRs so `xmm6..xmm15` remain untouched unless allocated.
 public win64_scratch_fpr0 : U8 = 4
+
 public win64_scratch_fpr1 : U8 = 5
 
 ;;; Returns the Braun-Hack `RegBankConfig` for Microsoft Win64 (`windows-x86_64`).
@@ -81,6 +79,7 @@ public emitWin64Seh = fun
     funcs: ptr $Rf slice Win64SehFunc
 -> () with [/mem/Read Rf, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     when funcs.len == 0. return
+
     xdata_idx = obj.getOrCreateSection ".xdata" .xdata 4
     pdata_idx = obj.getOrCreateSection ".pdata" .pdata 4
     xdata_sym = obj.getOrAddSym ".xdata" .data .internal false
@@ -91,6 +90,7 @@ public emitWin64Seh = fun
     defer codes.deinit ()
 
     i = local USize 0
+
     while i < funcs.len.
         sf = funcs[i]
         xd = obj.getSectionPtr xdata_idx
@@ -130,9 +130,11 @@ public emitWin64Seh = fun
         xd.bytes.append 5
         cs = codes.slice ()
         ci = local USize 0
+
         while ci < cs.len.
             sec/pushU16 @xd.bytes cs[ci]
             ci <- ci + 1
+
         ;; Pad to even number of `UNWIND_CODE` slots (4-byte alignment).
         when cs.len % 2 != 0.
             sec/pushU16 @xd.bytes 0
@@ -150,3 +152,6 @@ public emitWin64Seh = fun
         ;; UnwindInfoAddress = .xdata + xd_off
         pd.relocs.append sec/ObjReloc{ .offset = pd_off + 8, .sym_idx = xdata_sym, .addend = /instr/castWrap I64 xd_off, .kind = .coff_addr32nb }
         i <- i + 1
+
+vr = ~/regalloc/vreg
+sec = ~/obj/section

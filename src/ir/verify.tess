@@ -1,11 +1,5 @@
 ;;; Strict structural, CFG, type, and SSA-dominance verifier for `ssa/ir/Module`.
 
-tgt = ~/target
-ids = ~/ir/ids
-op = ~/ir/op
-m = ~/ir/module
-cfg = ~/opt/cfg
-
 ;;; Verification failure classification.
 public VerifyError = enum [/attr/backing U8] {
     .ok = 0
@@ -37,6 +31,625 @@ public VerifyResult = struct {
 ;;; Returns `true` when verification succeeded with zero errors.
 public isOk = fun r: VerifyResult -> Bool. r.err == .ok
 
+;;; Verifies a single `Function` inside `mod` using a precomputed `cinfo`.
+public verifyFuncWithCfg = fun
+    Rs: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    fid: ids/FuncId
+    cinfo: ptr $Rc (cfg/CfgInfo $Rcfg)
+-> VerifyResult with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/Read Rc
+    /mem/Read Rcfg
+    /mem/ReadWrite Rs
+    /mem/Alloc Rs
+    /ctrl/Err
+].
+    f = mod.getFuncPtr fid
+    nb = f.blockCount ()
+
+    when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb or f.blocks[f.entry.toUSize ()].dead.
+        return failRes .missing_entry fid ids/BlockId.invalid ids/InstId.invalid "function has no live entry block"
+
+    ;; Verify entry block parameters match scalar/ptr ABI parameters (or non-void count)
+    eparams = f.blockParams f.entry
+
+    when f.abi_params.len () > 0 and eparams.len != f.abi_params.len ().
+        return failRes .type_mismatch fid f.entry ids/InstId.invalid "entry block parameter count differs from abi_params"
+
+    ;; Assign per-block sequential order to every live instruction
+    ni = f.instCount ()
+    inst_order = local (/mem/ArrayList Rs U32).empty
+    defer inst_order.deinit ()
+
+    inst_order.resizeFill ni 0xFFFFFFFF
+
+    rpo = cinfo.rpo_order.slice ()
+    ri = local USize 0
+
+    while ri < rpo.len.
+        bid = rpo[ri]
+        b = f.blocks[bid.toUSize ()]
+        ord = local U32 0
+        cur = local b.first
+
+        while cur.isValid ().
+            (inst_order.slice ())[cur.toUSize ()] <- ord
+            ord <- ord + 1
+            cur <- (f.getInst cur).next
+
+        ri <- ri + 1
+
+    ;; Validate every reachable block and instruction
+    ord_sl = inst_order.slice ()
+    ri2 = local USize 0
+
+    while ri2 < rpo.len.
+        bid = rpo[ri2]
+        b = f.blocks[bid.toUSize ()]
+
+        unless b.first.isValid () and b.last.isValid ().
+            return failRes .missing_terminator fid bid ids/InstId.invalid "reachable basic block is empty"
+
+        cur = local b.first
+
+        while cur.isValid ().
+            ix = f.getInst cur
+            uord = ord_sl[cur.toUSize ()]
+            is_last = cur == b.last
+
+            if op/isTerminator ix.op.
+                unless is_last.
+                    return failRes .mid_block_terminator fid bid cur "terminator appears before end of basic block"
+            else when is_last.
+                return failRes .missing_terminator fid bid cur "basic block does not end with a terminator"
+
+            match ix.op.
+                .iconst => unless tgt/isIntOrPtr ix.ty.
+                    return failRes .type_mismatch fid bid cur "iconst must produce an integer or pointer type"
+
+                .fconst => unless tgt/isFloat ix.ty.
+                    return failRes .type_mismatch fid bid cur "fconst must produce f32 or f64"
+
+                .copy => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when f.valueType ix.a != ix.ty.
+                        return failRes .type_mismatch fid bid cur "copy operand type must match result type"
+
+                .neg | .not_op | .clz | .ctz | .popcnt => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless tgt/isInt ix.ty and f.valueType ix.a == ix.ty.
+                        return failRes .type_mismatch fid bid cur "integer unary op requires matching integer operand and result"
+
+                .add | .sub | .mul | .sdiv | .udiv | .srem | .urem | .and_op | .or_op | .xor_op | .shl | .lshr | .ashr | .rotl | .rotr | .sadd_ovf | .uadd_ovf | .ssub_ovf | .usub_ovf | .smul_ovf | .umul_ovf => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    allow_ptr = ix.op == .add or ix.op == .sub
+                    ty_ok = if allow_ptr. tgt/isIntOrPtr ix.ty else tgt/isInt ix.ty
+                    unless ty_ok.
+                        return failRes .type_mismatch fid bid cur "integer binary op requires integer (or ptr for add/sub) result"
+                    if allow_ptr and ix.ty == .ptr.
+                        unless
+                            f.valueType ix.a == .ptr
+                            f.valueType ix.b == .i64 or f.valueType ix.b == .ptr
+                        .
+                            return failRes .type_mismatch fid bid cur "ptr add/sub expects (ptr, i64|ptr)"
+                    else unless f.valueType ix.a == ix.ty and f.valueType ix.b == ix.ty.
+                        return failRes .type_mismatch fid bid cur "integer binary op operands must match result type"
+
+                .fneg | .fabs | .fsqrt | .ffloor | .fceil | .ftrunc | .fround => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless tgt/isFloat ix.ty and f.valueType ix.a == ix.ty.
+                        return failRes .type_mismatch fid bid cur "float unary op requires matching float type"
+
+                .fadd | .fsub | .fmul | .fdiv | .fmin | .fmax => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    unless
+                        tgt/isFloat ix.ty
+                        f.valueType ix.a == ix.ty
+                        f.valueType ix.b == ix.ty
+                    .
+                        return failRes .type_mismatch fid bid cur "float binary op requires matching float operands and result"
+
+                .fma => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    unless
+                        tgt/isFloat ix.ty
+                        f.valueType ix.a == ix.ty
+                        f.valueType ix.b == ix.ty
+                        f.valueType ix.c == ix.ty
+                    .
+                        return failRes .type_mismatch fid bid cur "fma requires matching float operands and result"
+
+                .icmp => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    ta = f.valueType ix.a
+                    unless ix.ty == .i8 and tgt/isIntOrPtr ta and f.valueType ix.b == ta.
+                        return failRes .type_mismatch fid bid cur "icmp requires matching int/ptr operands and i8 result"
+
+                .fcmp => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    ta = f.valueType ix.a
+                    unless ix.ty == .i8 and tgt/isFloat ta and f.valueType ix.b == ta.
+                        return failRes .type_mismatch fid bid cur "fcmp requires matching float operands and i8 result"
+
+                .select => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    unless
+                        f.valueType ix.a == .i8
+                        f.valueType ix.b == ix.ty
+                        f.valueType ix.c == ix.ty
+                    .
+                        return failRes .type_mismatch fid bid cur "select expects (i8, T, T) -> T"
+
+                .sext | .zext => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    ta = f.valueType ix.a
+                    unless
+                        tgt/isInt ta
+                        tgt/isInt ix.ty
+                        tgt/typeByteSize ix.ty > tgt/typeByteSize ta
+                    .
+                        return failRes .type_mismatch fid bid cur "sext/zext must widen an integer type"
+
+                .trunc => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    ta = f.valueType ix.a
+                    unless
+                        tgt/isInt ta
+                        tgt/isInt ix.ty
+                        tgt/typeByteSize ix.ty < tgt/typeByteSize ta
+                    .
+                        return failRes .type_mismatch fid bid cur "trunc must narrow an integer type"
+
+                .sitofp | .uitofp => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless tgt/isInt (f.valueType ix.a) and tgt/isFloat ix.ty.
+                        return failRes .type_mismatch fid bid cur "sitofp/uitofp expects int -> float"
+
+                .fptosi | .fptoui => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless tgt/isFloat (f.valueType ix.a) and tgt/isInt ix.ty.
+                        return failRes .type_mismatch fid bid cur "fptosi/fptoui expects float -> int"
+
+                .fpext => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless f.valueType ix.a == .f32 and ix.ty == .f64.
+                        return failRes .type_mismatch fid bid cur "fpext expects f32 -> f64"
+
+                .fptrunc => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless f.valueType ix.a == .f64 and ix.ty == .f32.
+                        return failRes .type_mismatch fid bid cur "fptrunc expects f64 -> f32"
+
+                .bitcast => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless
+                        tgt/typeByteSize (f.valueType ix.a) == tgt/typeByteSize ix.ty
+                        ix.ty != .void_ty
+                    .
+                        return failRes .type_mismatch fid bid cur "bitcast requires equal-sized non-void types"
+
+                .slot_addr => do
+                    when USize ix.aux_u32 >= f.slots.len ().
+                        return failRes .invalid_slot_ref fid bid cur "slot_addr references out-of-range StackSlot"
+                    unless ix.ty == .ptr.
+                        return failRes .type_mismatch fid bid cur "slot_addr must produce ptr"
+
+                .sym_addr | .tls_addr => do
+                    when USize ix.aux_u32 >= mod.symbols.len ().
+                        return failRes .invalid_symbol fid bid cur "sym_addr/tls_addr references out-of-range SymId"
+                    unless ix.ty == .ptr.
+                        return failRes .type_mismatch fid bid cur "sym_addr/tls_addr must produce ptr"
+
+                .load | .atomic_load => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless f.valueType ix.a == .ptr and ix.ty != .void_ty.
+                        return failRes .type_mismatch fid bid cur "load requires ptr address and non-void result"
+
+                .store | .atomic_store => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    unless f.valueType ix.a == .ptr and f.valueType ix.b != .void_ty.
+                        return failRes .type_mismatch fid bid cur "store requires (ptr, non-void value)"
+
+                .memcpy => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    unless
+                        f.valueType ix.a == .ptr
+                        f.valueType ix.b == .ptr
+                        f.valueType ix.c == .i64
+                    .
+                        return failRes .type_mismatch fid bid cur "memcpy expects (ptr, ptr, i64)"
+
+                .memfill => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    unless
+                        f.valueType ix.a == .ptr
+                        f.valueType ix.b == .i8
+                        f.valueType ix.c == .i64
+                    .
+                        return failRes .type_mismatch fid bid cur "memfill expects (ptr, i8, i64)"
+
+                .atomic_rmw => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    unless
+                        f.valueType ix.a == .ptr
+                        tgt/isIntOrPtr ix.ty
+                        f.valueType ix.b == ix.ty
+                    .
+                        return failRes .type_mismatch fid bid cur "atomic_rmw expects (ptr, T) -> T"
+
+                .atomic_cas => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    unless
+                        f.valueType ix.a == .ptr
+                        tgt/isIntOrPtr ix.ty
+                        f.valueType ix.b == ix.ty
+                        f.valueType ix.c == ix.ty
+                    .
+                        return failRes .type_mismatch fid bid cur "atomic_cas expects (ptr, T, T) -> T"
+
+                .fence | .trap | .unreachable => ()
+
+                .frame_addr | .return_addr => do
+                    unless ix.ty == .ptr.
+                        return failRes .type_mismatch fid bid cur "frame_addr/return_addr must produce ptr"
+
+                .inline_asm => do
+                    when USize ix.aux_u32 >= f.inline_asms.len ().
+                        return failRes .invalid_value_ref fid bid cur "inline_asm references out-of-range InlineAsmDesc"
+                    args = f.instArgs ix
+                    ai = local USize 0
+                    while ai < args.len.
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
+
+                        ai <- ai + 1
+
+                .call => do
+                    when USize ix.aux_u32 >= mod.symbols.len ().
+                        return failRes .invalid_symbol fid bid cur "call references out-of-range SymId"
+                    when ix.b.isValid ().
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    args = f.instArgs ix
+                    ai = local USize 0
+                    while ai < args.len.
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
+
+                        ai <- ai + 1
+
+                .call_indirect => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless f.valueType ix.a == .ptr.
+                        return failRes .type_mismatch fid bid cur "call_indirect callee must have type ptr"
+                    when ix.b.isValid ().
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    args = f.instArgs ix
+                    ai = local USize 0
+                    while ai < args.len.
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
+
+                        ai <- ai + 1
+
+                .jmp => do
+                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord ix.target0 (f.instArgs ix) is val e. return e
+
+                .br_if => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless f.valueType ix.a == .i8.
+                        return failRes .type_mismatch fid bid cur "br_if condition must have type i8"
+                    all_a = f.instArgs ix
+                    sp = USize ix.aux_u32
+                    when sp > all_a.len.
+                        return failRes .branch_arg_mismatch fid bid cur "br_if argument split index out of range"
+                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord ix.target0 all_a[0 ..< sp] is val e. return e
+                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord ix.target1 all_a[sp ..< all_a.len] is val e. return e
+
+                .br_table => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless tgt/isInt (f.valueType ix.a).
+                        return failRes .type_mismatch fid bid cur "br_table index must be an integer"
+                    jtid = ids/JtId.fromRaw ix.aux_u32
+                    when jtid.toUSize () >= f.jump_tables.len ().
+                        return failRes .invalid_jt_ref fid bid cur "br_table references invalid JumpTable"
+                    jt = f.jump_tables[jtid.toUSize ()]
+                    empty_v = /mem/emptySlice 'Constant ids/ValueId
+                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord jt.default_block empty_v is val e. return e
+                    ts = f.jtTargets jtid
+                    ti = local USize 0
+                    while ti < ts.len.
+                        when checkEdgeArgs f cinfo ord_sl fid bid cur uord ts[ti] empty_v is val e. return e
+
+                        ti <- ti + 1
+
+                .ret => do
+                    if ix.a.isValid ().
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+
+                        when f.abi_ret.ty != .void_ty and f.valueType ix.a != f.abi_ret.ty.
+                            return failRes .type_mismatch fid bid cur "ret value type does not match function abi_ret"
+                    else when f.abi_ret.ty != .void_ty and f.abi_ret.kind != .sret.
+                        return failRes .type_mismatch fid bid cur "non-void function returned without value"
+
+                .dbg_value => do
+                    when USize ix.aux_u32 >= f.debug_vars.len ().
+                        return failRes .invalid_var_ref fid bid cur "dbg_value references invalid DebugVar"
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+
+                .dbg_declare => do
+                    when USize ix.aux_u32 >= f.debug_vars.len ().
+                        return failRes .invalid_var_ref fid bid cur "dbg_declare references invalid DebugVar"
+                    slot_raw = /instr/castWrap U32 (ix.aux_u64 band 0xFFFFFFFF)
+                    when USize slot_raw >= f.slots.len ().
+                        return failRes .invalid_slot_ref fid bid cur "dbg_declare references invalid StackSlot"
+
+                .frame_note => do
+                    args = f.instArgs ix
+                    ai = local USize 0
+                    while ai < args.len.
+                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
+
+                        ai <- ai + 1
+
+                .vconst => do
+                    unless ix.ty == .v128.
+                        return failRes .type_mismatch fid bid cur "vconst must produce v128"
+                    when USize ix.aux_u32 >= f.v128_consts.len ().
+                        return failRes .invalid_value_ref fid bid cur "vconst references out-of-range V128Const"
+
+                .vsplat => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vsplat"
+                    exp_s : tgt/Type = match lane.
+                        .i8x16 => .i8
+                        .i16x8 => .i16
+                        .i32x4 => .i32
+                        .i64x2 => .i64
+                        .f32x4 => .f32
+                        .f64x2 => .f64
+                    unless ix.ty == .v128 and f.valueType ix.a == exp_s.
+                        return failRes .type_mismatch fid bid cur "vsplat expects matching scalar operand and v128 result"
+
+                .vextract => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vextract"
+                    lidx = (ix.aux_u32 bshr 8) band 0xFF
+                    when lidx >= op/vecLaneCount lane.
+                        return failRes .type_mismatch fid bid cur "vextract lane index out of range"
+                    exp_s : tgt/Type = match lane.
+                        .i8x16 => .i8
+                        .i16x8 => .i16
+                        .i32x4 => .i32
+                        .i64x2 => .i64
+                        .f32x4 => .f32
+                        .f64x2 => .f64
+                    unless f.valueType ix.a == .v128 and ix.ty == exp_s.
+                        return failRes .type_mismatch fid bid cur "vextract expects v128 operand and matching lane scalar result"
+
+                .vinsert => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vinsert"
+                    lidx = (ix.aux_u32 bshr 8) band 0xFF
+                    when lidx >= op/vecLaneCount lane.
+                        return failRes .type_mismatch fid bid cur "vinsert lane index out of range"
+                    exp_s : tgt/Type = match lane.
+                        .i8x16 => .i8
+                        .i16x8 => .i16
+                        .i32x4 => .i32
+                        .i64x2 => .i64
+                        .f32x4 => .f32
+                        .f64x2 => .f64
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == exp_s
+                    .
+                        return failRes .type_mismatch fid bid cur "vinsert expects (v128, lane_scalar) -> v128"
+
+                .vadd | .vsub | .vmul => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vector binary op"
+                    when ix.op == .vmul and lane == .i8x16.
+                        return failRes .type_mismatch fid bid cur "vmul does not support i8x16"
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vector binary op expects (v128, v128) -> v128"
+
+                .vdiv | .vfmin | .vfmax => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in float vector op"
+                    unless
+                        op/vecLaneIsFloat lane
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "float vector binary op expects float VecLane and (v128, v128) -> v128"
+
+                .vneg | .vabs | .vsqrt => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vector unary op"
+                    when ix.op == .vsqrt and not op/vecLaneIsFloat lane.
+                        return failRes .type_mismatch fid bid cur "vsqrt requires float VecLane"
+                    when ix.op == .vabs and lane == .i64x2.
+                        return failRes .type_mismatch fid bid cur "vabs does not support i64x2"
+                    unless ix.ty == .v128 and f.valueType ix.a == .v128.
+                        return failRes .type_mismatch fid bid cur "vector unary op expects v128 -> v128"
+
+                .vsmin | .vsmax | .vumin | .vumax => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in int vector min/max"
+                    when op/vecLaneIsFloat lane or lane == .i64x2.
+                        return failRes .type_mismatch fid bid cur "int vector min/max supports i8x16, i16x8, i32x4"
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "int vector min/max expects (v128, v128) -> v128"
+
+                .vand | .vor | .vxor => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vector bitwise op expects (v128, v128) -> v128"
+
+                .vnot => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless ix.ty == .v128 and f.valueType ix.a == .v128.
+                        return failRes .type_mismatch fid bid cur "vnot expects v128 -> v128"
+
+                .vicmp => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vicmp"
+                    cond_raw = (ix.aux_u32 bshr 8) band 0xFF
+                    when op/vecLaneIsFloat lane or cond_raw > 9.
+                        return failRes .type_mismatch fid bid cur "vicmp requires integer VecLane and valid IcmpCond"
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vicmp expects (v128, v128) -> v128"
+
+                .vfcmp => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vfcmp"
+                    cond_raw = (ix.aux_u32 bshr 8) band 0xFF
+                    when not op/vecLaneIsFloat lane or cond_raw > 13.
+                        return failRes .type_mismatch fid bid cur "vfcmp requires float VecLane and valid FcmpCond"
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vfcmp expects (v128, v128) -> v128"
+
+                .vbitselect => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                        f.valueType ix.c == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vbitselect expects (v128, v128, v128) -> v128"
+
+                .vbitmask => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    _ = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vbitmask"
+                    unless ix.ty == .i32 and f.valueType ix.a == .v128.
+                        return failRes .type_mismatch fid bid cur "vbitmask expects v128 -> i32"
+
+            cur <- ix.next
+
+        ri2 <- ri2 + 1
+
+    VerifyResult{ .err = .ok }
+
+;;; Verifies a single `Function` inside `mod` for CFG, SSA dominance, and opcode type invariants.
+public verifyFunc = fun
+    Rs: Region
+    mod: ptr $Rmod (m/Module $Rm)
+    fid: ids/FuncId
+-> VerifyResult with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+    f = mod.getFuncPtr fid
+    nb = f.blockCount ()
+
+    when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb or f.blocks[f.entry.toUSize ()].dead.
+        return failRes .missing_entry fid ids/BlockId.invalid ids/InstId.invalid "function has no live entry block"
+
+    cinfo = local cfg/analyzeWithOpts Rs f cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
+    defer cinfo.deinit ()
+
+    verifyFuncWithCfg Rs mod fid @cinfo
+
+;;; Verifies target validity and static data object relocations across `mod` (without scanning functions).
+public verifyModuleHeader = fun mod: ptr $Rmod (m/Module $Rm) -> VerifyResult
+    with [/mem/Read Rmod, /mem/Read Rm].
+        unless tgt/isValidTarget mod.target.
+            return failRes .invalid_target ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "unsupported target architecture/OS combination"
+
+        ;; Verify static data objects and relocation bounds
+        ds = mod.data.slice ()
+        di = local USize 0
+
+        while di < ds.len.
+            d = ds[di]
+
+            when not d.sym.isValid () or d.sym.toUSize () >= mod.symbols.len ().
+                return failRes .invalid_symbol ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "data object references invalid SymId"
+
+            rels = mod.dataRelocs (ids/DataId.fromUSize di)
+            ri = local USize 0
+
+            while ri < rels.len.
+                r = rels[ri]
+
+                when not r.target.isValid () or r.target.toUSize () >= mod.symbols.len ().
+                    return failRes .invalid_data_reloc ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "data relocation references invalid SymId"
+
+                rw : U32 = match r.kind. .abs64 => 8; .rel32 => 4
+
+                when U64 r.offset + U64 rw > U64 d.bytes_len.
+                    return failRes .invalid_data_reloc ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "data relocation extends past data buffer"
+
+                ri <- ri + 1
+
+            di <- di + 1
+
+        VerifyResult{ .err = .ok }
+
+;;; Verifies every symbol, data object relocation, and defined function in `mod`.
+public verifyModule = fun Rs: Region, mod: ptr $Rmod (m/Module $Rm) -> VerifyResult
+    with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
+        hdr = verifyModuleHeader mod
+
+        unless isOk hdr. return hdr
+
+        ;; Verify every defined function
+        nf = mod.funcs.len ()
+        fi = local USize 0
+
+        while fi < nf.
+            res = verifyFunc Rs mod (ids/FuncId.fromUSize fi)
+
+            unless isOk res. return res
+
+            fi <- fi + 1
+
+        VerifyResult{ .err = .ok }
+
 private failRes = fun err: VerifyError, fid: ids/FuncId, bid: ids/BlockId, iid: ids/InstId, msg: str 'Constant -> VerifyResult.
     VerifyResult{ .err = err, .func = fid, .block = bid, .inst = iid, .msg = msg }
 
@@ -52,12 +665,15 @@ private checkValueDominates = fun
 -> opt VerifyResult with [/mem/Read Rf, /mem/Read Rm, /mem/Read Rc, /mem/Read Rs, /mem/Read Ro].
     when not v.isValid () or v.toUSize () >= f.valueCount ().
         return failRes .invalid_value_ref fid use_blk iid "operand references out-of-range ValueId"
+
     vd = f.values[v.toUSize ()]
+
     match vd.kind.
         .block_param => do
             def_blk = ids/BlockId.fromRaw vd.owner
             unless cinfo.dominates def_blk use_blk.
                 return failRes .dominance_violation fid use_blk iid "block parameter does not dominate use"
+
         .inst_result => do
             def_iid = ids/InstId.fromRaw vd.owner
             when def_iid.toUSize () >= f.instCount ().
@@ -68,10 +684,12 @@ private checkValueDominates = fun
             def_blk = def_ix.block
             if def_blk == use_blk.
                 def_idx = def_iid.toUSize ()
+
                 when inst_order[def_idx] >= use_ord.
                     return failRes .dominance_violation fid use_blk iid "instruction result used before its definition in same block"
             else unless cinfo.dominates def_blk use_blk.
                 return failRes .dominance_violation fid use_blk iid "defining block does not dominate use block"
+
     null
 
 private checkEdgeArgs = fun
@@ -94,546 +712,26 @@ private checkEdgeArgs = fun
 ].
     when not dst_blk.isValid () or dst_blk.toUSize () >= f.blockCount () or f.blocks[dst_blk.toUSize ()].dead.
         return failRes .invalid_block_ref fid src_blk iid "branch target block is invalid or dead"
+
     params = f.blockParams dst_blk
+
     when args.len != params.len.
         return failRes .branch_arg_mismatch fid src_blk iid "branch argument count does not match target block parameters"
+
     i = local USize 0
+
     while i < args.len.
         when checkValueDominates f cinfo inst_order src_blk use_ord fid iid args[i] is val e. return e
+
         when f.valueType args[i] != f.valueType params[i].
             return failRes .branch_arg_mismatch fid src_blk iid "branch argument type does not match target block parameter"
+
         i <- i + 1
+
     null
 
-;;; Verifies a single `Function` inside `mod` using a precomputed `cinfo`.
-public verifyFuncWithCfg = fun
-    Rs: Region
-    mod: ptr $Rmod (m/Module $Rm)
-    fid: ids/FuncId
-    cinfo: ptr $Rc (cfg/CfgInfo $Rcfg)
--> VerifyResult with [
-    /mem/Read Rmod
-    /mem/Read Rm
-    /mem/Read Rc
-    /mem/Read Rcfg
-    /mem/ReadWrite Rs
-    /mem/Alloc Rs
-    /ctrl/Err
-].
-    f = mod.getFuncPtr fid
-    nb = f.blockCount ()
-    when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb or f.blocks[f.entry.toUSize ()].dead.
-        return failRes .missing_entry fid ids/BlockId.invalid ids/InstId.invalid "function has no live entry block"
-
-    ;; Verify entry block parameters match scalar/ptr ABI parameters (or non-void count)
-    eparams = f.blockParams f.entry
-    when f.abi_params.len () > 0 and eparams.len != f.abi_params.len ().
-        return failRes .type_mismatch fid f.entry ids/InstId.invalid "entry block parameter count differs from abi_params"
-
-    ;; Assign per-block sequential order to every live instruction
-    ni = f.instCount ()
-    inst_order = local (/mem/ArrayList Rs U32).empty
-    defer inst_order.deinit ()
-    inst_order.resizeFill ni 0xFFFFFFFF
-
-    rpo = cinfo.rpo_order.slice ()
-    ri = local USize 0
-    while ri < rpo.len.
-        bid = rpo[ri]
-        b = f.blocks[bid.toUSize ()]
-        ord = local U32 0
-        cur = local b.first
-        while cur.isValid ().
-            (inst_order.slice ())[cur.toUSize ()] <- ord
-            ord <- ord + 1
-            cur <- (f.getInst cur).next
-        ri <- ri + 1
-
-    ;; Validate every reachable block and instruction
-    ord_sl = inst_order.slice ()
-    ri2 = local USize 0
-    while ri2 < rpo.len.
-        bid = rpo[ri2]
-        b = f.blocks[bid.toUSize ()]
-        unless b.first.isValid () and b.last.isValid ().
-            return failRes .missing_terminator fid bid ids/InstId.invalid "reachable basic block is empty"
-        cur = local b.first
-        while cur.isValid ().
-            ix = f.getInst cur
-            uord = ord_sl[cur.toUSize ()]
-            is_last = cur == b.last
-            if op/isTerminator ix.op.
-                unless is_last.
-                    return failRes .mid_block_terminator fid bid cur "terminator appears before end of basic block"
-            else when is_last.
-                return failRes .missing_terminator fid bid cur "basic block does not end with a terminator"
-
-            match ix.op.
-                .iconst => unless tgt/isIntOrPtr ix.ty.
-                    return failRes .type_mismatch fid bid cur "iconst must produce an integer or pointer type"
-                .fconst => unless tgt/isFloat ix.ty.
-                    return failRes .type_mismatch fid bid cur "fconst must produce f32 or f64"
-                .copy => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when f.valueType ix.a != ix.ty.
-                        return failRes .type_mismatch fid bid cur "copy operand type must match result type"
-                .neg | .not_op | .clz | .ctz | .popcnt => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless tgt/isInt ix.ty and f.valueType ix.a == ix.ty.
-                        return failRes .type_mismatch fid bid cur "integer unary op requires matching integer operand and result"
-                .add | .sub | .mul | .sdiv | .udiv | .srem | .urem | .and_op | .or_op | .xor_op | .shl | .lshr | .ashr | .rotl | .rotr | .sadd_ovf | .uadd_ovf | .ssub_ovf | .usub_ovf | .smul_ovf | .umul_ovf => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    allow_ptr = ix.op == .add or ix.op == .sub
-                    ty_ok = if allow_ptr. tgt/isIntOrPtr ix.ty else tgt/isInt ix.ty
-                    unless ty_ok.
-                        return failRes .type_mismatch fid bid cur "integer binary op requires integer (or ptr for add/sub) result"
-                    if allow_ptr and ix.ty == .ptr.
-                        unless
-                            f.valueType ix.a == .ptr
-                            f.valueType ix.b == .i64 or f.valueType ix.b == .ptr
-                        .
-                            return failRes .type_mismatch fid bid cur "ptr add/sub expects (ptr, i64|ptr)"
-                    else unless f.valueType ix.a == ix.ty and f.valueType ix.b == ix.ty.
-                        return failRes .type_mismatch fid bid cur "integer binary op operands must match result type"
-                .fneg | .fabs | .fsqrt | .ffloor | .fceil | .ftrunc | .fround => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless tgt/isFloat ix.ty and f.valueType ix.a == ix.ty.
-                        return failRes .type_mismatch fid bid cur "float unary op requires matching float type"
-                .fadd | .fsub | .fmul | .fdiv | .fmin | .fmax => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    unless
-                        tgt/isFloat ix.ty
-                        f.valueType ix.a == ix.ty
-                        f.valueType ix.b == ix.ty
-                    .
-                        return failRes .type_mismatch fid bid cur "float binary op requires matching float operands and result"
-                .fma => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
-                    unless
-                        tgt/isFloat ix.ty
-                        f.valueType ix.a == ix.ty
-                        f.valueType ix.b == ix.ty
-                        f.valueType ix.c == ix.ty
-                    .
-                        return failRes .type_mismatch fid bid cur "fma requires matching float operands and result"
-                .icmp => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    ta = f.valueType ix.a
-                    unless ix.ty == .i8 and tgt/isIntOrPtr ta and f.valueType ix.b == ta.
-                        return failRes .type_mismatch fid bid cur "icmp requires matching int/ptr operands and i8 result"
-                .fcmp => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    ta = f.valueType ix.a
-                    unless ix.ty == .i8 and tgt/isFloat ta and f.valueType ix.b == ta.
-                        return failRes .type_mismatch fid bid cur "fcmp requires matching float operands and i8 result"
-                .select => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
-                    unless
-                        f.valueType ix.a == .i8
-                        f.valueType ix.b == ix.ty
-                        f.valueType ix.c == ix.ty
-                    .
-                        return failRes .type_mismatch fid bid cur "select expects (i8, T, T) -> T"
-                .sext | .zext => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    ta = f.valueType ix.a
-                    unless
-                        tgt/isInt ta
-                        tgt/isInt ix.ty
-                        tgt/typeByteSize ix.ty > tgt/typeByteSize ta
-                    .
-                        return failRes .type_mismatch fid bid cur "sext/zext must widen an integer type"
-                .trunc => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    ta = f.valueType ix.a
-                    unless
-                        tgt/isInt ta
-                        tgt/isInt ix.ty
-                        tgt/typeByteSize ix.ty < tgt/typeByteSize ta
-                    .
-                        return failRes .type_mismatch fid bid cur "trunc must narrow an integer type"
-                .sitofp | .uitofp => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless tgt/isInt (f.valueType ix.a) and tgt/isFloat ix.ty.
-                        return failRes .type_mismatch fid bid cur "sitofp/uitofp expects int -> float"
-                .fptosi | .fptoui => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless tgt/isFloat (f.valueType ix.a) and tgt/isInt ix.ty.
-                        return failRes .type_mismatch fid bid cur "fptosi/fptoui expects float -> int"
-                .fpext => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless f.valueType ix.a == .f32 and ix.ty == .f64.
-                        return failRes .type_mismatch fid bid cur "fpext expects f32 -> f64"
-                .fptrunc => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless f.valueType ix.a == .f64 and ix.ty == .f32.
-                        return failRes .type_mismatch fid bid cur "fptrunc expects f64 -> f32"
-                .bitcast => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless
-                        tgt/typeByteSize (f.valueType ix.a) == tgt/typeByteSize ix.ty
-                        ix.ty != .void_ty
-                    .
-                        return failRes .type_mismatch fid bid cur "bitcast requires equal-sized non-void types"
-                .slot_addr => do
-                    when USize ix.aux_u32 >= f.slots.len ().
-                        return failRes .invalid_slot_ref fid bid cur "slot_addr references out-of-range StackSlot"
-                    unless ix.ty == .ptr.
-                        return failRes .type_mismatch fid bid cur "slot_addr must produce ptr"
-                .sym_addr | .tls_addr => do
-                    when USize ix.aux_u32 >= mod.symbols.len ().
-                        return failRes .invalid_symbol fid bid cur "sym_addr/tls_addr references out-of-range SymId"
-                    unless ix.ty == .ptr.
-                        return failRes .type_mismatch fid bid cur "sym_addr/tls_addr must produce ptr"
-                .load | .atomic_load => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless f.valueType ix.a == .ptr and ix.ty != .void_ty.
-                        return failRes .type_mismatch fid bid cur "load requires ptr address and non-void result"
-                .store | .atomic_store => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    unless f.valueType ix.a == .ptr and f.valueType ix.b != .void_ty.
-                        return failRes .type_mismatch fid bid cur "store requires (ptr, non-void value)"
-                .memcpy => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
-                    unless
-                        f.valueType ix.a == .ptr
-                        f.valueType ix.b == .ptr
-                        f.valueType ix.c == .i64
-                    .
-                        return failRes .type_mismatch fid bid cur "memcpy expects (ptr, ptr, i64)"
-                .memfill => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
-                    unless
-                        f.valueType ix.a == .ptr
-                        f.valueType ix.b == .i8
-                        f.valueType ix.c == .i64
-                    .
-                        return failRes .type_mismatch fid bid cur "memfill expects (ptr, i8, i64)"
-                .atomic_rmw => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    unless
-                        f.valueType ix.a == .ptr
-                        tgt/isIntOrPtr ix.ty
-                        f.valueType ix.b == ix.ty
-                    .
-                        return failRes .type_mismatch fid bid cur "atomic_rmw expects (ptr, T) -> T"
-                .atomic_cas => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
-                    unless
-                        f.valueType ix.a == .ptr
-                        tgt/isIntOrPtr ix.ty
-                        f.valueType ix.b == ix.ty
-                        f.valueType ix.c == ix.ty
-                    .
-                        return failRes .type_mismatch fid bid cur "atomic_cas expects (ptr, T, T) -> T"
-                .fence | .trap | .unreachable => ()
-                .frame_addr | .return_addr => do
-                    unless ix.ty == .ptr.
-                        return failRes .type_mismatch fid bid cur "frame_addr/return_addr must produce ptr"
-                .inline_asm => do
-                    when USize ix.aux_u32 >= f.inline_asms.len ().
-                        return failRes .invalid_value_ref fid bid cur "inline_asm references out-of-range InlineAsmDesc"
-                    args = f.instArgs ix
-                    ai = local USize 0
-                    while ai < args.len.
-                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
-                        ai <- ai + 1
-                .call => do
-                    when USize ix.aux_u32 >= mod.symbols.len ().
-                        return failRes .invalid_symbol fid bid cur "call references out-of-range SymId"
-                    when ix.b.isValid ().
-                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    args = f.instArgs ix
-                    ai = local USize 0
-                    while ai < args.len.
-                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
-                        ai <- ai + 1
-                .call_indirect => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless f.valueType ix.a == .ptr.
-                        return failRes .type_mismatch fid bid cur "call_indirect callee must have type ptr"
-                    when ix.b.isValid ().
-                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    args = f.instArgs ix
-                    ai = local USize 0
-                    while ai < args.len.
-                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
-                        ai <- ai + 1
-                .jmp => do
-                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord ix.target0 (f.instArgs ix) is val e. return e
-                .br_if => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless f.valueType ix.a == .i8.
-                        return failRes .type_mismatch fid bid cur "br_if condition must have type i8"
-                    all_a = f.instArgs ix
-                    sp = USize ix.aux_u32
-                    when sp > all_a.len.
-                        return failRes .branch_arg_mismatch fid bid cur "br_if argument split index out of range"
-                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord ix.target0 all_a[0 ..< sp] is val e. return e
-                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord ix.target1 all_a[sp ..< all_a.len] is val e. return e
-                .br_table => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless tgt/isInt (f.valueType ix.a).
-                        return failRes .type_mismatch fid bid cur "br_table index must be an integer"
-                    jtid = ids/JtId.fromRaw ix.aux_u32
-                    when jtid.toUSize () >= f.jump_tables.len ().
-                        return failRes .invalid_jt_ref fid bid cur "br_table references invalid JumpTable"
-                    jt = f.jump_tables[jtid.toUSize ()]
-                    empty_v = /mem/emptySlice 'Constant ids/ValueId
-                    when checkEdgeArgs f cinfo ord_sl fid bid cur uord jt.default_block empty_v is val e. return e
-                    ts = f.jtTargets jtid
-                    ti = local USize 0
-                    while ti < ts.len.
-                        when checkEdgeArgs f cinfo ord_sl fid bid cur uord ts[ti] empty_v is val e. return e
-                        ti <- ti + 1
-                .ret => do
-                    if ix.a.isValid ().
-                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                        when f.abi_ret.ty != .void_ty and f.valueType ix.a != f.abi_ret.ty.
-                            return failRes .type_mismatch fid bid cur "ret value type does not match function abi_ret"
-                    else when f.abi_ret.ty != .void_ty and f.abi_ret.kind != .sret.
-                        return failRes .type_mismatch fid bid cur "non-void function returned without value"
-                .dbg_value => do
-                    when USize ix.aux_u32 >= f.debug_vars.len ().
-                        return failRes .invalid_var_ref fid bid cur "dbg_value references invalid DebugVar"
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                .dbg_declare => do
-                    when USize ix.aux_u32 >= f.debug_vars.len ().
-                        return failRes .invalid_var_ref fid bid cur "dbg_declare references invalid DebugVar"
-                    slot_raw = /instr/castWrap U32 (ix.aux_u64 band 0xFFFFFFFF)
-                    when USize slot_raw >= f.slots.len ().
-                        return failRes .invalid_slot_ref fid bid cur "dbg_declare references invalid StackSlot"
-                .frame_note => do
-                    args = f.instArgs ix
-                    ai = local USize 0
-                    while ai < args.len.
-                        when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
-                        ai <- ai + 1
-                .vconst => do
-                    unless ix.ty == .v128.
-                        return failRes .type_mismatch fid bid cur "vconst must produce v128"
-                    when USize ix.aux_u32 >= f.v128_consts.len ().
-                        return failRes .invalid_value_ref fid bid cur "vconst references out-of-range V128Const"
-                .vsplat => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vsplat"
-                    exp_s : tgt/Type = match lane.
-                        .i8x16 => .i8
-                        .i16x8 => .i16
-                        .i32x4 => .i32
-                        .i64x2 => .i64
-                        .f32x4 => .f32
-                        .f64x2 => .f64
-                    unless ix.ty == .v128 and f.valueType ix.a == exp_s.
-                        return failRes .type_mismatch fid bid cur "vsplat expects matching scalar operand and v128 result"
-                .vextract => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vextract"
-                    lidx = (ix.aux_u32 bshr 8) band 0xFF
-                    when lidx >= op/vecLaneCount lane.
-                        return failRes .type_mismatch fid bid cur "vextract lane index out of range"
-                    exp_s : tgt/Type = match lane.
-                        .i8x16 => .i8
-                        .i16x8 => .i16
-                        .i32x4 => .i32
-                        .i64x2 => .i64
-                        .f32x4 => .f32
-                        .f64x2 => .f64
-                    unless f.valueType ix.a == .v128 and ix.ty == exp_s.
-                        return failRes .type_mismatch fid bid cur "vextract expects v128 operand and matching lane scalar result"
-                .vinsert => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vinsert"
-                    lidx = (ix.aux_u32 bshr 8) band 0xFF
-                    when lidx >= op/vecLaneCount lane.
-                        return failRes .type_mismatch fid bid cur "vinsert lane index out of range"
-                    exp_s : tgt/Type = match lane.
-                        .i8x16 => .i8
-                        .i16x8 => .i16
-                        .i32x4 => .i32
-                        .i64x2 => .i64
-                        .f32x4 => .f32
-                        .f64x2 => .f64
-                    unless
-                        ix.ty == .v128
-                        f.valueType ix.a == .v128
-                        f.valueType ix.b == exp_s
-                    .
-                        return failRes .type_mismatch fid bid cur "vinsert expects (v128, lane_scalar) -> v128"
-                .vadd | .vsub | .vmul => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vector binary op"
-                    when ix.op == .vmul and lane == .i8x16.
-                        return failRes .type_mismatch fid bid cur "vmul does not support i8x16"
-                    unless
-                        ix.ty == .v128
-                        f.valueType ix.a == .v128
-                        f.valueType ix.b == .v128
-                    .
-                        return failRes .type_mismatch fid bid cur "vector binary op expects (v128, v128) -> v128"
-                .vdiv | .vfmin | .vfmax => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in float vector op"
-                    unless
-                        op/vecLaneIsFloat lane
-                        ix.ty == .v128
-                        f.valueType ix.a == .v128
-                        f.valueType ix.b == .v128
-                    .
-                        return failRes .type_mismatch fid bid cur "float vector binary op expects float VecLane and (v128, v128) -> v128"
-                .vneg | .vabs | .vsqrt => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vector unary op"
-                    when ix.op == .vsqrt and not op/vecLaneIsFloat lane.
-                        return failRes .type_mismatch fid bid cur "vsqrt requires float VecLane"
-                    when ix.op == .vabs and lane == .i64x2.
-                        return failRes .type_mismatch fid bid cur "vabs does not support i64x2"
-                    unless ix.ty == .v128 and f.valueType ix.a == .v128.
-                        return failRes .type_mismatch fid bid cur "vector unary op expects v128 -> v128"
-                .vsmin | .vsmax | .vumin | .vumax => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in int vector min/max"
-                    when op/vecLaneIsFloat lane or lane == .i64x2.
-                        return failRes .type_mismatch fid bid cur "int vector min/max supports i8x16, i16x8, i32x4"
-                    unless
-                        ix.ty == .v128
-                        f.valueType ix.a == .v128
-                        f.valueType ix.b == .v128
-                    .
-                        return failRes .type_mismatch fid bid cur "int vector min/max expects (v128, v128) -> v128"
-                .vand | .vor | .vxor => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    unless
-                        ix.ty == .v128
-                        f.valueType ix.a == .v128
-                        f.valueType ix.b == .v128
-                    .
-                        return failRes .type_mismatch fid bid cur "vector bitwise op expects (v128, v128) -> v128"
-                .vnot => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    unless ix.ty == .v128 and f.valueType ix.a == .v128.
-                        return failRes .type_mismatch fid bid cur "vnot expects v128 -> v128"
-                .vicmp => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vicmp"
-                    cond_raw = (ix.aux_u32 bshr 8) band 0xFF
-                    when op/vecLaneIsFloat lane or cond_raw > 9.
-                        return failRes .type_mismatch fid bid cur "vicmp requires integer VecLane and valid IcmpCond"
-                    unless
-                        ix.ty == .v128
-                        f.valueType ix.a == .v128
-                        f.valueType ix.b == .v128
-                    .
-                        return failRes .type_mismatch fid bid cur "vicmp expects (v128, v128) -> v128"
-                .vfcmp => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vfcmp"
-                    cond_raw = (ix.aux_u32 bshr 8) band 0xFF
-                    when not op/vecLaneIsFloat lane or cond_raw > 13.
-                        return failRes .type_mismatch fid bid cur "vfcmp requires float VecLane and valid FcmpCond"
-                    unless
-                        ix.ty == .v128
-                        f.valueType ix.a == .v128
-                        f.valueType ix.b == .v128
-                    .
-                        return failRes .type_mismatch fid bid cur "vfcmp expects (v128, v128) -> v128"
-                .vbitselect => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
-                    unless
-                        ix.ty == .v128
-                        f.valueType ix.a == .v128
-                        f.valueType ix.b == .v128
-                        f.valueType ix.c == .v128
-                    .
-                        return failRes .type_mismatch fid bid cur "vbitselect expects (v128, v128, v128) -> v128"
-                .vbitmask => do
-                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
-                    _ = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vbitmask"
-                    unless ix.ty == .i32 and f.valueType ix.a == .v128.
-                        return failRes .type_mismatch fid bid cur "vbitmask expects v128 -> i32"
-
-            cur <- ix.next
-        ri2 <- ri2 + 1
-
-    VerifyResult{ .err = .ok }
-
-;;; Verifies a single `Function` inside `mod` for CFG, SSA dominance, and opcode type invariants.
-public verifyFunc = fun
-    Rs: Region
-    mod: ptr $Rmod (m/Module $Rm)
-    fid: ids/FuncId
--> VerifyResult with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
-    f = mod.getFuncPtr fid
-    nb = f.blockCount ()
-    when nb == 0 or not f.entry.isValid () or f.entry.toUSize () >= nb or f.blocks[f.entry.toUSize ()].dead.
-        return failRes .missing_entry fid ids/BlockId.invalid ids/InstId.invalid "function has no live entry block"
-    cinfo = local cfg/analyzeWithOpts Rs f cfg/AnalyzeOpts{ .need_dom = true, .need_preds = true, .need_loop_depth = false }
-    defer cinfo.deinit ()
-    verifyFuncWithCfg Rs mod fid @cinfo
-
-;;; Verifies target validity and static data object relocations across `mod` (without scanning functions).
-public verifyModuleHeader = fun mod: ptr $Rmod (m/Module $Rm) -> VerifyResult
-    with [/mem/Read Rmod, /mem/Read Rm].
-        unless tgt/isValidTarget mod.target.
-            return failRes .invalid_target ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "unsupported target architecture/OS combination"
-
-        ;; Verify static data objects and relocation bounds
-        ds = mod.data.slice ()
-        di = local USize 0
-        while di < ds.len.
-            d = ds[di]
-            when not d.sym.isValid () or d.sym.toUSize () >= mod.symbols.len ().
-                return failRes .invalid_symbol ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "data object references invalid SymId"
-            rels = mod.dataRelocs (ids/DataId.fromUSize di)
-            ri = local USize 0
-            while ri < rels.len.
-                r = rels[ri]
-                when not r.target.isValid () or r.target.toUSize () >= mod.symbols.len ().
-                    return failRes .invalid_data_reloc ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "data relocation references invalid SymId"
-                rw : U32 = match r.kind. .abs64 => 8; .rel32 => 4
-                when U64 r.offset + U64 rw > U64 d.bytes_len.
-                    return failRes .invalid_data_reloc ids/FuncId.invalid ids/BlockId.invalid ids/InstId.invalid "data relocation extends past data buffer"
-                ri <- ri + 1
-            di <- di + 1
-        VerifyResult{ .err = .ok }
-
-;;; Verifies every symbol, data object relocation, and defined function in `mod`.
-public verifyModule = fun Rs: Region, mod: ptr $Rmod (m/Module $Rm) -> VerifyResult
-    with [/mem/Read Rmod, /mem/Read Rm, /mem/ReadWrite Rs, /mem/Alloc Rs, /ctrl/Err].
-        hdr = verifyModuleHeader mod
-        unless isOk hdr. return hdr
-
-        ;; Verify every defined function
-        nf = mod.funcs.len ()
-        fi = local USize 0
-        while fi < nf.
-            res = verifyFunc Rs mod (ids/FuncId.fromUSize fi)
-            unless isOk res. return res
-            fi <- fi + 1
-
-        VerifyResult{ .err = .ok }
+tgt = ~/target
+ids = ~/ir/ids
+op = ~/ir/op
+m = ~/ir/module
+cfg = ~/opt/cfg

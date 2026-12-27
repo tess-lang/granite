@@ -1,17 +1,5 @@
 ;;; Strongly-typed 32-bit index handles for SSA IR entities.
 
-private invalid_raw : U32 = 0xFFFFFFFF
-
-private makeId = fun -> Type.
-    newtype U32 with
-        use /ops/Eq.derive Self
-        invalid = Self invalid_raw
-        fromUSize = fun i: USize -> Self. Self (/instr/castWrap U32 i)
-        fromRaw = fun r: U32 -> Self. Self r
-        raw = fun self: Self -> U32. U32 self
-        toUSize = fun self: Self -> USize. USize (U32 self)
-        isValid = fun self: Self -> Bool. U32 self != invalid_raw
-
 ;;; Handle to an interned UTF-8 string in `Module.strings`.
 public StrId = makeId ()
 
@@ -47,3 +35,15 @@ public JtId = makeId ()
 
 ;;; Handle to a source-level debug variable inside a `Function`.
 public VarId = makeId ()
+
+private invalid_raw : U32 = 0xFFFFFFFF
+
+private makeId = fun -> Type.
+    newtype U32 with
+        use /ops/Eq.derive Self
+        invalid = Self invalid_raw
+        fromUSize = fun i: USize -> Self. Self (/instr/castWrap U32 i)
+        fromRaw = fun r: U32 -> Self. Self r
+        raw = fun self: Self -> U32. U32 self
+        toUSize = fun self: Self -> USize. USize (U32 self)
+        isValid = fun self: Self -> Bool. U32 self != invalid_raw

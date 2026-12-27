@@ -4,44 +4,8 @@
 ;;; per-function capability regions, continuation/effect `FrameNoteRecord`s, variable
 ;;; location ranges, and Tess type descriptors (`TDBG` v1) consumed by `tess debug`.
 
-ids = ~/ir/ids
-m = ~/ir/module
-sec = ~/obj/section
-cf_mod = ~/obj/compiled_func
-
 public dbg_magic : U32 = 0x47424454
 public dbg_version : U32 = 1
-
-private appendCString = fun
-    strtab: ptr $Rs (/mem/ArrayList $R U8)
-    s: str $Rsrc
--> U32 with [/mem/Read Rsrc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    off = /instr/castWrap U32 (strtab.len ())
-    strtab.appendSlice s
-    strtab.append 0
-    off
-
-private internDbgStr = fun
-    mod: ptr $Rmod (m/Module $Rm)
-    strtab: ptr $Rs (/mem/ArrayList $R U8)
-    dedup: ptr $Rd (/mem/HashMap R U32 U32)
-    sid: ids/StrId
--> U32 with [
-    /mem/Read Rmod
-    /mem/Read Rm
-    /mem/ReadWrite Rs
-    /mem/ReadWrite Rd
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    unless sid.isValid (). return 0
-    raw = sid.raw ()
-    when dedup.get raw is val existing.
-        return existing
-    off = appendCString strtab (mod.getStr sid)
-    dedup.put raw off
-    off
 
 ;;; Emits the `TDBG` v1 binary table into both `.tess_dbg` (for offline binary inspection)
 ;;; and `.rodata` symbol `<prefix>dbg_meta` (for live target runtime anchor inspection).
@@ -62,18 +26,23 @@ public emitTessDbg = fun
     nf = compiled.len
     strtab = local (/mem/ArrayList R U8).empty
     defer strtab.deinit ()
+
     strtab.append 0
     dedup = local (/mem/HashMap R U32 U32).empty
     defer dedup.deinit ()
 
     funcs_buf = local (/mem/ArrayList R U8).empty
     defer funcs_buf.deinit ()
+
     vars_buf = local (/mem/ArrayList R U8).empty
     defer vars_buf.deinit ()
+
     vlocs_buf = local (/mem/ArrayList R U8).empty
     defer vlocs_buf.deinit ()
+
     notes_buf = local (/mem/ArrayList R U8).empty
     defer notes_buf.deinit ()
+
     caps_buf = local (/mem/ArrayList R U8).empty
     defer caps_buf.deinit ()
 
@@ -83,13 +52,17 @@ public emitTessDbg = fun
     n_caps_total = local U32 0
 
     ci = local USize 0
+
     while ci < nf.
         cf = @compiled[ci]
         f = @mod.funcs[USize cf.func_idx]
         sym_m = mod.symbols[f.sym.toUSize ()]
+
         disp_sid = if f.display_name.isValid (). f.display_name else sym_m.name
+
         name_off = internDbgStr mod @strtab @dedup disp_sid
         link_off = internDbgStr mod @strtab @dedup sym_m.name
+
         file_off = if USize f.decl_loc.file_id < mod.source_files.len ().
             internDbgStr mod @strtab @dedup mod.source_files[USize f.decl_loc.file_id]
         else U32 0
@@ -98,18 +71,22 @@ public emitTessDbg = fun
         dvars = f.debug_vars.slice ()
         vlocs = cf.var_locs.slice ()
         vi = local USize 0
+
         while vi < dvars.len.
             dv = dvars[vi]
             vid = ids/VarId.fromUSize vi
             vname_off = internDbgStr mod @strtab @dedup dv.name
             ls_start : U32 = n_vlocs_total
             vli = local USize 0
+
             while vli < vlocs.len.
                 when vlocs[vli].var_id == vid.
                     vlr = vlocs[vli]
+
                     enc_cls : U8 = if vlr.is_slot or vlr.loc.kind == .spill. 2
                         else if vlr.loc.cls == .fpr. 1
                         else 0
+
                     sec/pushU32 @vlocs_buf vlr.start_off
                     sec/pushU32 @vlocs_buf vlr.end_off
                     sec/pushU32 @vlocs_buf (/refl/bitCast U32 vlr.fp_off)
@@ -119,7 +96,9 @@ public emitTessDbg = fun
                     vlocs_buf.append 0
                     sec/pushU32 @vlocs_buf 0
                     n_vlocs_total <- n_vlocs_total + 1
+
                 vli <- vli + 1
+
             ls_len = n_vlocs_total - ls_start
             sec/pushU32 @vars_buf vname_off
             vars_buf.append (U8 dv.ty)
@@ -131,11 +110,13 @@ public emitTessDbg = fun
             sec/pushU32 @vars_buf ls_len
             n_vars_total <- n_vars_total + 1
             vi <- vi + 1
+
         vars_len = n_vars_total - vars_start
 
         notes_start : U32 = n_notes_total
         fns = cf.frame_notes.slice ()
         ni = local USize 0
+
         while ni < fns.len.
             fn_r = fns[ni]
             sec/pushU32 @notes_buf fn_r.pc_off
@@ -146,11 +127,13 @@ public emitTessDbg = fun
             sec/pushU64 @notes_buf fn_r.tag
             n_notes_total <- n_notes_total + 1
             ni <- ni + 1
+
         notes_len = n_notes_total - notes_start
 
         caps_start : U32 = n_caps_total
         rcaps = f.region_caps.slice ()
         ri = local USize 0
+
         while ri < rcaps.len.
             rc = rcaps[ri]
             cname_off = internDbgStr mod @strtab @dedup rc.name
@@ -161,6 +144,7 @@ public emitTessDbg = fun
             caps_buf.append 0
             n_caps_total <- n_caps_total + 1
             ri <- ri + 1
+
         caps_len = n_caps_total - caps_start
 
         ;; 52-byte FuncMeta entry
@@ -181,8 +165,10 @@ public emitTessDbg = fun
 
     ev_ops_buf = local (/mem/ArrayList R U8).empty
     defer ev_ops_buf.deinit ()
+
     evs = mod.debug_ev_ops.slice ()
     ei = local USize 0
+
     while ei < evs.len.
         ev = evs[ei]
         sec/pushU32 @ev_ops_buf ev.ev_slot
@@ -196,8 +182,10 @@ public emitTessDbg = fun
 
     eff_tags_buf = local (/mem/ArrayList R U8).empty
     defer eff_tags_buf.deinit ()
+
     ets = mod.debug_eff_tags.slice ()
     ti = local USize 0
+
     while ti < ets.len.
         et = ets[ti]
         sec/pushU32 @eff_tags_buf et.tag_id
@@ -211,8 +199,10 @@ public emitTessDbg = fun
 
     types_buf = local (/mem/ArrayList R U8).empty
     defer types_buf.deinit ()
+
     dts = mod.debug_types.slice ()
     dti = local USize 0
+
     while dti < dts.len.
         dt = dts[dti]
         types_buf.append (U8 dt.kind)
@@ -229,8 +219,10 @@ public emitTessDbg = fun
 
     fields_buf = local (/mem/ArrayList R U8).empty
     defer fields_buf.deinit ()
+
     dfs = mod.debug_type_fields.slice ()
     dfi = local USize 0
+
     while dfi < dfs.len.
         df = dfs[dfi]
         sec/pushU32 @fields_buf (internDbgStr mod @strtab @dedup df.name)
@@ -254,6 +246,7 @@ public emitTessDbg = fun
 
     blob = local (/mem/ArrayList R U8).empty
     defer blob.deinit ()
+
     blob.ensureCapacity (USize total_size)
     sec/pushU32 @blob dbg_magic
     sec/pushU32 @blob dbg_version
@@ -292,10 +285,12 @@ public emitTessDbg = fun
 
     nm = local (/mem/ArrayList R U8).empty
     defer nm.deinit ()
+
     if mod.sym_prefix.isValid ().
         nm.appendSlice (mod.getStr mod.sym_prefix)
     else
         nm.appendSlice "tess_"
+
     nm.appendSlice "dbg_meta"
     meta_sym = obj.getOrAddSym (nm.slice ()) .data .export false
     obj.defineSym meta_sym ro_sec_idx ro_off (U64 total_size)
@@ -303,3 +298,42 @@ public emitTessDbg = fun
     dbg_sec_idx = obj.getOrCreateSection ".tess_dbg" .debug 4
     dbg_sec = obj.getSectionPtr dbg_sec_idx
     dbg_sec.bytes.appendSlice (blob.slice ())
+
+private appendCString = fun
+    strtab: ptr $Rs (/mem/ArrayList $R U8)
+    s: str $Rsrc
+-> U32 with [/mem/Read Rsrc, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    off = /instr/castWrap U32 (strtab.len ())
+    strtab.appendSlice s
+    strtab.append 0
+    off
+
+private internDbgStr = fun
+    mod: ptr $Rmod (m/Module $Rm)
+    strtab: ptr $Rs (/mem/ArrayList $R U8)
+    dedup: ptr $Rd (/mem/HashMap R U32 U32)
+    sid: ids/StrId
+-> U32 with [
+    /mem/Read Rmod
+    /mem/Read Rm
+    /mem/ReadWrite Rs
+    /mem/ReadWrite Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    unless sid.isValid (). return 0
+
+    raw = sid.raw ()
+
+    when dedup.get raw is val existing.
+        return existing
+
+    off = appendCString strtab (mod.getStr sid)
+    dedup.put raw off
+    off
+
+ids = ~/ir/ids
+m = ~/ir/module
+sec = ~/obj/section
+cf_mod = ~/obj/compiled_func

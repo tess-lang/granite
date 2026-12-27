@@ -1,8 +1,5 @@
 ;;; Target-neutral relocatable object file representation (`ObjFile`, `ObjSection`, `ObjSym`, `ObjReloc`).
 
-tgt = ~/target
-op = ~/ir/op
-
 ;;; Section classification for object file emission (ELF64, Mach-O 64, COFF/PE64).
 public SectionKind = enum [/attr/backing U8] {
     .text = 0
@@ -96,19 +93,27 @@ public ObjSection = fun R: Region -> Type.
         alignTo = fun self: ptr $R2 Self, alignment: U32, fill_byte: U8 -> U64
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 al = U64 (if alignment == 0. U32 1 else alignment)
+
                 when alignment > self.align. self.align <- alignment
+
                 when self.kind == .bss or self.kind == .tbss.
                     rem = self.zero_len % al
+
                     when rem != 0. self.zero_len <- self.zero_len + (al - rem)
+
                     return self.zero_len
+
                 cur = U64 (self.bytes.len ())
                 rem = cur % al
+
                 when rem != 0.
                     pad = al - rem
                     i = local U64 0
+
                     while i < pad.
                         self.bytes.append fill_byte
                         i <- i + 1
+
                 U64 (self.bytes.len ())
 
 ;;; Target-neutral relocatable object file assembled by a backend before container serialization.
@@ -130,9 +135,11 @@ public ObjFile = fun R: Region -> Type.
         ].
             ss = self.sections.slice ()
             i = local USize 0
+
             while i < ss.len.
                 ss[i].deinit ()
                 i <- i + 1
+
             self.sections.deinit ()
             self.names.deinit ()
             self.syms.deinit ()
@@ -167,21 +174,29 @@ public ObjFile = fun R: Region -> Type.
         getOrCreateSection = fun self: ptr $R2 Self, name: str $Rn, kind: SectionKind, align: U32 -> U32
             with [/mem/Read Rn, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 i = local USize 0
+
                 while i < self.sections.len ().
                     sec = self.sections[i]
+
                     when /str/eql (self.getName sec.name_start sec.name_len) name.
                         sp = self.sections.getPtr i catch unreachable
+
                         when align > sp.align. sp.align <- align
+
                         return /instr/castWrap U32 i
+
                     i <- i + 1
+
                 idx = /instr/castWrap U32 (self.sections.len ())
                 ns = self.internName name
+
                 self.sections.append (ObjSection R){
                     .name_start = ns
                     .name_len = /instr/castWrap U32 name.len
                     .kind = kind
                     .align = if align == 0. U32 1 else align
                 }
+
                 idx
 
         getSectionPtr = fun self: ptr $R2 Self, sec_idx: U32 -> ptr R (ObjSection R) with [
@@ -195,22 +210,27 @@ public ObjFile = fun R: Region -> Type.
                 self.sym_buckets.clear ()
                 self.sym_buckets.ensureCapacity new_cap
                 z = local USize 0
+
                 while z < new_cap.
                     self.sym_buckets.append 0
                     z <- z + 1
+
                 bs = self.sym_buckets.slice ()
                 mask = new_cap - 1
                 syms_sl = self.syms.slice ()
                 names_sl = self.names.slice ()
                 si = local USize 0
+
                 while si < syms_sl.len.
                     sym = syms_sl[si]
                     st = USize sym.name_start
                     nm = names_sl[st ..< (st + USize sym.name_len)]
                     h = /hash/fnv1aBytes nm
                     slot = local (/instr/castWrap USize h) band mask
+
                     while bs[slot] != 0.
                         slot <- (slot + 1) band mask
+
                     bs[slot] <- /instr/castWrap U32 (si + 1)
                     si <- si + 1
 
@@ -223,24 +243,34 @@ public ObjFile = fun R: Region -> Type.
             is_tls: Bool
         -> U32 with [/mem/Read Rn, /mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             cap0 = self.sym_buckets.len ()
+
             when cap0 == 0 or (self.syms.len () + 1) * 2 >= cap0.
                 next_cap = if cap0 == 0. USize 64 else cap0 * 2
+
                 self.rehashSyms next_cap
+
             bs = self.sym_buckets.slice ()
             mask = bs.len - 1
             h = /hash/fnv1aBytes name
             slot = local (/instr/castWrap USize h) band mask
+
             while bs[slot] != 0.
                 i = USize (bs[slot] - 1)
                 s = self.syms[i]
+
                 when /str/eql (self.getName s.name_start s.name_len) name.
                     sp = self.syms.getPtr i catch unreachable
+
                     when linkage != .import. sp.linkage <- linkage
                     when is_tls. sp.is_tls <- true
+
                     return /instr/castWrap U32 i
+
                 slot <- (slot + 1) band mask
+
             idx = /instr/castWrap U32 (self.syms.len ())
             ns = self.internName name
+
             self.syms.append ObjSym{
                 .name_start = ns
                 .name_len = /instr/castWrap U32 name.len
@@ -248,6 +278,7 @@ public ObjFile = fun R: Region -> Type.
                 .linkage = linkage
                 .is_tls = is_tls
             }
+
             (self.sym_buckets.slice ())[slot] <- idx + 1
             idx
 
@@ -284,3 +315,6 @@ public patchU32 = fun buf: str $Rb, off: USize, v: U32 -> () with [/mem/Write Rb
     buf[off + 1] <- /instr/castWrap U8 ((v bshr 8) band 0xFF)
     buf[off + 2] <- /instr/castWrap U8 ((v bshr 16) band 0xFF)
     buf[off + 3] <- /instr/castWrap U8 ((v bshr 24) band 0xFF)
+
+tgt = ~/target
+op = ~/ir/op

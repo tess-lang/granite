@@ -143,12 +143,15 @@ public parseVecLane = fun s: str $Rs -> opt VecLane with [/mem/Read Rs].
     when /str/eql s "i64x2". return .i64x2
     when /str/eql s "f32x4". return .f32x4
     when /str/eql s "f64x2". return .f64x2
+
     null
 
 ;;; Decodes a `VecLane` from the low byte of an instruction's `aux_u32` field.
 public decodeVecLane = fun aux_u32: U32 -> opt VecLane.
     raw = aux_u32 band 0xFF
+
     when raw > 5. return null
+
     /unsafe/eraseAction (/refl/bitCast VecLane (/instr/castWrap U8 raw))
 
 ;;; Target-independent SSA instruction opcode.
@@ -428,10 +431,14 @@ public opcodeName = fun op: Opcode -> str 'Constant.
 ;;; Parses an `Opcode` from its canonical `.tssa` mnemonic.
 public parseOpcode = fun s: str $Rs -> opt Opcode with [/mem/Read Rs].
     i = local U8 0
+
     while i <= 106.
         op : Opcode = /unsafe/eraseAction (/refl/bitCast Opcode i)
+
         when /str/eql s (opcodeName op). return op
+
         i <- i + 1
+
     null
 
 ;;; Returns the canonical text name of an `IcmpCond`.
@@ -451,10 +458,14 @@ public icmpName = fun c: IcmpCond -> str 'Constant.
 ;;; Parses an `IcmpCond` from its canonical text name.
 public parseIcmp = fun s: str $Rs -> opt IcmpCond with [/mem/Read Rs].
     i = local U8 0
+
     while i <= 9.
         c : IcmpCond = /unsafe/eraseAction (/refl/bitCast IcmpCond i)
+
         when /str/eql s (icmpName c). return c
+
         i <- i + 1
+
     null
 
 ;;; Returns the canonical text name of an `FcmpCond`.
@@ -478,10 +489,14 @@ public fcmpName = fun c: FcmpCond -> str 'Constant.
 ;;; Parses an `FcmpCond` from its canonical text name.
 public parseFcmp = fun s: str $Rs -> opt FcmpCond with [/mem/Read Rs].
     i = local U8 0
+
     while i <= 13.
         c : FcmpCond = /unsafe/eraseAction (/refl/bitCast FcmpCond i)
+
         when /str/eql s (fcmpName c). return c
+
         i <- i + 1
+
     null
 
 ;;; Returns the canonical text name of a `Linkage`.
@@ -498,6 +513,7 @@ public parseLinkage = fun s: str $Rs -> opt Linkage with [/mem/Read Rs].
     when /str/eql s "export". return .export
     when /str/eql s "import". return .import
     when /str/eql s "weak". return .weak
+
     null
 
 ;;; Returns the canonical text name of a `DataKind`.
@@ -520,6 +536,7 @@ public parseDataKind = fun s: str $Rs -> opt DataKind with [/mem/Read Rs].
     when /str/eql s "tbss". return .tbss
     when /str/eql s "custom". return .custom
     when /str/eql s "init_array". return .init_array
+
     null
 
 ;;; Returns the canonical text name of an `AtomicRmwOp`.
@@ -540,6 +557,7 @@ public parseAtomicRmw = fun s: str $Rs -> opt AtomicRmwOp with [/mem/Read Rs].
     when /str/eql s "and". return .and_op
     when /str/eql s "or". return .or_op
     when /str/eql s "xor". return .xor_op
+
     null
 
 ;;; Returns the canonical text name of a `MemOrder`.
@@ -558,6 +576,7 @@ public parseMemOrder = fun s: str $Rs -> opt MemOrder with [/mem/Read Rs].
     when /str/eql s "release". return .release
     when /str/eql s "acq_rel". return .acq_rel
     when /str/eql s "seq_cst". return .seq_cst
+
     null
 
 ;;; Returns the canonical text name of a `FrameNoteKind`.
@@ -576,4 +595,5 @@ public parseFrameNoteKind = fun s: str $Rs -> opt FrameNoteKind with [/mem/Read 
     when /str/eql s "cont_suspend". return .cont_suspend
     when /str/eql s "effect_handler". return .effect_handler
     when /str/eql s "ev_slot_bind". return .ev_slot_bind
+
     null
