@@ -72,6 +72,9 @@ public GrMemOrder = newtype op/MemOrder
 ;;; Continuation/effect/safepoint frame note kind.
 public GrFrameNoteKind = newtype op/FrameNoteKind
 
+;;; Element lane layout for 128-bit SIMD (`v128`) SSA operations.
+public GrVecLane = newtype op/VecLane
+
 ;;; Mid-end optimization pipeline level.
 public GrOptLevel = newtype pipe/OptLevel
 
@@ -756,6 +759,114 @@ public gr_build_select = external "c"/"gr_build_select"
         bp = castBld raw
         res = runCAlloc fun.
             (bp.select (tgt/Type ty) (ids/ValueId.fromRaw cond) (ids/ValueId.fromRaw t_val) (ids/ValueId.fromRaw f_val)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 128-bit vector constant (`vconst`) and returns its `ValueId`.
+public gr_build_vconst = external "c"/"gr_build_vconst"
+    fun builder: opt ptr 'C GrBuilder, lo: U64, hi: U64 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            (bp.vconst lo hi).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 128-bit lane broadcast (`vsplat`) and returns its `ValueId`.
+public gr_build_vsplat = external "c"/"gr_build_vsplat"
+    fun builder: opt ptr 'C GrBuilder, lane: GrVecLane, scalar: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            (bp.vsplat (op/VecLane lane) (ids/ValueId.fromRaw scalar)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 128-bit lane extraction (`vextract`) and returns the scalar `ValueId`.
+public gr_build_vextract = external "c"/"gr_build_vextract"
+    fun builder: opt ptr 'C GrBuilder, lane: GrVecLane, v: U32, lane_idx: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            (bp.vextract (op/VecLane lane) (ids/ValueId.fromRaw v) lane_idx).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 128-bit lane insertion (`vinsert`) and returns the updated `v128` `ValueId`.
+public gr_build_vinsert = external "c"/"gr_build_vinsert"
+    fun builder: opt ptr 'C GrBuilder, lane: GrVecLane, v: U32, scalar: U32, lane_idx: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            (bp.vinsert (op/VecLane lane) (ids/ValueId.fromRaw v) (ids/ValueId.fromRaw scalar) lane_idx).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a unary 128-bit SIMD operation (`vneg`, `vabs`, `vsqrt`, `vnot`) and returns its `ValueId`.
+public gr_build_vunary = external "c"/"gr_build_vunary"
+    fun builder: opt ptr 'C GrBuilder, opcode: GrOpcode, lane: GrVecLane, a: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            opc = op/Opcode opcode
+            if opc == .vnot.
+                (bp.vnot (ids/ValueId.fromRaw a)).raw ()
+            else
+                (bp.vunary opc (op/VecLane lane) (ids/ValueId.fromRaw a)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a binary 128-bit SIMD operation (`vadd`, `vsub`, `vmul`, `vdiv`, `vsmin`, `vfmin`, `vand`, etc.) and returns its `ValueId`.
+public gr_build_vbinary = external "c"/"gr_build_vbinary"
+    fun builder: opt ptr 'C GrBuilder, opcode: GrOpcode, lane: GrVecLane, a: U32, b: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            opc = op/Opcode opcode
+            if opc == .vand or opc == .vor or opc == .vxor.
+                (bp.vbitwise opc (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
+            else
+                (bp.vbinary opc (op/VecLane lane) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 128-bit lane-wise integer comparison (`vicmp`) and returns its `v128` mask `ValueId`.
+public gr_build_vicmp = external "c"/"gr_build_vicmp"
+    fun builder: opt ptr 'C GrBuilder, lane: GrVecLane, cond: GrIcmp, a: U32, b: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            (bp.vicmp (op/VecLane lane) (op/IcmpCond cond) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 128-bit lane-wise floating-point comparison (`vfcmp`) and returns its `v128` mask `ValueId`.
+public gr_build_vfcmp = external "c"/"gr_build_vfcmp"
+    fun builder: opt ptr 'C GrBuilder, lane: GrVecLane, cond: GrFcmp, a: U32, b: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            (bp.vfcmp (op/VecLane lane) (op/FcmpCond cond) (ids/ValueId.fromRaw a) (ids/ValueId.fromRaw b)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 128-bit bitwise lane select (`vbitselect`) and returns its `v128` `ValueId`.
+public gr_build_vbitselect = external "c"/"gr_build_vbitselect"
+    fun builder: opt ptr 'C GrBuilder, mask: U32, t_val: U32, f_val: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            (bp.vbitselect (ids/ValueId.fromRaw mask) (ids/ValueId.fromRaw t_val) (ids/ValueId.fromRaw f_val)).raw ()
+        res orelse 0xFFFFFFFF
+
+;;; Emits a 128-bit lane-MSB bitmask extraction (`vbitmask`) and returns its `i32` `ValueId`.
+public gr_build_vbitmask = external "c"/"gr_build_vbitmask"
+    fun builder: opt ptr 'C GrBuilder, lane: GrVecLane, a: U32 -> U32
+    with [/mem/ReadWrite 'C, /host/Interop].
+        raw = builder orelse return 0xFFFFFFFF
+        bp = castBld raw
+        res = runCAlloc fun.
+            (bp.vbitmask (op/VecLane lane) (ids/ValueId.fromRaw a)).raw ()
         res orelse 0xFFFFFFFF
 
 ;;; Emits `slot_addr` producing the `ptr` address of stack slot `slot_id + byte_off`.

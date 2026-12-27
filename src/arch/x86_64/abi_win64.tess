@@ -57,6 +57,7 @@ public win64RegBankConfig = fun -> vr/RegBankConfig.
         .arg_gpr_regs = [1, 2, 8, 9, 0xFF, 0xFF, 0xFF, 0xFF]
         .arg_fpr_regs = [0, 1, 2, 3, 0xFF, 0xFF, 0xFF, 0xFF]
         .two_address_alu = true
+        .v128_callee_saved = true
     }
 
 ;;; Returns `true` when an aggregate of `size` bytes is passed/returned directly in a single Win64 GPR.

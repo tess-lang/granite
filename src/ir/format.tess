@@ -472,6 +472,83 @@ public formatFunc = fun
                                 writeVal out v_disp args[ai]
                                 ai <- ai + 1
                             out.append (U8 ']')
+                    .vconst => do
+                        vc = f.v128_consts[USize ix.aux_u32]
+                        out.append (U8 ' ')
+                        writeHexU64 out vc.lo
+                        out.appendSlice ", "
+                        writeHexU64 out vc.hi
+                    .vsplat | .vneg | .vabs | .vsqrt | .vbitmask => do
+                        lane = op/decodeVecLane ix.aux_u32 orelse .i32x4
+                        out.append (U8 ' ')
+                        out.appendSlice (op/vecLaneName lane)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                    .vextract => do
+                        lane = op/decodeVecLane ix.aux_u32 orelse .i32x4
+                        lidx = (ix.aux_u32 bshr 8) band 0xFF
+                        out.append (U8 ' ')
+                        out.appendSlice (op/vecLaneName lane)
+                        out.append (U8 ' ')
+                        writeU64 out (U64 lidx)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                    .vinsert => do
+                        lane = op/decodeVecLane ix.aux_u32 orelse .i32x4
+                        lidx = (ix.aux_u32 bshr 8) band 0xFF
+                        out.append (U8 ' ')
+                        out.appendSlice (op/vecLaneName lane)
+                        out.append (U8 ' ')
+                        writeU64 out (U64 lidx)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .vadd | .vsub | .vmul | .vdiv | .vsmin | .vsmax | .vumin | .vumax | .vfmin | .vfmax => do
+                        lane = op/decodeVecLane ix.aux_u32 orelse .i32x4
+                        out.append (U8 ' ')
+                        out.appendSlice (op/vecLaneName lane)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .vand | .vor | .vxor => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .vnot => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                    .vicmp => do
+                        lane = op/decodeVecLane ix.aux_u32 orelse .i32x4
+                        c : op/IcmpCond = /unsafe/eraseAction (/refl/bitCast op/IcmpCond (/instr/castWrap U8 ((ix.aux_u32 bshr 8) band 0xFF)))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/vecLaneName lane)
+                        out.append (U8 ' ')
+                        out.appendSlice (op/icmpName c)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .vfcmp => do
+                        lane = op/decodeVecLane ix.aux_u32 orelse .f32x4
+                        c : op/FcmpCond = /unsafe/eraseAction (/refl/bitCast op/FcmpCond (/instr/castWrap U8 ((ix.aux_u32 bshr 8) band 0xFF)))
+                        out.append (U8 ' ')
+                        out.appendSlice (op/vecLaneName lane)
+                        out.append (U8 ' ')
+                        out.appendSlice (op/fcmpName c)
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                    .vbitselect => do
+                        out.append (U8 ' ')
+                        writeVal out v_disp ix.a
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.b
+                        out.appendSlice ", "
+                        writeVal out v_disp ix.c
 
                 when op/hasSourceLoc ix.loc.
                     out.appendSlice " !loc "

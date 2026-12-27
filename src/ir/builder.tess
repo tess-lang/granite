@@ -130,6 +130,77 @@ public FuncBuilder = fun R: Region -> Type.
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.ternary .select ty cond t_val f_val
 
+        vconst = fun self: ptr $R2 Self, lo: U64, hi: U64 -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                cidx = self.fn_ptr.addV128Const lo hi
+                iid = self.emit m/Inst{ .op = .vconst, .ty = .v128, .aux_u32 = cidx }
+                (self.fn_ptr.getInst iid).res0
+
+        vsplat = fun self: ptr $R2 Self, lane: op/VecLane, scalar: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .vsplat, .ty = .v128, .a = scalar, .aux_u32 = U32 (U8 lane) }
+                (self.fn_ptr.getInst iid).res0
+
+        vextract = fun self: ptr $R2 Self, lane: op/VecLane, v: ids/ValueId, lane_idx: U32 -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                res_ty : tgt/Type = match lane.
+                    .i8x16 => .i8
+                    .i16x8 => .i16
+                    .i32x4 => .i32
+                    .i64x2 => .i64
+                    .f32x4 => .f32
+                    .f64x2 => .f64
+                packed = U32 (U8 lane) bor (lane_idx bshl 8)
+                iid = self.emit m/Inst{ .op = .vextract, .ty = res_ty, .a = v, .aux_u32 = packed }
+                (self.fn_ptr.getInst iid).res0
+
+        vinsert = fun self: ptr $R2 Self, lane: op/VecLane, v: ids/ValueId, scalar: ids/ValueId, lane_idx: U32 -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                packed = U32 (U8 lane) bor (lane_idx bshl 8)
+                iid = self.emit m/Inst{ .op = .vinsert, .ty = .v128, .a = v, .b = scalar, .aux_u32 = packed }
+                (self.fn_ptr.getInst iid).res0
+
+        vunary = fun self: ptr $R2 Self, opc: op/Opcode, lane: op/VecLane, a: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = opc, .ty = .v128, .a = a, .aux_u32 = U32 (U8 lane) }
+                (self.fn_ptr.getInst iid).res0
+
+        vbinary = fun self: ptr $R2 Self, opc: op/Opcode, lane: op/VecLane, a: ids/ValueId, b: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = opc, .ty = .v128, .a = a, .b = b, .aux_u32 = U32 (U8 lane) }
+                (self.fn_ptr.getInst iid).res0
+
+        vbitwise = fun self: ptr $R2 Self, opc: op/Opcode, a: ids/ValueId, b: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = opc, .ty = .v128, .a = a, .b = b }
+                (self.fn_ptr.getInst iid).res0
+
+        vnot = fun self: ptr $R2 Self, a: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .vnot, .ty = .v128, .a = a }
+                (self.fn_ptr.getInst iid).res0
+
+        vicmp = fun self: ptr $R2 Self, lane: op/VecLane, cond: op/IcmpCond, a: ids/ValueId, b: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                packed = U32 (U8 lane) bor (U32 (U8 cond) bshl 8)
+                iid = self.emit m/Inst{ .op = .vicmp, .ty = .v128, .a = a, .b = b, .aux_u32 = packed }
+                (self.fn_ptr.getInst iid).res0
+
+        vfcmp = fun self: ptr $R2 Self, lane: op/VecLane, cond: op/FcmpCond, a: ids/ValueId, b: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                packed = U32 (U8 lane) bor (U32 (U8 cond) bshl 8)
+                iid = self.emit m/Inst{ .op = .vfcmp, .ty = .v128, .a = a, .b = b, .aux_u32 = packed }
+                (self.fn_ptr.getInst iid).res0
+
+        vbitselect = fun self: ptr $R2 Self, mask: ids/ValueId, t_val: ids/ValueId, f_val: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                self.ternary .vbitselect .v128 mask t_val f_val
+
+        vbitmask = fun self: ptr $R2 Self, lane: op/VecLane, a: ids/ValueId -> ids/ValueId
+            with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                iid = self.emit m/Inst{ .op = .vbitmask, .ty = .i32, .a = a, .aux_u32 = U32 (U8 lane) }
+                (self.fn_ptr.getInst iid).res0
+
         slotAddr = fun self: ptr $R2 Self, slot: ids/SlotId, byte_off: U64 -> ids/ValueId
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 iid = self.emit m/Inst{ .op = .slot_addr, .ty = .ptr, .aux_u32 = slot.raw (), .aux_u64 = byte_off }

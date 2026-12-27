@@ -234,6 +234,10 @@ private emitStoreToBaseOff = fun
 private spillFpOff = fun ectx: ptr $Re (EmitCtx $R), slot: U32 -> I64 with [/mem/Read Re].
     -(I64 ectx.spill_base + I64 slot * 8)
 
+private spillFpOffForType = fun ectx: ptr $Re (EmitCtx $R), slot: U32, ty: tgt/Type -> I64 with [/mem/Read Re].
+    adj : U32 = if ty == .v128. slot + 1 else slot
+    -(I64 ectx.spill_base + I64 adj * 8)
+
 private tmpFpOff = fun ectx: ptr $Re (EmitCtx $R), idx: I32 -> I64 with [/mem/Read Re].
     -(I64 ectx.tmp_save_base + I64 idx * 8)
 
@@ -303,6 +307,19 @@ private storeOvfPair = fun
         emitLoadFromBaseOff text abi/scratch_gpr1 .i64 .x29 (tmpFpOff ectx 0)
     storeGprFrom text ectx alloc abi/scratch_gpr1 res1
 
+private emitFprRegMove = fun
+    text: ptr $Rt (sec/ObjSection $R)
+    dst_idx: U8
+    src_idx: U8
+    ty: tgt/Type
+-> () with [/mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    if ty == .v128.
+        vd = a64/reg/vecReg dst_idx
+        vs = a64/reg/vecReg src_idx
+        emitA64 text a64/Instruction{ .op = .orr_vec, .rd = vd, .rn = vs, .rm = vs, .arr = .b16 }
+    else
+        emitA64 text a64/Instruction{ .op = .fmov_reg, .rd = abi/fpForType dst_idx ty, .rn = abi/fpForType src_idx ty }
+
 private loadFprTo = fun
     text: ptr $Rt (sec/ObjSection $R)
     ectx: ptr $Re (EmitCtx R)
@@ -321,9 +338,9 @@ private loadFprTo = fun
     loc = alloc.locOf v
     if loc.kind == .reg.
         when loc.reg != dst_idx.
-            emitA64 text a64/Instruction{ .op = .fmov_reg, .rd = abi/fpForType dst_idx ty, .rn = abi/fpForType loc.reg ty }
+            emitFprRegMove text dst_idx loc.reg ty
     else when loc.kind == .spill.
-        emitLoadFromBaseOff text dst_idx ty .x29 (spillFpOff ectx loc.spill_slot)
+        emitLoadFromBaseOff text dst_idx ty .x29 (spillFpOffForType ectx loc.spill_slot ty)
 
 private storeFprFrom = fun
     text: ptr $Rt (sec/ObjSection $R)
@@ -343,9 +360,9 @@ private storeFprFrom = fun
     loc = alloc.locOf v
     if loc.kind == .reg.
         when loc.reg != src_idx.
-            emitA64 text a64/Instruction{ .op = .fmov_reg, .rd = abi/fpForType loc.reg ty, .rn = abi/fpForType src_idx ty }
+            emitFprRegMove text loc.reg src_idx ty
     else when loc.kind == .spill.
-        emitStoreToBaseOff text src_idx ty .x29 (spillFpOff ectx loc.spill_slot)
+        emitStoreToBaseOff text src_idx ty .x29 (spillFpOffForType ectx loc.spill_slot ty)
 
 private emitMoveLoc = fun
     text: ptr $Rt (sec/ObjSection $R)
@@ -355,11 +372,11 @@ private emitMoveLoc = fun
     when vr/locEql mv.src mv.dst. return
     if mv.dst.cls == .fpr or mv.src.cls == .fpr.
         if mv.src.kind == .reg and mv.dst.kind == .reg.
-            emitA64 text a64/Instruction{ .op = .fmov_reg, .rd = abi/fpForType mv.dst.reg mv.ty, .rn = abi/fpForType mv.src.reg mv.ty }
+            emitFprRegMove text mv.dst.reg mv.src.reg mv.ty
         else if mv.src.kind == .spill and mv.dst.kind == .reg.
-            emitLoadFromBaseOff text mv.dst.reg mv.ty .x29 (spillFpOff ectx mv.src.spill_slot)
+            emitLoadFromBaseOff text mv.dst.reg mv.ty .x29 (spillFpOffForType ectx mv.src.spill_slot mv.ty)
         else when mv.src.kind == .reg and mv.dst.kind == .spill.
-            emitStoreToBaseOff text mv.src.reg mv.ty .x29 (spillFpOff ectx mv.dst.spill_slot)
+            emitStoreToBaseOff text mv.src.reg mv.ty .x29 (spillFpOffForType ectx mv.dst.spill_slot mv.ty)
     else
         if mv.src.kind == .reg and mv.dst.kind == .reg.
             emitA64 text (a64/Instruction.movReg (abi/xReg mv.dst.reg) (abi/xReg mv.src.reg))
@@ -994,7 +1011,14 @@ private emitFloatConvInst = fun
         .select => do
             loadGprTo text ectx alloc ix.a abi/scratch_gpr0
             emitA64 text (a64/Instruction.cmpImm (abi/wReg abi/scratch_gpr0) 0)
-            if vr/regClassForType ix.ty == .fpr.
+            if ix.ty == .v128.
+                loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr0
+                loadFprTo text ectx alloc ix.c .v128 abi/scratch_fpr1
+                ;; Branch past `orr v30.16b, v31.16b, v31.16b` when `cond != 0`.
+                emitA64 text a64/Instruction{ .op = .b_cond, .cond = .ne, .imm = 8 }
+                emitFprRegMove text abi/scratch_fpr0 abi/scratch_fpr1 .v128
+                storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+            else if vr/regClassForType ix.ty == .fpr.
                 loadFprTo text ectx alloc ix.b ix.ty abi/scratch_fpr0
                 loadFprTo text ectx alloc ix.c ix.ty abi/scratch_fpr1
                 emitA64 text a64/Instruction{ .op = .fcsel, .rd = f0, .rn = f0, .rm = f1, .cond = .ne }
@@ -1068,6 +1092,336 @@ private emitFloatConvInst = fun
             else
                 loadFprTo text ectx alloc ix.a src_ty abi/scratch_fpr0
                 storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 ix.ty
+        _ => ()
+
+private a64ArrForLane = fun lane: op/VecLane -> a64/Arrangement.
+    match lane.
+        .i8x16 => .b16
+        .i16x8 => .h8
+        .i32x4 | .f32x4 => .s4
+        .i64x2 | .f64x2 => .d2
+
+private emitSimdInst = fun
+    text: ptr $Rt (sec/ObjSection $R)
+    ectx: ptr $Re (EmitCtx R)
+    alloc: ptr $Ra (vr/AllocResult R)
+    f: ptr $Rf (m/Function $Rm)
+    ix: m/Inst
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/Read Re
+    /mem/Read Ra
+    /mem/ReadWrite Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    v0 = a64/reg/vecReg abi/scratch_fpr0
+    v1 = a64/reg/vecReg abi/scratch_fpr1
+    lane = op/decodeVecLane ix.aux_u32 orelse .i32x4
+    arr = a64ArrForLane lane
+
+    match ix.op.
+        .vconst => do
+            vc = f.v128_consts[USize ix.aux_u32]
+            if vc.lo == 0 and vc.hi == 0.
+                emitA64 text a64/Instruction{ .op = .eor_vec, .rd = v0, .rn = v0, .rm = v0, .arr = .b16 }
+            else if vc.lo == vc.hi.
+                loadImm64 text abi/scratch_gpr0 vc.lo
+                emitA64 text a64/Instruction{ .op = .dup_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2 }
+            else
+                loadImm64 text abi/scratch_gpr0 vc.lo
+                emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = 0 }
+                loadImm64 text abi/scratch_gpr0 vc.hi
+                emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = 1 }
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vsplat => do
+            match lane.
+                .f32x4 => do
+                    loadFprTo text ectx alloc ix.a .f32 abi/scratch_fpr0
+                    emitA64 text a64/Instruction{ .op = .fmov_fp_to_gp, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/fpForType abi/scratch_fpr0 .f32 }
+                    emitA64 text a64/Instruction{ .op = .dup_gen, .rd = v0, .rn = abi/wReg abi/scratch_gpr0, .arr = .s4 }
+                .f64x2 => do
+                    loadFprTo text ectx alloc ix.a .f64 abi/scratch_fpr0
+                    emitA64 text a64/Instruction{ .op = .fmov_fp_to_gp, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/fpForType abi/scratch_fpr0 .f64 }
+                    emitA64 text a64/Instruction{ .op = .dup_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2 }
+                .i64x2 => do
+                    loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+                    emitA64 text a64/Instruction{ .op = .dup_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2 }
+                _ => do
+                    loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+                    emitA64 text a64/Instruction{ .op = .dup_gen, .rd = v0, .rn = abi/wReg abi/scratch_gpr0, .arr = arr }
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vextract => do
+            lidx = /instr/castWrap U16 ((ix.aux_u32 bshr 8) band 0xFF)
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            match lane.
+                .f32x4 => do
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = abi/wReg abi/scratch_gpr0, .rn = v0, .arr = .s4, .imm2 = lidx }
+                    emitA64 text a64/Instruction{ .op = .fmov_gp_to_fp, .rd = abi/fpForType abi/scratch_fpr0 .f32, .rn = abi/wReg abi/scratch_gpr0 }
+                    storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .f32
+                .f64x2 => do
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = abi/xReg abi/scratch_gpr0, .rn = v0, .arr = .d2, .imm2 = lidx }
+                    emitA64 text a64/Instruction{ .op = .fmov_gp_to_fp, .rd = abi/fpForType abi/scratch_fpr0 .f64, .rn = abi/xReg abi/scratch_gpr0 }
+                    storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .f64
+                .i64x2 => do
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = abi/xReg abi/scratch_gpr0, .rn = v0, .arr = .d2, .imm2 = lidx }
+                    storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+                _ => do
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = abi/wReg abi/scratch_gpr0, .rn = v0, .arr = arr, .imm2 = lidx }
+                    storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
+        .vinsert => do
+            lidx = /instr/castWrap U16 ((ix.aux_u32 bshr 8) band 0xFF)
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            match lane.
+                .f32x4 => do
+                    loadFprTo text ectx alloc ix.b .f32 abi/scratch_fpr1
+                    emitA64 text a64/Instruction{ .op = .fmov_fp_to_gp, .rd = abi/wReg abi/scratch_gpr0, .rn = abi/fpForType abi/scratch_fpr1 .f32 }
+                    emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/wReg abi/scratch_gpr0, .arr = .s4, .imm2 = lidx }
+                .f64x2 => do
+                    loadFprTo text ectx alloc ix.b .f64 abi/scratch_fpr1
+                    emitA64 text a64/Instruction{ .op = .fmov_fp_to_gp, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/fpForType abi/scratch_fpr1 .f64 }
+                    emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = lidx }
+                .i64x2 => do
+                    loadGprTo text ectx alloc ix.b abi/scratch_gpr0
+                    emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = lidx }
+                _ => do
+                    loadGprTo text ectx alloc ix.b abi/scratch_gpr0
+                    emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/wReg abi/scratch_gpr0, .arr = arr, .imm2 = lidx }
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vadd | .vsub | .vdiv => do
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
+            is_fp = op/vecLaneIsFloat lane
+            aop : a64/Op = match ix.op.
+                .vadd => if is_fp. .fadd_vec else .add_vec
+                .vsub => if is_fp. .fsub_vec else .sub_vec
+                _ => .fdiv_vec
+            emitA64 text a64/Instruction{ .op = aop, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vmul => do
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
+            if lane == .i64x2.
+                ;; ARMv8.0 AdvSIMD has no `mul v.2d`, so multiply the 2 lanes in GPRs.
+                emitA64 text a64/Instruction{ .op = .umov, .rd = abi/xReg abi/scratch_gpr0, .rn = v0, .arr = .d2, .imm2 = 0 }
+                emitA64 text a64/Instruction{ .op = .umov, .rd = abi/xReg abi/scratch_gpr1, .rn = v1, .arr = .d2, .imm2 = 0 }
+                emitA64 text a64/Instruction{ .op = .madd, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/xReg abi/scratch_gpr0, .rm = abi/xReg abi/scratch_gpr1, .ra = .xzr }
+                emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = 0 }
+                emitA64 text a64/Instruction{ .op = .umov, .rd = abi/xReg abi/scratch_gpr0, .rn = v0, .arr = .d2, .imm2 = 1 }
+                emitA64 text a64/Instruction{ .op = .umov, .rd = abi/xReg abi/scratch_gpr1, .rn = v1, .arr = .d2, .imm2 = 1 }
+                emitA64 text a64/Instruction{ .op = .madd, .rd = abi/xReg abi/scratch_gpr0, .rn = abi/xReg abi/scratch_gpr0, .rm = abi/xReg abi/scratch_gpr1, .ra = .xzr }
+                emitA64 text a64/Instruction{ .op = .ins_gen, .rd = v0, .rn = abi/xReg abi/scratch_gpr0, .arr = .d2, .imm2 = 1 }
+            else
+                aop : a64/Op = if op/vecLaneIsFloat lane. .fmul_vec else .mul_vec
+                emitA64 text a64/Instruction{ .op = aop, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vneg | .vabs | .vsqrt => do
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            is_fp = op/vecLaneIsFloat lane
+            aop : a64/Op = match ix.op.
+                .vneg => if is_fp. .fneg_vec else .neg_vec
+                .vabs => if is_fp. .fabs_vec else .abs_vec
+                _ => .fsqrt_vec
+            emitA64 text a64/Instruction{ .op = aop, .rd = v0, .rn = v0, .arr = arr }
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vsmin | .vsmax | .vumin | .vumax => do
+            emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+            v29 = a64/reg/vecReg 29
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
+            is_s = ix.op == .vsmin or ix.op == .vsmax
+            is_max = ix.op == .vsmax or ix.op == .vumax
+            cmp_op : a64/Op = if is_s. .cmgt_vec else .cmhi_vec
+            ;; Mask is all-1s where `a > b`. For max select `(mask ? a : b)`, for min select `(mask ? b : a)`.
+            emitA64 text a64/Instruction{ .op = cmp_op, .rd = v29, .rn = v0, .rm = v1, .arr = arr }
+            if is_max.
+                emitA64 text a64/Instruction{ .op = .bsl_vec, .rd = v29, .rn = v0, .rm = v1, .arr = .b16 }
+            else
+                emitA64 text a64/Instruction{ .op = .bsl_vec, .rd = v29, .rn = v1, .rm = v0, .arr = .b16 }
+            emitFprRegMove text abi/scratch_fpr0 29 .v128
+            emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vfmin | .vfmax => do
+            ;; Deterministic IEEE-754 `minimumNumber`/`maximumNumber` (non-NaN wins, `-0.0 < +0.0`).
+            emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+            emitStoreToBaseOff text 28 .v128 .x29 (tmpFpOff ectx 3)
+            v29 = a64/reg/vecReg 29
+            v28 = a64/reg/vecReg 28
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
+            mm_op : a64/Op = if ix.op == .vfmin. .fmin_vec else .fmax_vec
+            emitA64 text a64/Instruction{ .op = mm_op, .rd = v29, .rn = v0, .rm = v1, .arr = arr }
+            ;; If `b` is NaN (`fcmeq(b, b) == 0`), pick `a`; otherwise keep `mm(a, b)`.
+            emitA64 text a64/Instruction{ .op = .fcmeq_vec, .rd = v28, .rn = v1, .rm = v1, .arr = arr }
+            emitA64 text a64/Instruction{ .op = .bsl_vec, .rd = v28, .rn = v29, .rm = v0, .arr = .b16 }
+            ;; If `a` is NaN (`fcmeq(a, a) == 0`), pick `b`; otherwise keep `v28`.
+            emitA64 text a64/Instruction{ .op = .fcmeq_vec, .rd = v29, .rn = v0, .rm = v0, .arr = arr }
+            emitA64 text a64/Instruction{ .op = .bsl_vec, .rd = v29, .rn = v28, .rm = v1, .arr = .b16 }
+            emitFprRegMove text abi/scratch_fpr0 29 .v128
+            emitLoadFromBaseOff text 28 .v128 .x29 (tmpFpOff ectx 3)
+            emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vand | .vor | .vxor => do
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
+            aop : a64/Op = match ix.op.
+                .vand => .and_vec
+                .vor => .orr_vec
+                _ => .eor_vec
+            emitA64 text a64/Instruction{ .op = aop, .rd = v0, .rn = v0, .rm = v1, .arr = .b16 }
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vnot => do
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vicmp => do
+            cond : op/IcmpCond = /unsafe/eraseAction (/refl/bitCast op/IcmpCond (/instr/castWrap U8 ((ix.aux_u32 bshr 8) band 0xFF)))
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
+            match cond.
+                .eq => emitA64 text a64/Instruction{ .op = .cmeq_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                .ne => do
+                    emitA64 text a64/Instruction{ .op = .cmeq_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+                .sgt => emitA64 text a64/Instruction{ .op = .cmgt_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                .sge => emitA64 text a64/Instruction{ .op = .cmge_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                .slt => emitA64 text a64/Instruction{ .op = .cmgt_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+                .sle => emitA64 text a64/Instruction{ .op = .cmge_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+                .ugt => emitA64 text a64/Instruction{ .op = .cmhi_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                .uge => emitA64 text a64/Instruction{ .op = .cmhs_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                .ult => emitA64 text a64/Instruction{ .op = .cmhi_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+                .ule => emitA64 text a64/Instruction{ .op = .cmhs_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vfcmp => do
+            cond : op/FcmpCond = /unsafe/eraseAction (/refl/bitCast op/FcmpCond (/instr/castWrap U8 ((ix.aux_u32 bshr 8) band 0xFF)))
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
+            match cond.
+                .oeq => emitA64 text a64/Instruction{ .op = .fcmeq_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                .ogt => emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                .oge => emitA64 text a64/Instruction{ .op = .fcmge_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                .olt => emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+                .ole => emitA64 text a64/Instruction{ .op = .fcmge_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+                .une => do
+                    emitA64 text a64/Instruction{ .op = .fcmeq_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+                .ule => do
+                    emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+                .ult => do
+                    emitA64 text a64/Instruction{ .op = .fcmge_vec, .rd = v0, .rn = v0, .rm = v1, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+                .uge => do
+                    emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+                .ugt => do
+                    emitA64 text a64/Instruction{ .op = .fcmge_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+                .one => do
+                    emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+                    v29 = a64/reg/vecReg 29
+                    emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v29, .rn = v0, .rm = v1, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .orr_vec, .rd = v0, .rn = v0, .rm = v29, .arr = .b16 }
+                    emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+                .ueq => do
+                    emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+                    v29 = a64/reg/vecReg 29
+                    emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v29, .rn = v0, .rm = v1, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .fcmgt_vec, .rd = v0, .rn = v1, .rm = v0, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .orr_vec, .rd = v0, .rn = v0, .rm = v29, .arr = .b16 }
+                    emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+                    emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+                .ord | .uno => do
+                    emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+                    v29 = a64/reg/vecReg 29
+                    emitA64 text a64/Instruction{ .op = .fcmeq_vec, .rd = v29, .rn = v0, .rm = v0, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .fcmeq_vec, .rd = v0, .rn = v1, .rm = v1, .arr = arr }
+                    emitA64 text a64/Instruction{ .op = .and_vec, .rd = v0, .rn = v0, .rm = v29, .arr = .b16 }
+                    when cond == .uno.
+                        emitA64 text a64/Instruction{ .op = .not_vec, .rd = v0, .rn = v0, .arr = .b16 }
+                    emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vbitselect => do
+            emitStoreToBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+            v29 = a64/reg/vecReg 29
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            loadFprTo text ectx alloc ix.b .v128 abi/scratch_fpr1
+            loadFprTo text ectx alloc ix.c .v128 29
+            emitA64 text a64/Instruction{ .op = .bsl_vec, .rd = v0, .rn = v1, .rm = v29, .arr = .b16 }
+            emitLoadFromBaseOff text 29 .v128 .x29 (tmpFpOff ectx 1)
+            storeFprFrom text ectx alloc abi/scratch_fpr0 ix.res0 .v128
+        .vbitmask => do
+            loadFprTo text ectx alloc ix.a .v128 abi/scratch_fpr0
+            x16 = abi/xReg abi/scratch_gpr0
+            w16 = abi/wReg abi/scratch_gpr0
+            x17 = abi/xReg abi/scratch_gpr1
+            w17 = abi/wReg abi/scratch_gpr1
+            match lane.
+                .i64x2 | .f64x2 => do
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = x16, .rn = v0, .arr = .d2, .imm2 = 0 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x16, .rn = x16, .imm = 63, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = x17, .rn = v0, .arr = .d2, .imm2 = 1 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x17, .imm = 63, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .orr_reg, .rd = w16, .rn = w16, .rm = w17, .shift = .lsl, .imm2 = 1 }
+                .i32x4 | .f32x4 => do
+                    emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+                    x9 = abi/xReg 9
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = x9, .rn = v0, .arr = .d2, .imm2 = 0 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x16, .rn = x9, .imm = 31, .imm2 = 31 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x9, .imm = 63, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .orr_reg, .rd = w16, .rn = w16, .rm = w17, .shift = .lsl, .imm2 = 1 }
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = x9, .rn = v0, .arr = .d2, .imm2 = 1 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x9, .imm = 31, .imm2 = 31 }
+                    emitA64 text a64/Instruction{ .op = .orr_reg, .rd = w16, .rn = w16, .rm = w17, .shift = .lsl, .imm2 = 2 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x9, .imm = 63, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .orr_reg, .rd = w16, .rn = w16, .rm = w17, .shift = .lsl, .imm2 = 3 }
+                    emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+                .i16x8 => do
+                    ;; Gather the 4 lane MSBs of each 64-bit half via SWAR multiply (`0x1000200040008000`).
+                    emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+                    emitStoreToBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
+                    x9 = abi/xReg 9
+                    x10 = abi/xReg 10
+                    loadImm64 text 9 0x0001000100010001
+                    loadImm64 text 10 0x1000200040008000
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = x16, .rn = v0, .arr = .d2, .imm2 = 0 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x16, .rn = x16, .imm = 15, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .and_reg, .rd = x16, .rn = x16, .rm = x9 }
+                    emitA64 text a64/Instruction{ .op = .madd, .rd = x16, .rn = x16, .rm = x10, .ra = .xzr }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x16, .rn = x16, .imm = 60, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = x17, .rn = v0, .arr = .d2, .imm2 = 1 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x17, .imm = 15, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .and_reg, .rd = x17, .rn = x17, .rm = x9 }
+                    emitA64 text a64/Instruction{ .op = .madd, .rd = x17, .rn = x17, .rm = x10, .ra = .xzr }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x17, .imm = 60, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .orr_reg, .rd = w16, .rn = w16, .rm = w17, .shift = .lsl, .imm2 = 4 }
+                    emitLoadFromBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
+                    emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+                .i8x16 => do
+                    ;; Gather the 8 byte MSBs of each 64-bit half via SWAR multiply (`0x0102040810204080`).
+                    emitStoreToBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+                    emitStoreToBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
+                    x9 = abi/xReg 9
+                    x10 = abi/xReg 10
+                    loadImm64 text 9 0x0101010101010101
+                    loadImm64 text 10 0x0102040810204080
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = x16, .rn = v0, .arr = .d2, .imm2 = 0 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x16, .rn = x16, .imm = 7, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .and_reg, .rd = x16, .rn = x16, .rm = x9 }
+                    emitA64 text a64/Instruction{ .op = .madd, .rd = x16, .rn = x16, .rm = x10, .ra = .xzr }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x16, .rn = x16, .imm = 56, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .umov, .rd = x17, .rn = v0, .arr = .d2, .imm2 = 1 }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x17, .imm = 7, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .and_reg, .rd = x17, .rn = x17, .rm = x9 }
+                    emitA64 text a64/Instruction{ .op = .madd, .rd = x17, .rn = x17, .rm = x10, .ra = .xzr }
+                    emitA64 text a64/Instruction{ .op = .ubfm, .rd = x17, .rn = x17, .imm = 56, .imm2 = 63 }
+                    emitA64 text a64/Instruction{ .op = .orr_reg, .rd = w16, .rn = w16, .rm = w17, .shift = .lsl, .imm2 = 8 }
+                    emitLoadFromBaseOff text 10 .i64 .x29 (tmpFpOff ectx 1)
+                    emitLoadFromBaseOff text 9 .i64 .x29 (tmpFpOff ectx 0)
+            storeGprFrom text ectx alloc abi/scratch_gpr0 ix.res0
         _ => ()
 
 private emitMemAtomicInst = fun
@@ -2660,6 +3014,8 @@ public compileFuncWithPipeline = fun
                 emitIntBitInst @local_text @ectx @alloc f ix
             else if oc <= 55.
                 emitFloatConvInst @local_text @ectx @alloc f ix
+            else if oc >= 82.
+                emitSimdInst @local_text @ectx @alloc f ix
             else if oc <= 67 or oc >= 79.
                 emitMemAtomicInst @local_text @ectx sym_to_obj @alloc mod f ix
             else

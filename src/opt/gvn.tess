@@ -8,7 +8,7 @@ cfg = ~/opt/cfg
 
 private isCommutative = fun opc: op/Opcode -> Bool.
     match opc.
-        .add | .mul | .and_op | .or_op | .xor_op | .fadd | .fmul | .fmin | .fmax => true
+        .add | .mul | .and_op | .or_op | .xor_op | .fadd | .fmul | .fmin | .fmax | .vadd | .vmul | .vsmin | .vsmax | .vumin | .vumax | .vfmin | .vfmax | .vand | .vor | .vxor => true
         _ => false
 
 private isPureGvnEligible = fun opc: op/Opcode -> Bool.

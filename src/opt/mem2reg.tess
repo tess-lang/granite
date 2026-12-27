@@ -47,6 +47,17 @@ private resolveRemap = fun remap: ptr $Rr slice ids/ValueId, v: ids/ValueId -> i
             c2 <- nxt
         cur
 
+private allocZeroInst = fun
+    f: ptr $Rf (m/Function $Rm)
+    ty: tgt/Type
+    loc: op/SourceLoc
+-> ids/InstId with [/mem/ReadWrite Rf, /mem/ReadWrite Rm, /mem/Alloc Rm, /ctrl/Err].
+    if ty == .v128.
+        cidx = f.addV128Const 0 0
+        f.allocInst m/Inst{ .op = .vconst, .ty = .v128, .aux_u32 = cidx, .loc = loc }
+    else
+        f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = loc }
+
 private disqualifySlotVal = fun
     slot_prom: ptr $Rp slice SlotPromo
     val_to_slot: ptr $Rv slice U32
@@ -542,7 +553,7 @@ public runMem2RegWithCfg = fun
                                 vr_sl[ix.res0.toUSize ()] <- v_def
                                 f.removeInst cur
                             else
-                                z = f.allocInst m/Inst{ .op = if tgt/isFloat ix.ty. .fconst else .iconst, .ty = ix.ty, .aux_u64 = 0, .loc = ix.loc }
+                                z = allocZeroInst f ix.ty ix.loc
                                 f.insertInstBefore cur z
                                 zv = (f.getInst z).res0
                                 vr_sl[ix.res0.toUSize ()] <- zv
@@ -584,7 +595,7 @@ public runMem2RegWithCfg = fun
                             v_pass = local cv_sl[pui]
                             unless v_pass.isValid ().
                                 ty = prom_tys[pui]
-                                z = f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = term.loc }
+                                z = allocZeroInst f ty term.loc
                                 f.insertInstBefore last_id z
                                 v_pass <- (f.getInst z).res0
                             arg_buf.append v_pass
@@ -608,7 +619,7 @@ public runMem2RegWithCfg = fun
                             v_pass = local cv_sl[pui]
                             unless v_pass.isValid ().
                                 ty = prom_tys[pui]
-                                z = f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = term.loc }
+                                z = allocZeroInst f ty term.loc
                                 f.insertInstBefore last_id z
                                 v_pass <- (f.getInst z).res0
                             arg_buf.append v_pass
@@ -622,7 +633,7 @@ public runMem2RegWithCfg = fun
                             v_pass = local cv_sl[pui]
                             unless v_pass.isValid ().
                                 ty = prom_tys[pui]
-                                z = f.allocInst m/Inst{ .op = if tgt/isFloat ty. .fconst else .iconst, .ty = ty, .aux_u64 = 0, .loc = term.loc }
+                                z = allocZeroInst f ty term.loc
                                 f.insertInstBefore last_id z
                                 v_pass <- (f.getInst z).res0
                             arg_buf.append v_pass

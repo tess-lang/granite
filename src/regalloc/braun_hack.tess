@@ -36,7 +36,7 @@ private isCallOp = fun opc: op/Opcode, cfg: vr/RegBankConfig -> Bool.
 
 private isTwoAddrOp = fun opc: op/Opcode -> Bool.
     match opc.
-        .add | .sub | .mul | .and_op | .or_op | .xor_op | .shl | .lshr | .ashr | .rotl | .rotr | .fadd | .fsub | .fmul | .fdiv | .fmin | .fmax => true
+        .add | .sub | .mul | .and_op | .or_op | .xor_op | .shl | .lshr | .ashr | .rotl | .rotr | .fadd | .fsub | .fmul | .fdiv | .fmin | .fmax | .vadd | .vsub | .vmul | .vdiv | .vsmin | .vsmax | .vumin | .vumax | .vfmin | .vfmax | .vand | .vor | .vxor | .vinsert => true
         _ => false
 
 ;;; Chooses a physical register from `avail_mask` respecting `hint_reg` and `prefer_mask`,
@@ -215,7 +215,12 @@ private colorValue = fun
         else
             _ = assignSpillSlot res ctx used_spills v ty
     else
-        allowed = if crosses. ctx.cfg.fpr_callee_mask else (ctx.cfg.fpr_caller_mask bor ctx.cfg.fpr_callee_mask)
+        ;; On AAPCS64, only the lower 64 bits of v8..v15 are callee-saved, so .v128 values
+        ;; crossing a call cannot live in callee-saved FPRs unless `v128_callee_saved` is true.
+        allowed = if crosses.
+            if ty == .v128 and not ctx.cfg.v128_callee_saved. U64 0 else ctx.cfg.fpr_callee_mask
+        else
+            ctx.cfg.fpr_caller_mask bor ctx.cfg.fpr_callee_mask
         avail = allowed band bnot used_fpr.*
         pref = if crosses. ctx.cfg.fpr_callee_mask else ctx.cfg.fpr_caller_mask
         reg = chooseColor avail pref h
@@ -988,6 +993,18 @@ public allocateWithCfg = fun
                     while ai_c < asl.len.
                         cc_sl[asl[ai_c]] <- true
                         ai_c <- ai_c + 1
+                    ;; On ABIs where callee-saved FPRs only preserve 64 bits (AAPCS64),
+                    ;; force any live `.v128` value crossing a call to spill.
+                    unless ctx.cfg.v128_callee_saved.
+                        ai_v = local USize 0
+                        while ai_v < active.len ().
+                            v_cand = (active.slice ())[ai_v]
+                            if f.values[v_cand].ty == .v128.
+                                sp_sl[v_cand] <- true
+                                swapRemoveAt @active ai_v
+                                cur_fpr <- cur_fpr - 1
+                            else
+                                ai_v <- ai_v + 1
                     ;; If an `.inline_asm` clobbers any callee-saved register, conservatively spill live
                     ;; values in that bank across the asm block so they cannot reside in a clobbered reg.
                     when ix.op == .inline_asm and USize ix.aux_u32 < f.inline_asms.len ().

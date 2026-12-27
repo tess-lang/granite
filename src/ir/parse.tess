@@ -582,6 +582,59 @@ private parseFunc = fun
                         p.expectByte (U8 ']')
                     proto.args_start <- f.pushArgs (fargs.slice ())
                     proto.args_len <- /instr/castWrap U32 (fargs.len ())
+            .vconst => do
+                lo = p.readU64 ()
+                p.expectByte (U8 ',')
+                hi = p.readU64 ()
+                proto.aux_u32 <- f.addV128Const lo hi
+            .vsplat | .vneg | .vabs | .vsqrt | .vbitmask => do
+                lane = op/parseVecLane (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid VecLane"
+                proto.aux_u32 <- U32 (U8 lane)
+                proto.a <- lookupVal @vmap (p.readWord ())
+            .vextract => do
+                lane = op/parseVecLane (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid VecLane"
+                lidx = /instr/castWrap U32 (p.readU64 ())
+                proto.aux_u32 <- U32 (U8 lane) bor (lidx bshl 8)
+                proto.a <- lookupVal @vmap (p.readWord ())
+            .vinsert => do
+                lane = op/parseVecLane (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid VecLane"
+                lidx = /instr/castWrap U32 (p.readU64 ())
+                proto.aux_u32 <- U32 (U8 lane) bor (lidx bshl 8)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .vadd | .vsub | .vmul | .vdiv | .vsmin | .vsmax | .vumin | .vumax | .vfmin | .vfmax => do
+                lane = op/parseVecLane (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid VecLane"
+                proto.aux_u32 <- U32 (U8 lane)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .vand | .vor | .vxor => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .vnot => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+            .vicmp => do
+                lane = op/parseVecLane (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid VecLane"
+                c = op/parseIcmp (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid vicmp predicate"
+                proto.aux_u32 <- U32 (U8 lane) bor (U32 (U8 c) bshl 8)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .vfcmp => do
+                lane = op/parseVecLane (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid VecLane"
+                c = op/parseFcmp (p.readWord ()) orelse /ctrl/fail 'ParseError "invalid vfcmp predicate"
+                proto.aux_u32 <- U32 (U8 lane) bor (U32 (U8 c) bshl 8)
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+            .vbitselect => do
+                proto.a <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.b <- lookupVal @vmap (p.readWord ())
+                p.expectByte (U8 ',')
+                proto.c <- lookupVal @vmap (p.readWord ())
 
         ;; Optional `!loc file:line:col` suffix
         when p.tryByte (U8 '!').

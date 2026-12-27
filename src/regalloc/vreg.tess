@@ -79,6 +79,8 @@ public RegBankConfig = struct {
     .two_address_alu: Bool = false
     ;;; True on macOS where `tls_addr` invokes the dynamic loader TLV thunk (`_tlv_get_addr`).
     .tls_is_call: Bool = false
+    ;;; True when callee-saved FPRs preserve all 128 bits across calls (Win64 `xmm6..xmm15`; false on AAPCS64 where only `d8..d15` are callee-saved).
+    .v128_callee_saved: Bool = false
 }
 
 ;;; Counts the number of set bits in `mask`.

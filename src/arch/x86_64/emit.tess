@@ -122,7 +122,10 @@ private emitX86 = fun
         .error _ => /ctrl/fail 'X86Encode "failed to encode x86_64 instruction"
 
 private spillMem = fun ectx: ptr $Re (EmitCtx $R), slot: U32, sz: x86/MemSize -> x86/Mem with [/mem/Read Re].
-    off = -(ectx.spill_base + /instr/castWrap I32 (slot * 8))
+    ;; 16-byte `.v128` values occupy two consecutive 8-byte slots `(slot, slot+1)`,
+    ;; so their low address is `-(spill_base + (slot + 1) * 8)`.
+    adj : U32 = if sz == .xmmword. slot + 1 else slot
+    off = -(ectx.spill_base + /instr/castWrap I32 (adj * 8))
     x86/Mem.baseDisp sz .rbp off
 
 private tmpSaveMem = fun ectx: ptr $Re (EmitCtx $R), idx: I32 -> x86/Mem with [/mem/Read Re].
@@ -1686,6 +1689,432 @@ private emitFloatConvInst = fun
                 storeFprFrom text ectx alloc ectx.scr_fpr0 ix.res0 ix.ty
         _ => ()
 
+private emitX86LoadV128Const = fun
+    text: ptr $Rt (sec/ObjSection $R)
+    dst_xmm: U8
+    lo: U64
+    hi: U64
+-> () with [/mem/ReadWrite Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    dr = rOp (abi/xmmReg dst_xmm)
+    if lo == 0 and hi == 0.
+        emitX86 text (x86/Instruction.binary .pxor dr dr)
+    else if lo == 0xFFFFFFFFFFFFFFFF and hi == 0xFFFFFFFFFFFFFFFF.
+        emitX86 text (x86/Instruction.binary .pcmpeqd dr dr)
+    else
+        loadImm64 text abi/scratch_gpr0 lo
+        emitX86 text (x86/Instruction.binary .movq dr (rOp (abi/gpr64 abi/scratch_gpr0)))
+        if hi == lo.
+            emitX86 text (x86/Instruction.binary .punpcklqdq dr dr)
+        else
+            loadImm64 text abi/scratch_gpr0 hi
+            emitX86 text (x86/Instruction.ternary .pinsrq dr (rOp (abi/gpr64 abi/scratch_gpr0)) (iOp 1))
+
+private emitSimdInst = fun
+    text: ptr $Rt (sec/ObjSection $R)
+    ectx: ptr $Re (EmitCtx R)
+    alloc: ptr $Ra (vr/AllocResult R)
+    f: ptr $Rf (m/Function $Rm)
+    ix: m/Inst
+-> () with [
+    /mem/Read Rf
+    /mem/Read Rm
+    /mem/Read Re
+    /mem/Read Ra
+    /mem/ReadWrite Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    s0 = ectx.scr_fpr0
+    s1 = ectx.scr_fpr1
+    x0 = rOp (abi/xmmReg s0)
+    x1 = rOp (abi/xmmReg s1)
+    tmp0 = mOp (x86/Mem.baseDisp .xmmword .rbp (-(ectx.tmp_save_base + 8)))
+    tmp1 = mOp (x86/Mem.baseDisp .xmmword .rbp (-(ectx.tmp_save_base + 24)))
+    tmp2 = mOp (x86/Mem.baseDisp .xmmword .rbp (-(ectx.tmp_save_base + 40)))
+    lane = op/decodeVecLane ix.aux_u32 orelse .i32x4
+
+    match ix.op.
+        .vconst => do
+            vc = f.v128_consts[USize ix.aux_u32]
+            dst = dstFprOrScratch ectx alloc ix.res0
+            emitX86LoadV128Const text dst vc.lo vc.hi
+            storeFprFrom text ectx alloc dst ix.res0 .v128
+        .vsplat => do
+            dst = dstFprOrScratch ectx alloc ix.res0
+            dr = rOp (abi/xmmReg dst)
+            match lane.
+                .f32x4 => do
+                    loadFprTo text ectx alloc ix.a .f32 dst
+                    emitX86 text (x86/Instruction.ternary .pshufd dr dr (iOp 0))
+                .f64x2 => do
+                    loadFprTo text ectx alloc ix.a .f64 dst
+                    emitX86 text (x86/Instruction.binary .punpcklqdq dr dr)
+                .i32x4 => do
+                    loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+                    emitX86 text (x86/Instruction.binary .movd dr (rOp (abi/gpr32 abi/scratch_gpr0)))
+                    emitX86 text (x86/Instruction.ternary .pshufd dr dr (iOp 0))
+                .i64x2 => do
+                    loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+                    emitX86 text (x86/Instruction.binary .movq dr (rOp (abi/gpr64 abi/scratch_gpr0)))
+                    emitX86 text (x86/Instruction.binary .punpcklqdq dr dr)
+                .i16x8 => do
+                    loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+                    emitX86 text (x86/Instruction.binary .movd dr (rOp (abi/gpr32 abi/scratch_gpr0)))
+                    emitX86 text (x86/Instruction.binary .punpcklwd dr dr)
+                    emitX86 text (x86/Instruction.ternary .pshufd dr dr (iOp 0))
+                .i8x16 => do
+                    loadGprTo text ectx alloc ix.a abi/scratch_gpr0
+                    emitX86 text (x86/Instruction.binary .movd dr (rOp (abi/gpr32 abi/scratch_gpr0)))
+                    emitX86 text (x86/Instruction.binary .punpcklbw dr dr)
+                    emitX86 text (x86/Instruction.binary .punpcklwd dr dr)
+                    emitX86 text (x86/Instruction.ternary .pshufd dr dr (iOp 0))
+            storeFprFrom text ectx alloc dst ix.res0 .v128
+        .vextract => do
+            lidx = I64 ((ix.aux_u32 bshr 8) band 0xFF)
+            src_r = regOrLoadFpr text ectx alloc ix.a .v128 s0
+            sr = rOp (abi/xmmReg src_r)
+            match lane.
+                .i8x16 => do
+                    dst = dstGprOrScratch alloc ix.res0
+                    emitX86 text (x86/Instruction.ternary .pextrb (rOp (abi/gpr32 dst)) sr (iOp lidx))
+                    storeGprFrom text ectx alloc dst ix.res0
+                .i16x8 => do
+                    dst = dstGprOrScratch alloc ix.res0
+                    emitX86 text (x86/Instruction.ternary .pextrw (rOp (abi/gpr32 dst)) sr (iOp lidx))
+                    storeGprFrom text ectx alloc dst ix.res0
+                .i32x4 => do
+                    dst = dstGprOrScratch alloc ix.res0
+                    emitX86 text (x86/Instruction.ternary .pextrd (rOp (abi/gpr32 dst)) sr (iOp lidx))
+                    storeGprFrom text ectx alloc dst ix.res0
+                .i64x2 => do
+                    dst = dstGprOrScratch alloc ix.res0
+                    emitX86 text (x86/Instruction.ternary .pextrq (rOp (abi/gpr64 dst)) sr (iOp lidx))
+                    storeGprFrom text ectx alloc dst ix.res0
+                .f32x4 => do
+                    dst = dstFprOrScratch ectx alloc ix.res0
+                    emitX86 text (x86/Instruction.ternary .pextrd (rOp (abi/gpr32 abi/scratch_gpr0)) sr (iOp lidx))
+                    emitX86 text (x86/Instruction.binary .movd (rOp (abi/xmmReg dst)) (rOp (abi/gpr32 abi/scratch_gpr0)))
+                    storeFprFrom text ectx alloc dst ix.res0 .f32
+                .f64x2 => do
+                    dst = dstFprOrScratch ectx alloc ix.res0
+                    emitX86 text (x86/Instruction.ternary .pextrq (rOp (abi/gpr64 abi/scratch_gpr0)) sr (iOp lidx))
+                    emitX86 text (x86/Instruction.binary .movq (rOp (abi/xmmReg dst)) (rOp (abi/gpr64 abi/scratch_gpr0)))
+                    storeFprFrom text ectx alloc dst ix.res0 .f64
+        .vinsert => do
+            lidx = I64 ((ix.aux_u32 bshr 8) band 0xFF)
+            loadFprTo text ectx alloc ix.a .v128 s0
+            match lane.
+                .i8x16 => do
+                    loadGprTo text ectx alloc ix.b abi/scratch_gpr0
+                    emitX86 text (x86/Instruction.ternary .pinsrb x0 (rOp (abi/gpr32 abi/scratch_gpr0)) (iOp lidx))
+                .i16x8 => do
+                    loadGprTo text ectx alloc ix.b abi/scratch_gpr0
+                    emitX86 text (x86/Instruction.ternary .pinsrw x0 (rOp (abi/gpr32 abi/scratch_gpr0)) (iOp lidx))
+                .i32x4 => do
+                    loadGprTo text ectx alloc ix.b abi/scratch_gpr0
+                    emitX86 text (x86/Instruction.ternary .pinsrd x0 (rOp (abi/gpr32 abi/scratch_gpr0)) (iOp lidx))
+                .i64x2 => do
+                    loadGprTo text ectx alloc ix.b abi/scratch_gpr0
+                    emitX86 text (x86/Instruction.ternary .pinsrq x0 (rOp (abi/gpr64 abi/scratch_gpr0)) (iOp lidx))
+                .f32x4 => do
+                    loadFprTo text ectx alloc ix.b .f32 s1
+                    emitX86 text (x86/Instruction.binary .movd (rOp (abi/gpr32 abi/scratch_gpr0)) x1)
+                    emitX86 text (x86/Instruction.ternary .pinsrd x0 (rOp (abi/gpr32 abi/scratch_gpr0)) (iOp lidx))
+                .f64x2 => do
+                    loadFprTo text ectx alloc ix.b .f64 s1
+                    emitX86 text (x86/Instruction.binary .movq (rOp (abi/gpr64 abi/scratch_gpr0)) x1)
+                    emitX86 text (x86/Instruction.ternary .pinsrq x0 (rOp (abi/gpr64 abi/scratch_gpr0)) (iOp lidx))
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vadd | .vsub | .vdiv | .vsmin | .vsmax | .vumin | .vumax => do
+            loadFprTo text ectx alloc ix.a .v128 s0
+            b_r = regOrLoadFpr text ectx alloc ix.b .v128 s1
+            tag : x86/Tag = match ix.op.
+                .vadd => match lane.
+                    .i8x16 => .paddb
+                    .i16x8 => .paddw
+                    .i32x4 => .paddd
+                    .i64x2 => .paddq
+                    .f32x4 => .addps
+                    .f64x2 => .addpd
+                .vsub => match lane.
+                    .i8x16 => .psubb
+                    .i16x8 => .psubw
+                    .i32x4 => .psubd
+                    .i64x2 => .psubq
+                    .f32x4 => .subps
+                    .f64x2 => .subpd
+                .vdiv => if lane == .f32x4. .divps else .divpd
+                .vsmin => match lane.
+                    .i8x16 => .pminsb
+                    .i16x8 => .pminsw
+                    _ => .pminsd
+                .vsmax => match lane.
+                    .i8x16 => .pmaxsb
+                    .i16x8 => .pmaxsw
+                    _ => .pmaxsd
+                .vumin => match lane.
+                    .i8x16 => .pminub
+                    .i16x8 => .pminuw
+                    _ => .pminud
+                _ => match lane.
+                    .i8x16 => .pmaxub
+                    .i16x8 => .pmaxuw
+                    _ => .pmaxud
+            emitX86 text (x86/Instruction.binary tag x0 (rOp (abi/xmmReg b_r)))
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vmul => do
+            if lane == .i64x2.
+                ;; 64x2 wrap mul via SSE2 `pmuludq`: lo(a)*lo(b) + ((hi(a)*lo(b) + lo(a)*hi(b)) << 32)
+                loadFprTo text ectx alloc ix.a .v128 s0
+                emitX86 text (x86/Instruction.binary .movdqu tmp0 x0)
+                loadFprTo text ectx alloc ix.b .v128 s1
+                emitX86 text (x86/Instruction.binary .movdqu tmp1 x1)
+                emitX86 text (x86/Instruction.binary .pmuludq x0 x1)
+                emitX86 text (x86/Instruction.binary .movdqu tmp2 x0)
+                emitX86 text (x86/Instruction.binary .movdqu x0 tmp0)
+                emitX86 text (x86/Instruction.binary .psrlq x0 (iOp 32))
+                emitX86 text (x86/Instruction.binary .pmuludq x0 tmp1)
+                emitX86 text (x86/Instruction.binary .movdqu x1 tmp1)
+                emitX86 text (x86/Instruction.binary .psrlq x1 (iOp 32))
+                emitX86 text (x86/Instruction.binary .pmuludq x1 tmp0)
+                emitX86 text (x86/Instruction.binary .paddq x0 x1)
+                emitX86 text (x86/Instruction.binary .psllq x0 (iOp 32))
+                emitX86 text (x86/Instruction.binary .paddq x0 tmp2)
+                storeFprFrom text ectx alloc s0 ix.res0 .v128
+            else
+                loadFprTo text ectx alloc ix.a .v128 s0
+                b_r = regOrLoadFpr text ectx alloc ix.b .v128 s1
+                tag : x86/Tag = match lane.
+                    .i16x8 => .pmullw
+                    .i32x4 => .pmulld
+                    .f32x4 => .mulps
+                    _ => .mulpd
+                emitX86 text (x86/Instruction.binary tag x0 (rOp (abi/xmmReg b_r)))
+                storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vfmin | .vfmax => do
+            ;; Deterministic IEEE-754 `minimumNumber`/`maximumNumber` (non-NaN wins, `-0.0 < +0.0`).
+            is_f32 = lane == .f32x4
+            is_min = ix.op == .vfmin
+            mm_tag : x86/Tag = if is_min. (if is_f32. .minps else .minpd) else (if is_f32. .maxps else .maxpd)
+            z_tag : x86/Tag = if is_min. (if is_f32. .orps else .orpd) else (if is_f32. .andps else .andpd)
+            cmp_tag : x86/Tag = if is_f32. .cmpps else .cmppd
+            loadFprTo text ectx alloc ix.a .v128 s0
+            emitX86 text (x86/Instruction.binary .movdqu tmp0 x0)
+            loadFprTo text ectx alloc ix.b .v128 s1
+            emitX86 text (x86/Instruction.binary .movdqu tmp1 x1)
+            emitX86 text (x86/Instruction.binary mm_tag x0 x1)
+            emitX86 text (x86/Instruction.binary mm_tag x1 tmp0)
+            emitX86 text (x86/Instruction.binary z_tag x0 x1)
+            ;; If `b` is NaN, select `a`.
+            emitX86 text (x86/Instruction.binary .movdqu tmp2 x0)
+            emitX86 text (x86/Instruction.binary .movdqu x1 tmp1)
+            emitX86 text (x86/Instruction.ternary cmp_tag x1 x1 (iOp 3))
+            emitX86 text (x86/Instruction.binary .movdqu x0 x1)
+            emitX86 text (x86/Instruction.binary .pand x0 tmp0)
+            emitX86 text (x86/Instruction.binary .pandn x1 tmp2)
+            emitX86 text (x86/Instruction.binary .por x0 x1)
+            ;; If `a` is NaN, select `b`.
+            emitX86 text (x86/Instruction.binary .movdqu tmp2 x0)
+            emitX86 text (x86/Instruction.binary .movdqu x1 tmp0)
+            emitX86 text (x86/Instruction.ternary cmp_tag x1 x1 (iOp 3))
+            emitX86 text (x86/Instruction.binary .movdqu x0 x1)
+            emitX86 text (x86/Instruction.binary .pand x0 tmp1)
+            emitX86 text (x86/Instruction.binary .pandn x1 tmp2)
+            emitX86 text (x86/Instruction.binary .por x0 x1)
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vneg => do
+            match lane.
+                .f32x4 => do
+                    loadFprTo text ectx alloc ix.a .v128 s0
+                    emitX86LoadV128Const text s1 0x8000000080000000 0x8000000080000000
+                    emitX86 text (x86/Instruction.binary .xorps x0 x1)
+                .f64x2 => do
+                    loadFprTo text ectx alloc ix.a .v128 s0
+                    emitX86LoadV128Const text s1 0x8000000000000000 0x8000000000000000
+                    emitX86 text (x86/Instruction.binary .xorpd x0 x1)
+                _ => do
+                    loadFprTo text ectx alloc ix.a .v128 s1
+                    emitX86 text (x86/Instruction.binary .pxor x0 x0)
+                    sub_t : x86/Tag = match lane.
+                        .i8x16 => .psubb
+                        .i16x8 => .psubw
+                        .i32x4 => .psubd
+                        _ => .psubq
+                    emitX86 text (x86/Instruction.binary sub_t x0 x1)
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vabs => do
+            loadFprTo text ectx alloc ix.a .v128 s0
+            match lane.
+                .f32x4 => do
+                    emitX86LoadV128Const text s1 0x7FFFFFFF7FFFFFFF 0x7FFFFFFF7FFFFFFF
+                    emitX86 text (x86/Instruction.binary .andps x0 x1)
+                .f64x2 => do
+                    emitX86LoadV128Const text s1 0x7FFFFFFFFFFFFFFF 0x7FFFFFFFFFFFFFFF
+                    emitX86 text (x86/Instruction.binary .andpd x0 x1)
+                _ => do
+                    emitX86 text (x86/Instruction.binary .pxor x1 x1)
+                    sub_t : x86/Tag = match lane.
+                        .i8x16 => .psubb
+                        .i16x8 => .psubw
+                        _ => .psubd
+                    max_t : x86/Tag = match lane.
+                        .i8x16 => .pmaxsb
+                        .i16x8 => .pmaxsw
+                        _ => .pmaxsd
+                    emitX86 text (x86/Instruction.binary sub_t x1 x0)
+                    emitX86 text (x86/Instruction.binary max_t x0 x1)
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vsqrt => do
+            loadFprTo text ectx alloc ix.a .v128 s0
+            tag : x86/Tag = if lane == .f32x4. .sqrtps else .sqrtpd
+            emitX86 text (x86/Instruction.binary tag x0 x0)
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vand | .vor | .vxor => do
+            loadFprTo text ectx alloc ix.a .v128 s0
+            b_r = regOrLoadFpr text ectx alloc ix.b .v128 s1
+            tag : x86/Tag = match ix.op.
+                .vand => .pand
+                .vor => .por
+                _ => .pxor
+            emitX86 text (x86/Instruction.binary tag x0 (rOp (abi/xmmReg b_r)))
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vnot => do
+            loadFprTo text ectx alloc ix.a .v128 s0
+            emitX86 text (x86/Instruction.binary .pcmpeqd x1 x1)
+            emitX86 text (x86/Instruction.binary .pxor x0 x1)
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vicmp => do
+            cond : op/IcmpCond = /unsafe/eraseAction (/refl/bitCast op/IcmpCond (/instr/castWrap U8 ((ix.aux_u32 bshr 8) band 0xFF)))
+            eq_t : x86/Tag = match lane.
+                .i8x16 => .pcmpeqb
+                .i16x8 => .pcmpeqw
+                .i32x4 => .pcmpeqd
+                _ => .pcmpeqq
+            gt_t : x86/Tag = match lane.
+                .i8x16 => .pcmpgtb
+                .i16x8 => .pcmpgtw
+                .i32x4 => .pcmpgtd
+                _ => .pcmpgtq
+            match cond.
+                .eq | .ne => do
+                    loadFprTo text ectx alloc ix.a .v128 s0
+                    b_r = regOrLoadFpr text ectx alloc ix.b .v128 s1
+                    emitX86 text (x86/Instruction.binary eq_t x0 (rOp (abi/xmmReg b_r)))
+                    when cond == .ne.
+                        emitX86 text (x86/Instruction.binary .pcmpeqd x1 x1)
+                        emitX86 text (x86/Instruction.binary .pxor x0 x1)
+                .sgt | .sle => do
+                    loadFprTo text ectx alloc ix.a .v128 s0
+                    b_r = regOrLoadFpr text ectx alloc ix.b .v128 s1
+                    emitX86 text (x86/Instruction.binary gt_t x0 (rOp (abi/xmmReg b_r)))
+                    when cond == .sle.
+                        emitX86 text (x86/Instruction.binary .pcmpeqd x1 x1)
+                        emitX86 text (x86/Instruction.binary .pxor x0 x1)
+                .slt | .sge => do
+                    loadFprTo text ectx alloc ix.b .v128 s0
+                    a_r = regOrLoadFpr text ectx alloc ix.a .v128 s1
+                    emitX86 text (x86/Instruction.binary gt_t x0 (rOp (abi/xmmReg a_r)))
+                    when cond == .sge.
+                        emitX86 text (x86/Instruction.binary .pcmpeqd x1 x1)
+                        emitX86 text (x86/Instruction.binary .pxor x0 x1)
+                .ugt | .ule | .ult | .uge => do
+                    ;; Flip each lane's sign bit to reduce unsigned ordering to signed `pcmpgt*`.
+                    sb : U64 = match lane.
+                        .i8x16 => 0x8080808080808080
+                        .i16x8 => 0x8000800080008000
+                        .i32x4 => 0x8000000080000000
+                        _ => 0x8000000000000000
+                    swap_ab = cond == .ult or cond == .uge
+                    invert = cond == .ule or cond == .uge
+                    first_v = if swap_ab. ix.b else ix.a
+                    second_v = if swap_ab. ix.a else ix.b
+                    emitX86LoadV128Const text s1 sb sb
+                    emitX86 text (x86/Instruction.binary .movdqu tmp0 x1)
+                    loadFprTo text ectx alloc first_v .v128 s0
+                    emitX86 text (x86/Instruction.binary .pxor x0 tmp0)
+                    loadFprTo text ectx alloc second_v .v128 s1
+                    emitX86 text (x86/Instruction.binary .pxor x1 tmp0)
+                    emitX86 text (x86/Instruction.binary gt_t x0 x1)
+                    when invert.
+                        emitX86 text (x86/Instruction.binary .pcmpeqd x1 x1)
+                        emitX86 text (x86/Instruction.binary .pxor x0 x1)
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vfcmp => do
+            cond : op/FcmpCond = /unsafe/eraseAction (/refl/bitCast op/FcmpCond (/instr/castWrap U8 ((ix.aux_u32 bshr 8) band 0xFF)))
+            cmp_t : x86/Tag = if lane == .f32x4. .cmpps else .cmppd
+            match cond.
+                .oeq | .olt | .ole | .uno | .une | .uge | .ugt | .ord => do
+                    imm : I64 = match cond.
+                        .oeq => 0
+                        .olt => 1
+                        .ole => 2
+                        .uno => 3
+                        .une => 4
+                        .uge => 5
+                        .ugt => 6
+                        _ => 7
+                    loadFprTo text ectx alloc ix.a .v128 s0
+                    b_r = regOrLoadFpr text ectx alloc ix.b .v128 s1
+                    emitX86 text (x86/Instruction.ternary cmp_t x0 (rOp (abi/xmmReg b_r)) (iOp imm))
+                .ogt | .oge | .ult | .ule => do
+                    imm : I64 = match cond.
+                        .ogt => 1
+                        .oge => 2
+                        .ule => 5
+                        _ => 6
+                    loadFprTo text ectx alloc ix.b .v128 s0
+                    a_r = regOrLoadFpr text ectx alloc ix.a .v128 s1
+                    emitX86 text (x86/Instruction.ternary cmp_t x0 (rOp (abi/xmmReg a_r)) (iOp imm))
+                .one => do
+                    ;; Ordered not-equal = (a != b) & ord(a, b) = (a < b) | (b < a)
+                    loadFprTo text ectx alloc ix.a .v128 s0
+                    emitX86 text (x86/Instruction.binary .movdqu tmp0 x0)
+                    loadFprTo text ectx alloc ix.b .v128 s1
+                    emitX86 text (x86/Instruction.ternary cmp_t x0 x1 (iOp 4))
+                    emitX86 text (x86/Instruction.ternary cmp_t x1 tmp0 (iOp 7))
+                    emitX86 text (x86/Instruction.binary .pand x0 x1)
+                .ueq => do
+                    ;; Unordered-or-equal = (a == b) | unord(a, b)
+                    loadFprTo text ectx alloc ix.a .v128 s0
+                    emitX86 text (x86/Instruction.binary .movdqu tmp0 x0)
+                    loadFprTo text ectx alloc ix.b .v128 s1
+                    emitX86 text (x86/Instruction.ternary cmp_t x0 x1 (iOp 0))
+                    emitX86 text (x86/Instruction.ternary cmp_t x1 tmp0 (iOp 3))
+                    emitX86 text (x86/Instruction.binary .por x0 x1)
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vbitselect => do
+            loadFprTo text ectx alloc ix.a .v128 s0
+            emitX86 text (x86/Instruction.binary .movdqu tmp0 x0)
+            loadFprTo text ectx alloc ix.b .v128 s1
+            emitX86 text (x86/Instruction.binary .pand x1 x0)
+            emitX86 text (x86/Instruction.binary .movdqu tmp1 x1)
+            loadFprTo text ectx alloc ix.c .v128 s1
+            emitX86 text (x86/Instruction.binary .movdqu x0 tmp0)
+            emitX86 text (x86/Instruction.binary .pandn x0 x1)
+            emitX86 text (x86/Instruction.binary .por x0 tmp1)
+            storeFprFrom text ectx alloc s0 ix.res0 .v128
+        .vbitmask => do
+            dst = dstGprOrScratch alloc ix.res0
+            match lane.
+                .f32x4 | .i32x4 => do
+                    src_r = regOrLoadFpr text ectx alloc ix.a .v128 s0
+                    emitX86 text (x86/Instruction.binary .movmskps (rOp (abi/gpr32 dst)) (rOp (abi/xmmReg src_r)))
+                .f64x2 | .i64x2 => do
+                    src_r = regOrLoadFpr text ectx alloc ix.a .v128 s0
+                    emitX86 text (x86/Instruction.binary .movmskpd (rOp (abi/gpr32 dst)) (rOp (abi/xmmReg src_r)))
+                .i8x16 => do
+                    src_r = regOrLoadFpr text ectx alloc ix.a .v128 s0
+                    emitX86 text (x86/Instruction.binary .pmovmskb (rOp (abi/gpr32 dst)) (rOp (abi/xmmReg src_r)))
+                .i16x8 => do
+                    ;; `packsswb` preserves the sign bit of all 8 signed 16-bit lanes into bytes 0..7.
+                    loadFprTo text ectx alloc ix.a .v128 s0
+                    emitX86 text (x86/Instruction.binary .packsswb x0 x0)
+                    emitX86 text (x86/Instruction.binary .pmovmskb (rOp (abi/gpr32 dst)) x0)
+                    emitX86 text (x86/Instruction.binary .and (rOp (abi/gpr32 dst)) (iOp 0xFF))
+            storeGprFrom text ectx alloc dst ix.res0
+        _ => ()
+
 private emitMemAtomicInst = fun
     R: Region
     text: ptr $Rt (sec/ObjSection R)
@@ -2326,6 +2755,8 @@ private emitInstruction = fun
         emitIntBitInst text ectx alloc f ix
     else if op_code <= 55.
         emitFloatConvInst text ectx alloc f ix
+    else if op_code >= 82.
+        emitSimdInst text ectx alloc f ix
     else if op_code <= 67 or op_code >= 79.
         emitMemAtomicInst R text ectx sym_to_obj alloc mod f ix
     else
@@ -2597,7 +3028,9 @@ public compileFuncWithPipeline = fun
                 cur_depth <- cur_depth + 16
             cfi_i <- cfi_i + 1
 
-    ;; Reserve 6 internal temp-save slots (48 bytes) for fixed-register x86 instructions.
+    ;; Reserve 6 internal temp-save slots (48 bytes, 16-byte aligned) for fixed-register x86 and SIMD instructions.
+    rem_tmp = cur_depth % 16
+    when rem_tmp != 0. cur_depth <- cur_depth + (16 - rem_tmp)
     ectx.tmp_save_base <- cur_depth + 8
     cur_depth <- cur_depth + 48
 

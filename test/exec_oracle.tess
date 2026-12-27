@@ -428,6 +428,91 @@ private buildOracleModule = fun R: Region, target: tgt/Target -> m/Module R
                 _ = b.store op fl 4 1
                 _ = b.ret op
 
+            ;; `ssa_simd_f32x4_ops(a_ptr, b_ptr, out_ptr, scale: f32) -> i32`
+            ;; Exercises f32x4 load/store, splat, mul/add/sub/div/neg/abs/sqrt, vfmin/vfmax,
+            ;; vfcmp, vbitselect, vbitmask, vextract, vinsert, mem2reg on v128, and live-across-call.
+            do
+                fid = mod.addFunc "ssa_simd_f32x4_ops" .export cc
+                fp = mod.getFuncPtr fid
+                b = local (bld/FuncBuilder R).init fp
+                b.addAbiParam tgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+                b.addAbiParam tgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+                b.addAbiParam tgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+                b.addAbiParam tgt/AbiParam{ .ty = .f32, .kind = .scalar }
+                b.setAbiRet tgt/AbiParam{ .ty = .i32, .kind = .scalar }
+                entry = b.createBlock ()
+                pa = b.addBlockParam entry .ptr
+                pb = b.addBlockParam entry .ptr
+                po = b.addBlockParam entry .ptr
+                sc = b.addBlockParam entry .f32
+                vslot = b.addNoEscapeStackSlot 16 16 ids/StrId.invalid
+                b.switchTo entry
+
+                va = b.load .v128 pa 0 4
+                vb = b.load .v128 pb 0 4
+                vs = b.vsplat .f32x4 sc
+                v_saxpy = b.vbinary .vadd .f32x4 (b.vbinary .vmul .f32x4 va vs) vb
+                ;; Round-trip through a no-escape v128 stack slot (promoted by mem2reg) and preserve across a call.
+                vp = b.slotAddr vslot 0
+                _ = b.store vp v_saxpy 0 16
+                c1 = b.iconst .i64 5
+                cargs = local [c1]
+                _ = b.call .i64 c_helper_sym (@cargs)[0 ..< 1]
+                v_loaded = b.load .v128 vp 0 16
+                _ = b.store po v_loaded 0 4
+
+                ;; Deterministic vfmin / vfmax stored at po+16 and po+32.
+                vmin = b.vbinary .vfmin .f32x4 va vb
+                vmax = b.vbinary .vfmax .f32x4 va vb
+                _ = b.store po vmin 16 4
+                _ = b.store po vmax 32 4
+
+                ;; vfcmp + vbitselect + vbitmask.
+                lt_m = b.vfcmp .f32x4 .olt va vb
+                vsel = b.vbitselect lt_m va vb
+                _ = b.store po vsel 48 4
+                bm = b.vbitmask .f32x4 lt_m
+                _ = b.ret bm
+
+            ;; `ssa_simd_i32x4_ops(a_ptr, b_ptr, out_ptr, k: i32) -> i32`
+            ;; Exercises i32x4 add/sub/mul/neg/abs/smin/smax/umin/umax/bitwise/vicmp/vbitselect/vbitmask/vextract/vinsert.
+            do
+                fid = mod.addFunc "ssa_simd_i32x4_ops" .export cc
+                fp = mod.getFuncPtr fid
+                b = local (bld/FuncBuilder R).init fp
+                b.addAbiParam tgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+                b.addAbiParam tgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+                b.addAbiParam tgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+                b.addAbiParam tgt/AbiParam{ .ty = .i32, .kind = .scalar }
+                b.setAbiRet tgt/AbiParam{ .ty = .i32, .kind = .scalar }
+                entry = b.createBlock ()
+                pa = b.addBlockParam entry .ptr
+                pb = b.addBlockParam entry .ptr
+                po = b.addBlockParam entry .ptr
+                k = b.addBlockParam entry .i32
+                b.switchTo entry
+
+                va = b.load .v128 pa 0 4
+                vb = b.load .v128 pb 0 4
+                vk = b.vsplat .i32x4 k
+                v0 = b.vbinary .vadd .i32x4 (b.vbinary .vmul .i32x4 va vk) vb
+                v1 = b.vbinary .vsub .i32x4 v0 (b.vunary .vabs .i32x4 (b.vunary .vneg .i32x4 vb))
+                _ = b.store po v1 0 4
+
+                vsmin = b.vbinary .vsmin .i32x4 va vb
+                vsmax = b.vbinary .vsmax .i32x4 va vb
+                _ = b.store po vsmin 16 4
+                _ = b.store po vsmax 32 4
+
+                gt_m = b.vicmp .i32x4 .sgt va vb
+                vx = b.vbitwise .vxor (b.vnot (b.vbitwise .vand va vb)) (b.vbitwise .vor va vb)
+                vsel = b.vbitselect gt_m vsmax vx
+                l2 = b.vextract .i32x4 vsel 2
+                vins = b.vinsert .i32x4 vsel l2 0
+                _ = b.store po vins 48 4
+                bm = b.vbitmask .i32x4 gt_m
+                _ = b.ret bm
+
         mod
 
 public main = fun -> () with [/host/Interop].

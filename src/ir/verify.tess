@@ -425,6 +425,157 @@ public verifyFuncWithCfg = fun
                     while ai < args.len.
                         when checkValueDominates f cinfo ord_sl bid uord fid cur args[ai] is val e. return e
                         ai <- ai + 1
+                .vconst => do
+                    unless ix.ty == .v128.
+                        return failRes .type_mismatch fid bid cur "vconst must produce v128"
+                    when USize ix.aux_u32 >= f.v128_consts.len ().
+                        return failRes .invalid_value_ref fid bid cur "vconst references out-of-range V128Const"
+                .vsplat => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vsplat"
+                    exp_s : tgt/Type = match lane.
+                        .i8x16 => .i8
+                        .i16x8 => .i16
+                        .i32x4 => .i32
+                        .i64x2 => .i64
+                        .f32x4 => .f32
+                        .f64x2 => .f64
+                    unless ix.ty == .v128 and f.valueType ix.a == exp_s.
+                        return failRes .type_mismatch fid bid cur "vsplat expects matching scalar operand and v128 result"
+                .vextract => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vextract"
+                    lidx = (ix.aux_u32 bshr 8) band 0xFF
+                    when lidx >= op/vecLaneCount lane.
+                        return failRes .type_mismatch fid bid cur "vextract lane index out of range"
+                    exp_s : tgt/Type = match lane.
+                        .i8x16 => .i8
+                        .i16x8 => .i16
+                        .i32x4 => .i32
+                        .i64x2 => .i64
+                        .f32x4 => .f32
+                        .f64x2 => .f64
+                    unless f.valueType ix.a == .v128 and ix.ty == exp_s.
+                        return failRes .type_mismatch fid bid cur "vextract expects v128 operand and matching lane scalar result"
+                .vinsert => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vinsert"
+                    lidx = (ix.aux_u32 bshr 8) band 0xFF
+                    when lidx >= op/vecLaneCount lane.
+                        return failRes .type_mismatch fid bid cur "vinsert lane index out of range"
+                    exp_s : tgt/Type = match lane.
+                        .i8x16 => .i8
+                        .i16x8 => .i16
+                        .i32x4 => .i32
+                        .i64x2 => .i64
+                        .f32x4 => .f32
+                        .f64x2 => .f64
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == exp_s
+                    .
+                        return failRes .type_mismatch fid bid cur "vinsert expects (v128, lane_scalar) -> v128"
+                .vadd | .vsub | .vmul => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vector binary op"
+                    when ix.op == .vmul and lane == .i8x16.
+                        return failRes .type_mismatch fid bid cur "vmul does not support i8x16"
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vector binary op expects (v128, v128) -> v128"
+                .vdiv | .vfmin | .vfmax => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in float vector op"
+                    unless
+                        op/vecLaneIsFloat lane
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "float vector binary op expects float VecLane and (v128, v128) -> v128"
+                .vneg | .vabs | .vsqrt => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vector unary op"
+                    when ix.op == .vsqrt and not op/vecLaneIsFloat lane.
+                        return failRes .type_mismatch fid bid cur "vsqrt requires float VecLane"
+                    when ix.op == .vabs and lane == .i64x2.
+                        return failRes .type_mismatch fid bid cur "vabs does not support i64x2"
+                    unless ix.ty == .v128 and f.valueType ix.a == .v128.
+                        return failRes .type_mismatch fid bid cur "vector unary op expects v128 -> v128"
+                .vsmin | .vsmax | .vumin | .vumax => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in int vector min/max"
+                    when op/vecLaneIsFloat lane or lane == .i64x2.
+                        return failRes .type_mismatch fid bid cur "int vector min/max supports i8x16, i16x8, i32x4"
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "int vector min/max expects (v128, v128) -> v128"
+                .vand | .vor | .vxor => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vector bitwise op expects (v128, v128) -> v128"
+                .vnot => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    unless ix.ty == .v128 and f.valueType ix.a == .v128.
+                        return failRes .type_mismatch fid bid cur "vnot expects v128 -> v128"
+                .vicmp => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vicmp"
+                    cond_raw = (ix.aux_u32 bshr 8) band 0xFF
+                    when op/vecLaneIsFloat lane or cond_raw > 9.
+                        return failRes .type_mismatch fid bid cur "vicmp requires integer VecLane and valid IcmpCond"
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vicmp expects (v128, v128) -> v128"
+                .vfcmp => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    lane = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vfcmp"
+                    cond_raw = (ix.aux_u32 bshr 8) band 0xFF
+                    when not op/vecLaneIsFloat lane or cond_raw > 13.
+                        return failRes .type_mismatch fid bid cur "vfcmp requires float VecLane and valid FcmpCond"
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vfcmp expects (v128, v128) -> v128"
+                .vbitselect => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.c is val e. return e
+                    unless
+                        ix.ty == .v128
+                        f.valueType ix.a == .v128
+                        f.valueType ix.b == .v128
+                        f.valueType ix.c == .v128
+                    .
+                        return failRes .type_mismatch fid bid cur "vbitselect expects (v128, v128, v128) -> v128"
+                .vbitmask => do
+                    when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
+                    _ = op/decodeVecLane ix.aux_u32 orelse return failRes .type_mismatch fid bid cur "invalid VecLane in vbitmask"
+                    unless ix.ty == .i32 and f.valueType ix.a == .v128.
+                        return failRes .type_mismatch fid bid cur "vbitmask expects v128 -> i32"
 
             cur <- ix.next
         ri2 <- ri2 + 1

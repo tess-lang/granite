@@ -238,3 +238,60 @@ test format_parse_roundtrip_identity = fun -> () with [/mem/ReadWrite 'Shared, /
         fmt/formatModule @mod2 @text2
 
         t/expect. /str/eql (text1.slice ()) (text2.slice ())
+
+test simd_v128_format_parse_roundtrip_and_verify = fun -> () with [
+    /mem/ReadWrite 'Shared
+    /ctrl/Err
+].
+    withHeap fun.
+        mod = local (m/Module 'Shared).init tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .small }
+        defer mod.deinit ()
+
+        fid = mod.addFunc "simd_ops" .export .sysv_x64
+        fp = mod.getFuncPtr fid
+        b = local (bld/FuncBuilder 'Shared).init fp
+        b.addAbiParam tgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+        b.addAbiParam tgt/AbiParam{ .ty = .ptr, .kind = .scalar }
+        b.addAbiParam tgt/AbiParam{ .ty = .f32, .kind = .scalar }
+        b.setAbiRet tgt/AbiParam{ .ty = .i32, .kind = .scalar }
+
+        entry = b.createBlock ()
+        pa = b.addBlockParam entry .ptr
+        pb = b.addBlockParam entry .ptr
+        s = b.addBlockParam entry .f32
+        b.switchTo entry
+
+        va = b.load .v128 pa 0 4
+        vb = b.load .v128 pb 0 4
+        vs = b.vsplat .f32x4 s
+        vc = b.vconst 0x3F8000003F800000 0x4000000040000000
+        v0 = b.vbinary .vmul .f32x4 va vs
+        v1 = b.vbinary .vadd .f32x4 v0 vb
+        v2 = b.vbinary .vfmin .f32x4 v1 vc
+        v3 = b.vunary .vabs .f32x4 (b.vunary .vneg .f32x4 v2)
+        v4 = b.vunary .vsqrt .f32x4 v3
+        fmask = b.vfcmp .f32x4 .olt v4 vc
+        vsel = b.vbitselect fmask v4 vc
+        l0 = b.vextract .f32x4 vsel 0
+        vins = b.vinsert .f32x4 vsel l0 3
+        _ = b.store pa vins 0 4
+        bm = b.vbitmask .f32x4 fmask
+        _ = b.ret bm
+
+        r1 = ver/verifyModule 'Shared @mod
+        t/expect. ver/isOk r1
+
+        text1 = local (/mem/ArrayList 'Shared U8).empty
+        defer text1.deinit ()
+        fmt/formatModule @mod @text1
+
+        mod2 = local prs/parseModule 'Shared (text1.slice ())
+        defer mod2.deinit ()
+        r2 = ver/verifyModule 'Shared @mod2
+        t/expect. ver/isOk r2
+
+        text2 = local (/mem/ArrayList 'Shared U8).empty
+        defer text2.deinit ()
+        fmt/formatModule @mod2 @text2
+
+        t/expect. /str/eql (text1.slice ()) (text2.slice ())

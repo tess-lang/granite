@@ -26,6 +26,8 @@ extern EhD ssa_ret_eh_d(double x, uint8_t flag);
 extern double ssa_call_c_eh_d(double x);
 extern Big32 ssa_big32_roundtrip(Big32 x, int64_t k);
 extern EhW ssa_eh_w_roundtrip(EhW x);
+extern int32_t ssa_simd_f32x4_ops(const float* a, const float* b, float* out, float scale);
+extern int32_t ssa_simd_i32x4_ops(const int32_t* a, const int32_t* b, int32_t* out, int32_t k);
 
 EhD c_make_eh_d(double x) {
     EhD r;
@@ -124,6 +126,37 @@ int main(void) {
     EhW ehw_in = { 32u, 1u };
     EhW ehw_out = ssa_eh_w_roundtrip(ehw_in);
     assert(ehw_out.v == 42u && ehw_out.flag == 1u);
+
+    /* 128-bit SIMD f32x4 ops: saxpy across call, deterministic vfmin/vfmax (NaN + signed zero), vfcmp/vbitselect/vbitmask */
+    float fa[4] = { -0.0f, 5.0f, NAN, -3.0f };
+    float fb[4] = { +0.0f, 2.0f, 7.0f, 4.0f };
+    float fout[16];
+    int32_t fbm = ssa_simd_f32x4_ops(fa, fb, fout, 2.0f);
+    assert(fout[0] == 0.0f && fabs(fout[1] - 12.0f) < 1e-6f && isnan(fout[2]) && fabs(fout[3] - (-2.0f)) < 1e-6f);
+    /* vfmin: lane 0 = -0.0f, lane 1 = 2.0f, lane 2 = 7.0f (non-NaN wins), lane 3 = -3.0f */
+    uint32_t bmin0 = 0, bmax0 = 0;
+    memcpy(&bmin0, &fout[4], 4);
+    memcpy(&bmax0, &fout[8], 4);
+    assert(bmin0 == 0x80000000u && fout[5] == 2.0f && fout[6] == 7.0f && fout[7] == -3.0f);
+    /* vfmax: lane 0 = +0.0f, lane 1 = 5.0f, lane 2 = 7.0f, lane 3 = 4.0f */
+    assert(bmax0 == 0x00000000u && fout[9] == 5.0f && fout[10] == 7.0f && fout[11] == 4.0f);
+    /* vfcmp olt: only lane 3 (-3.0 < 4.0) is true => bitmask 0x8 */
+    assert(fbm == 8);
+    assert(fout[12] == 0.0f && fout[13] == 2.0f && fout[14] == 7.0f && fout[15] == -3.0f);
+
+    /* 128-bit SIMD i32x4 ops */
+    int32_t ia[4] = { 10, -5, 3, 100 };
+    int32_t ib[4] = { 4, 2, -7, 100 };
+    int32_t iout[16];
+    int32_t ibm = ssa_simd_i32x4_ops(ia, ib, iout, 3);
+    /* v1 = (a*3 + b) - abs(-b): [30+4-4=30, -15+2-2=-15, 9-7-7=-5, 300+100-100=300] */
+    assert(iout[0] == 30 && iout[1] == -15 && iout[2] == -5 && iout[3] == 300);
+    assert(iout[4] == 4 && iout[5] == -5 && iout[6] == -7 && iout[7] == 100);
+    assert(iout[8] == 10 && iout[9] == 2 && iout[10] == 3 && iout[11] == 100);
+    /* sgt: lanes 0 (10>4) and 2 (3>-7) => bitmask 0x5 */
+    assert(ibm == 5);
+    /* lane 0 replaced by lane 2 of vsel (which is vsmax[2] = 3) */
+    assert(iout[12] == 3 && iout[14] == 3);
 
     printf("X86_64_ELF_EXEC_OK\n");
     return 0;

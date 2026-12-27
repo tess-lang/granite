@@ -155,6 +155,12 @@ public InlineAsmDesc = struct {
     .is_volatile: Bool = true
 }
 
+;;; 128-bit vector constant payload stored in `Function.v128_consts`.
+public V128Const = struct {
+    .lo: U64 = 0
+    .hi: U64 = 0
+}
+
 ;;; Flat SSA instruction node stored in `Function.insts` with intrusive per-block links.
 public Inst = struct {
     .op: op/Opcode = .unreachable
@@ -215,6 +221,7 @@ public Function = fun R: Region -> Type.
         .asm_ops: /mem/ArrayList R AsmOperand = (/mem/ArrayList R AsmOperand).empty
         .asm_syms: /mem/ArrayList R AsmSymRef = (/mem/ArrayList R AsmSymRef).empty
         .asm_template_bytes: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .v128_consts: /mem/ArrayList R V128Const = (/mem/ArrayList R V128Const).empty
         .debug_vars: /mem/ArrayList R DebugVar = (/mem/ArrayList R DebugVar).empty
         .display_name: ids/StrId = ids/StrId.invalid
         .decl_loc: op/SourceLoc = op/SourceLoc{}
@@ -249,6 +256,7 @@ public Function = fun R: Region -> Type.
             self.asm_ops.deinit ()
             self.asm_syms.deinit ()
             self.asm_template_bytes.deinit ()
+            self.v128_consts.deinit ()
             self.debug_vars.deinit ()
             self.region_caps.deinit ()
 
@@ -404,6 +412,18 @@ public Function = fun R: Region -> Type.
                 sid = ids/SlotId.fromUSize (self.slots.len ())
                 self.slots.append StackSlot{ .size = size, .align = al, .name = name, .no_escape = true }
                 sid
+
+        addV128Const = fun self: ptr $R2 Self, lo: U64, hi: U64 -> U32
+            with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+                cs = self.v128_consts.slice ()
+                i = local USize 0
+                while i < cs.len.
+                    when cs[i].lo == lo and cs[i].hi == hi.
+                        return /instr/castWrap U32 i
+                    i <- i + 1
+                idx = /instr/castWrap U32 cs.len
+                self.v128_consts.append V128Const{ .lo = lo, .hi = hi }
+                idx
 
         addDebugVar = fun self: ptr $R2 Self, dv: DebugVar -> ids/VarId
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].

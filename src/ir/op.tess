@@ -103,6 +103,54 @@ public FrameNoteKind = enum [/attr/backing U8] {
     .ev_slot_bind = 4
 }
 
+;;; Element lane layout for 128-bit SIMD (`v128`) SSA operations.
+public VecLane = enum [/attr/backing U8] {
+    .i8x16 = 0
+    .i16x8 = 1
+    .i32x4 = 2
+    .i64x2 = 3
+    .f32x4 = 4
+    .f64x2 = 5
+}
+
+;;; Returns the number of lanes in `lane`.
+public vecLaneCount = fun lane: VecLane -> U32.
+    match lane.
+        .i8x16 => 16
+        .i16x8 => 8
+        .i32x4 | .f32x4 => 4
+        .i64x2 | .f64x2 => 2
+
+;;; Returns `true` when `lane` has IEEE-754 floating-point elements.
+public vecLaneIsFloat = fun lane: VecLane -> Bool.
+    lane == .f32x4 or lane == .f64x2
+
+;;; Returns the canonical text name of `lane`.
+public vecLaneName = fun lane: VecLane -> str 'Constant.
+    match lane.
+        .i8x16 => "i8x16"
+        .i16x8 => "i16x8"
+        .i32x4 => "i32x4"
+        .i64x2 => "i64x2"
+        .f32x4 => "f32x4"
+        .f64x2 => "f64x2"
+
+;;; Parses a `VecLane` from its canonical `.tssa` text name.
+public parseVecLane = fun s: str $Rs -> opt VecLane with [/mem/Read Rs].
+    when /str/eql s "i8x16". return .i8x16
+    when /str/eql s "i16x8". return .i16x8
+    when /str/eql s "i32x4". return .i32x4
+    when /str/eql s "i64x2". return .i64x2
+    when /str/eql s "f32x4". return .f32x4
+    when /str/eql s "f64x2". return .f64x2
+    null
+
+;;; Decodes a `VecLane` from the low byte of an instruction's `aux_u32` field.
+public decodeVecLane = fun aux_u32: U32 -> opt VecLane.
+    raw = aux_u32 band 0xFF
+    when raw > 5. return null
+    /unsafe/eraseAction (/refl/bitCast VecLane (/instr/castWrap U8 raw))
+
 ;;; Target-independent SSA instruction opcode.
 public Opcode = enum [/attr/backing U8] {
     ;; Constants & copies
@@ -208,6 +256,33 @@ public Opcode = enum [/attr/backing U8] {
     .frame_addr = 79
     .return_addr = 80
     .inline_asm = 81
+
+    ;; 128-bit SIMD (`v128`) vector operations
+    .vconst = 82
+    .vsplat = 83
+    .vextract = 84
+    .vinsert = 85
+    .vadd = 86
+    .vsub = 87
+    .vmul = 88
+    .vdiv = 89
+    .vneg = 90
+    .vabs = 91
+    .vsqrt = 92
+    .vsmin = 93
+    .vsmax = 94
+    .vumin = 95
+    .vumax = 96
+    .vfmin = 97
+    .vfmax = 98
+    .vand = 99
+    .vor = 100
+    .vxor = 101
+    .vnot = 102
+    .vicmp = 103
+    .vfcmp = 104
+    .vbitselect = 105
+    .vbitmask = 106
 }
 
 ;;; Returns `true` if `op` terminates a basic block.
@@ -324,11 +399,36 @@ public opcodeName = fun op: Opcode -> str 'Constant.
         .frame_addr => "frame_addr"
         .return_addr => "return_addr"
         .inline_asm => "inline_asm"
+        .vconst => "vconst"
+        .vsplat => "vsplat"
+        .vextract => "vextract"
+        .vinsert => "vinsert"
+        .vadd => "vadd"
+        .vsub => "vsub"
+        .vmul => "vmul"
+        .vdiv => "vdiv"
+        .vneg => "vneg"
+        .vabs => "vabs"
+        .vsqrt => "vsqrt"
+        .vsmin => "vsmin"
+        .vsmax => "vsmax"
+        .vumin => "vumin"
+        .vumax => "vumax"
+        .vfmin => "vfmin"
+        .vfmax => "vfmax"
+        .vand => "vand"
+        .vor => "vor"
+        .vxor => "vxor"
+        .vnot => "vnot"
+        .vicmp => "vicmp"
+        .vfcmp => "vfcmp"
+        .vbitselect => "vbitselect"
+        .vbitmask => "vbitmask"
 
 ;;; Parses an `Opcode` from its canonical `.tssa` mnemonic.
 public parseOpcode = fun s: str $Rs -> opt Opcode with [/mem/Read Rs].
     i = local U8 0
-    while i <= 81.
+    while i <= 106.
         op : Opcode = /unsafe/eraseAction (/refl/bitCast Opcode i)
         when /str/eql s (opcodeName op). return op
         i <- i + 1

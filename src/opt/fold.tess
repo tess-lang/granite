@@ -403,6 +403,30 @@ public foldFuncWithCfg = fun
                         has_remap <- true
                         f.removeInst cur
                         rewrites <- rewrites + 1
+                .vbitselect => when rb == rc.
+                    rm_sl[ix.res0.toUSize ()] <- rb
+                    has_remap <- true
+                    f.removeInst cur
+                    rewrites <- rewrites + 1
+                .vand | .vor => when ra == rb.
+                    rm_sl[ix.res0.toUSize ()] <- ra
+                    has_remap <- true
+                    f.removeInst cur
+                    rewrites <- rewrites + 1
+                .vxor => when ra == rb.
+                    vcs = f.v128_consts.slice ()
+                    zi = local USize 0
+                    while zi < vcs.len.
+                        when vcs[zi].lo == 0 and vcs[zi].hi == 0.
+                            ip = f.getInstPtr cur
+                            ip.op <- .vconst
+                            ip.a <- ids/ValueId.invalid
+                            ip.b <- ids/ValueId.invalid
+                            ip.aux_u32 <- /instr/castWrap U32 zi
+                            ip.aux_u64 <- 0
+                            rewrites <- rewrites + 1
+                            break
+                        zi <- zi + 1
                 .load | .store => do
                     cur_off = /refl/bitCast I64 ix.aux_u64
                     when fitsI32 cur_off.
