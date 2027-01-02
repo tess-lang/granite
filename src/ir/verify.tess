@@ -324,8 +324,11 @@ public verifyFuncWithCfg = fun
                 .call => do
                     when USize ix.aux_u32 >= mod.symbols.len ().
                         return failRes .invalid_symbol fid bid cur "call references out-of-range SymId"
-                    when ix.b.isValid ().
-                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when
+                        ix.b.isValid ()
+                        checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e
+                    .
+                        return e
                     args = f.instArgs ix
                     ai = local USize 0
                     while ai < args.len.
@@ -337,8 +340,11 @@ public verifyFuncWithCfg = fun
                     when checkValueDominates f cinfo ord_sl bid uord fid cur ix.a is val e. return e
                     unless f.valueType ix.a == .ptr.
                         return failRes .type_mismatch fid bid cur "call_indirect callee must have type ptr"
-                    when ix.b.isValid ().
-                        when checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e. return e
+                    when
+                        ix.b.isValid ()
+                        checkValueDominates f cinfo ord_sl bid uord fid cur ix.b is val e
+                    .
+                        return e
                     args = f.instArgs ix
                     ai = local USize 0
                     while ai < args.len.

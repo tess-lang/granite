@@ -11,6 +11,7 @@ public prepareIntoObj = fun
     out_text_idx: ptr $Rt U32
     out_rodata_idx: ptr $Rro U32
     out_tls_index_sym: ptr $Rti U32
+    out_tls_get_addr_sym: ptr $Rtga U32
 -> () with [
     /mem/Read Rmod
     /mem/Read Rm
@@ -19,6 +20,7 @@ public prepareIntoObj = fun
     /mem/ReadWrite Rt
     /mem/ReadWrite Rro
     /mem/ReadWrite Rti
+    /mem/ReadWrite Rtga
     /mem/ReadWrite R
     /mem/Alloc R
     /ctrl/Err
@@ -54,6 +56,12 @@ public prepareIntoObj = fun
         tls_index_sym <- obj.getOrAddSym "_tls_index" .data .import false
 
     out_tls_index_sym.* <- tls_index_sym
+    tls_get_addr_sym = local U32 0xFFFFFFFF
+
+    when is_pic and not is_win64 and not is_darwin and has_tls.
+        tls_get_addr_sym <- obj.getOrAddSym "__tls_get_addr" .func .import false
+
+    out_tls_get_addr_sym.* <- tls_get_addr_sym
     tlv_bootstrap_sym = local U32 0xFFFFFFFF
 
     when is_darwin and has_tls.
@@ -163,7 +171,7 @@ public prepareObj = fun
     prep = local (cf_mod/PreparedObj R).init mod.target
     unwind defer prep.deinit ()
 
-    prepareIntoObj R mod @prep.obj @prep.sym_to_obj @prep.text_idx @prep.rodata_idx @prep.tls_index_sym
+    prepareIntoObj R mod @prep.obj @prep.sym_to_obj @prep.text_idx @prep.rodata_idx @prep.tls_index_sym @prep.tls_get_addr_sym
     prep
 
 ;;; Compiles one `x86_64` SSA function independently into a self-contained `CompiledFunc R`,
@@ -174,6 +182,7 @@ public compileFuncWithPipeline = fun
     mod: ptr $Rmod (m/Module $Rm)
     sym_to_obj: ptr $Rsym slice U32
     tls_index_sym: U32
+    tls_get_addr_sym: U32
     fid: ids/FuncId
     verify_ir: Bool
     opt_level: pipe/OptLevel
@@ -198,7 +207,7 @@ public compileFuncWithPipeline = fun
     is_coff = tgt/objFormat mod.target == .coff
     bank_cfg = local (if is_win64. abi_w64/win64RegBankConfig () else abi/sysvRegBankConfig ())
 
-    when is_darwin. bank_cfg.tls_is_call <- true
+    when is_darwin or (is_pic and mod.target.os == .linux). bank_cfg.tls_is_call <- true
 
     f = mod.getFuncPtr fid
 
@@ -269,6 +278,7 @@ public compileFuncWithPipeline = fun
         .scr_fpr0 = if is_win64. abi_w64/win64_scratch_fpr0 else abi/scratch_fpr0
         .scr_fpr1 = if is_win64. abi_w64/win64_scratch_fpr1 else abi/scratch_fpr1
         .tls_index_sym = tls_index_sym
+        .tls_get_addr_sym = tls_get_addr_sym
         .func_sym_idx = sym_to_obj[f.sym.toUSize ()]
     }
     defer ectx.deinit ()
@@ -789,8 +799,12 @@ public compileFuncWithPipeline = fun
 
                 continue
 
-            when ectx.debug_info != .none and not op/isDebugMetaOp ix.op and op/hasSourceLoc ix.loc.
-                when ix.loc.file_id != ectx.last_loc_file or ix.loc.line != ectx.last_loc_line or ix.loc.col != ectx.last_loc_col.
+            when
+                ectx.debug_info != .none
+                not op/isDebugMetaOp ix.op
+                op/hasSourceLoc ix.loc
+                ix.loc.file_id != ectx.last_loc_file or ix.loc.line != ectx.last_loc_line or ix.loc.col != ectx.last_loc_col
+            .
                     pc_off = /instr/castWrap U32 (local_text.bytes.len () - ectx.func_start_off)
                     n_pl = ectx.pc_locs.len ()
 
@@ -814,7 +828,7 @@ public compileFuncWithPipeline = fun
                 clob_off = /instr/castWrap U32 (local_text.bytes.len () - ectx.func_start_off)
                 vls_c = ectx.var_locs.slice ()
 
-                if ix.op == .call or ix.op == .call_indirect.
+                if ix.op == .call or ix.op == .call_indirect or (bank_cfg.tls_is_call and ix.op == .tls_addr).
                     vci = local USize 0
 
                     while vci < vls_c.len.
@@ -1091,10 +1105,11 @@ public emitModuleWithPipeline = fun
     text_idx = local U32 0
     rodata_idx = local U32 0
     tls_index_sym = local U32 0xFFFFFFFF
+    tls_get_addr_sym = local U32 0xFFFFFFFF
     sym_to_obj = local (/mem/ArrayList R U32).empty
     defer sym_to_obj.deinit ()
 
-    prepareIntoObj R mod obj @sym_to_obj @text_idx @rodata_idx @tls_index_sym
+    prepareIntoObj R mod obj @sym_to_obj @text_idx @rodata_idx @tls_index_sym @tls_get_addr_sym
 
     cfis = local (/mem/ArrayList R eh/FuncCfi).empty
     defer cfis.deinit ()
@@ -1108,7 +1123,7 @@ public emitModuleWithPipeline = fun
 
     while fi < nf.
         fid = ids/FuncId.fromUSize fi
-        cf = local compileFuncWithPipeline R R mod sym_sl tls_index_sym fid verify_ir opt_level .none
+        cf = local compileFuncWithPipeline R R mod sym_sl tls_index_sym tls_get_addr_sym fid verify_ir opt_level .none
         defer cf.deinit ()
 
         unless ver/isOk cf.verify_res.
@@ -1239,6 +1254,7 @@ private EmitCtx = fun R: Region -> Type.
         .scr_fpr0: U8 = 14
         .scr_fpr1: U8 = 15
         .tls_index_sym: U32 = 0xFFFFFFFF
+        .tls_get_addr_sym: U32 = 0xFFFFFFFF
         .func_sym_idx: U32 = 0
         .func_start_off: USize = 0
         .callee_save_base: I32 = 8
@@ -1291,6 +1307,8 @@ private EmitCtx = fun R: Region -> Type.
             self.skip_inst.deinit ()
             self.fused_br_cmp.deinit ()
 
+;; Ergonomic helper accepting inline `x86/Instruction` literals across hundreds of emit sites.
+;; tess-lint: allow(large_value_param)
 private emitX86 = fun
     text: ptr $Rt (sec/ObjSection $R)
     ix: x86/Instruction
@@ -1821,33 +1839,50 @@ private emitTlsAddrTo = fun
 
         when dst_idx != 0.
             emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr64 dst_idx)) (rOp .rax))
+    else if ectx.is_pic.
+        ;; Linux ELF General Dynamic TLS (canonical 16-byte relaxable sequence; avoids `DF_STATIC_TLS`):
+        ;; `66 48 8d 3d 00 00 00 00` (`data16 lea sym@TLSGD(%rip), %rdi`, `R_X86_64_TLSGD`, addend -4)
+        ;; `66 66 48 e8 00 00 00 00` (`data16 data16 rex.W call __tls_get_addr@PLT`, `R_X86_64_PLT32`, addend -4)
+        text.bytes.append 0x66
+        emitX86 text (x86/Instruction.binary .lea (rOp .rdi) (mOp (x86/Mem.ripRel .none 0)))
+        gd_end = text.bytes.len ()
+
+        text.relocs.append sec/ObjReloc{
+            .offset = U64 (gd_end - 4)
+            .sym_idx = obj_sym
+            .addend = -4
+            .kind = .tlsgd
+        }
+
+        text.bytes.append 0x66
+        text.bytes.append 0x66
+        text.bytes.append 0x48
+        emitX86 text (x86/Instruction.unary .call (relOp 0))
+        call_end = text.bytes.len ()
+
+        text.relocs.append sec/ObjReloc{
+            .offset = U64 (call_end - 4)
+            .sym_idx = ectx.tls_get_addr_sym
+            .addend = -4
+            .kind = .plt32
+        }
+
+        when dst_idx != 0.
+            emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr64 dst_idx)) (rOp .rax))
     else
-        ;; `mov dst, qword ptr fs:[0]` reads the x86_64 Linux TLS thread pointer (`%fs:0`).
+        ;; Linux non-PIC Local-Exec TLS: `mov dst, fs:[0]` + `lea dst, [dst + sym@TPOFF]`.
         fs0 = x86/Mem{ .seg = .fs, .disp = 0, .size = .qword }
         emitX86 text (x86/Instruction.binary .mov (rOp (abi/gpr64 dst_idx)) (mOp fs0))
+        emitX86 text (x86/Instruction.binary .lea (rOp (abi/gpr64 dst_idx)) (mOp (x86/Mem.baseDisp .none (abi/gpr64 dst_idx) 0x12345678)))
+        end_off = text.bytes.len ()
+        sec/patchU32 (text.bytes.slice ()) (end_off - 4) 0
 
-        if ectx.is_pic.
-            emitX86 text (x86/Instruction.binary .add (rOp (abi/gpr64 dst_idx)) (mOp (x86/Mem.ripRel .qword 0)))
-            end_off = text.bytes.len ()
-
-            text.relocs.append sec/ObjReloc{
-                .offset = U64 (end_off - 4)
-                .sym_idx = obj_sym
-                .addend = -4
-                .kind = .gottpoff
-            }
-        else
-            ;; `lea dst, [dst + sym@TPOFF]` with 32-bit displacement placeholder.
-            emitX86 text (x86/Instruction.binary .lea (rOp (abi/gpr64 dst_idx)) (mOp (x86/Mem.baseDisp .none (abi/gpr64 dst_idx) 0x12345678)))
-            end_off = text.bytes.len ()
-            sec/patchU32 (text.bytes.slice ()) (end_off - 4) 0
-
-            text.relocs.append sec/ObjReloc{
-                .offset = U64 (end_off - 4)
-                .sym_idx = obj_sym
-                .addend = 0
-                .kind = .tpoff32
-            }
+        text.relocs.append sec/ObjReloc{
+            .offset = U64 (end_off - 4)
+            .sym_idx = obj_sym
+            .addend = 0
+            .kind = .tpoff32
+        }
 
 private emitIntOpReg = fun
     text: ptr $Rt (sec/ObjSection $R)

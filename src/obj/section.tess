@@ -45,6 +45,12 @@ public ObjRelocKind = enum [/attr/backing U8] {
     .macho_x64_tlv = 19
     .macho_arm64_tlvp_page21 = 20
     .macho_arm64_tlvp_pageoff12 = 21
+    ;; ELF dynamic TLS relocations (`x86_64` GD and `aarch64` TLSDESC)
+    .tlsgd = 22
+    .arm64_tlsdesc_adr_page21 = 23
+    .arm64_tlsdesc_ld64_lo12 = 24
+    .arm64_tlsdesc_add_lo12 = 25
+    .arm64_tlsdesc_call = 26
 }
 
 ;;; Object relocation referencing an `ObjSym` by index inside `ObjFile.syms`.

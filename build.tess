@@ -546,6 +546,8 @@ private runLint = fun ctx: ptr $R (/build/BuildCtx R) -> () with (/build/NativeB
     defer cmd.deinit ()
 
     cmd.arg "lint"
+    cmd.arg "-W"
+    cmd.arg "all"
     cmd.arg "-Werror"
     ctx.addStdlibFlag @cmd
     cmd.setCwd (ctx.rootDir ())

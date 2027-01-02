@@ -73,7 +73,7 @@ public RegBankConfig = struct {
     .arg_fpr_regs: array 8 U8 = [U8 0xFF] ** 8
     ;;; True on two-address ISAs (`x86_64`) where `res0` benefits from coalescing with `ix.a`.
     .two_address_alu: Bool = false
-    ;;; True on macOS where `tls_addr` invokes the dynamic loader TLV thunk (`_tlv_get_addr`).
+    ;;; True when `tls_addr` invokes a dynamic TLS resolver (`_tlv_get_addr` on macOS, `__tls_get_addr` / TLSDESC on Linux PIC).
     .tls_is_call: Bool = false
     ;;; True when callee-saved FPRs preserve all 128 bits across calls (Win64 `xmm6..xmm15`; false on AAPCS64 where only `d8..d15` are callee-saved).
     .v128_callee_saved: Bool = false

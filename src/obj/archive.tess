@@ -161,8 +161,11 @@ private extractElf64Syms = fun
                         st_shndx = rdU16Le bs (e + 6)
                         bind = st_info bshr 4
 
-                        when (bind == 1 or bind == 2) and st_shndx != 0.
-                            when appendCStrSlice bs (str_off + st_name) str_end pool is val sp.
+                        when
+                            bind == 1 or bind == 2
+                            st_shndx != 0
+                            appendCStrSlice bs (str_off + st_name) str_end pool is val sp
+                        .
                                 syms.append SymEntry{
                                     .name_start = sp.start
                                     .name_len = sp.len
@@ -223,8 +226,13 @@ private extractMachO64Syms = fun
                     ty_bits = n_type band 0x0E
                     is_def = ty_bits == 0x0E or (ty_bits == 0x00 and n_val != 0)
 
-                    when not is_stab and is_ext and is_def and n_strx < strsize.
-                        when appendCStrSlice bs (stroff + n_strx) str_end pool is val sp.
+                    when
+                        not is_stab
+                        is_ext
+                        is_def
+                        n_strx < strsize
+                        appendCStrSlice bs (stroff + n_strx) str_end pool is val sp
+                    .
                             syms.append SymEntry{
                                 .name_start = sp.start
                                 .name_len = sp.len
@@ -279,8 +287,11 @@ private extractCoff64Syms = fun
             if z0 == 0.
                 soff = USize (rdU32Le bs (e + 4))
 
-                when soff >= 4 and str_off + soff < str_end.
-                    when appendCStrSlice bs (str_off + soff) str_end pool is val sp.
+                when
+                    soff >= 4
+                    str_off + soff < str_end
+                    appendCStrSlice bs (str_off + soff) str_end pool is val sp
+                .
                         syms.append SymEntry{
                             .name_start = sp.start
                             .name_len = sp.len

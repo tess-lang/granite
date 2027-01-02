@@ -211,6 +211,8 @@ private rOp = fun r: x86/Register -> x86/Operand. x86/Operand{ .reg = r }
 private mOp = fun mem: x86/Mem -> x86/Operand. x86/Operand{ .mem = mem }
 private iOp = fun imm: I64 -> x86/Operand. x86/Operand{ .imm = imm }
 
+;; Ergonomic helper accepting inline `x86/Instruction` literals across ABI lowering sites.
+;; tess-lint: allow(large_value_param)
 private emitX86 = fun
     text: ptr $Rt (sec/ObjSection $R)
     ix: x86/Instruction

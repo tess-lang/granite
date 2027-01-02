@@ -165,3 +165,72 @@ test coff64_init_array_section = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/E
 
         t/expect. cout.isOk ()
         t/expect. /str/contains (cout.obj_bytes.slice ()) ".CRT$XCU"
+
+test linux_pic_dynamic_tls_x64_and_a64 = fun -> () with [/mem/ReadWrite 'Shared, /ctrl/Err].
+    withHeap fun.
+        ;; Linux x86_64 PIC must emit General Dynamic (`R_X86_64_TLSGD` + `call __tls_get_addr@PLT`),
+        ;; never Initial-Exec (`R_X86_64_GOTTPOFF`), so shared libraries have no `DF_STATIC_TLS`.
+        do
+            target = tgt/Target{ .arch = .x86_64, .os = .linux, .code_model = .pic }
+            mod = local (m/Module 'Shared).init target
+            defer mod.deinit ()
+
+            _ = mod.addDataZero "pic_tls_buf" .export true 8 512
+            tls_sym = mod.declareSymbol "pic_tls_buf" .data .export true
+            fid = mod.addFunc "read_pic_tls" .export .sysv_x64
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder 'Shared).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            e = b.createBlock ()
+            pdelta = b.addBlockParam e .i64
+            b.switchTo e
+            tp = b.tlsAddr tls_sym
+            cur = b.load .i64 tp 0 8
+            nxt = b.binary .add .i64 cur pdelta
+            _ = b.store tp nxt 0 8
+            _ = b.ret nxt
+            cout = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
+            defer cout.deinit ()
+
+            t/expect. cout.isOk ()
+            bs = cout.obj_bytes.slice ()
+            t/expect. /str/contains bs ".tbss"
+            t/expect. /str/contains bs "__tls_get_addr"
+
+            ;; Also verify disassembly decodes the 16-byte padded GD sequence cleanly.
+            dis = cout.disasm.slice ()
+            t/expect. /str/contains dis "lea"
+            t/expect. /str/contains dis "call"
+
+        ;; Linux AArch64 PIC must emit TLSDESC (`adrp x0; ldr x1, [x0]; add x0, x0, #0; blr x1; mrs; add`).
+        do
+            target = tgt/Target{ .arch = .aarch64, .os = .linux, .code_model = .pic }
+            mod = local (m/Module 'Shared).init target
+            defer mod.deinit ()
+
+            _ = mod.addDataZero "pic_tls_buf_a64" .export true 8 512
+            tls_sym = mod.declareSymbol "pic_tls_buf_a64" .data .export true
+            fid = mod.addFunc "read_pic_tls_a64" .export .aapcs64
+            fp = mod.getFuncPtr fid
+            b = local (bld/FuncBuilder 'Shared).init fp
+            b.addAbiParam tgt/AbiParam{ .ty = .i64 }
+            b.setAbiRet tgt/AbiParam{ .ty = .i64 }
+            e = b.createBlock ()
+            pdelta = b.addBlockParam e .i64
+            b.switchTo e
+            tp = b.tlsAddr tls_sym
+            cur = b.load .i64 tp 0 8
+            nxt = b.binary .add .i64 cur pdelta
+            _ = b.store tp nxt 0 8
+            _ = b.ret nxt
+            cout = local comp/compileModule 'Shared @mod comp/CompileOptions{ .opt_level = .full, .verify_ir = true, .emit_disasm = true }
+            defer cout.deinit ()
+
+            t/expect. cout.isOk ()
+            bs = cout.obj_bytes.slice ()
+            t/expect. /str/contains bs ".tbss"
+            dis = cout.disasm.slice ()
+            t/expect. /str/contains dis "adrp"
+            t/expect. /str/contains dis "blr"
+            t/expect. /str/contains dis "tpidr_el0"

@@ -79,7 +79,7 @@ public prepareModule = fun
             return res
 
     match mod.target.arch.
-        .x86_64 => x86_emit/prepareIntoObj R mod @res.prep.obj @res.prep.sym_to_obj @res.prep.text_idx @res.prep.rodata_idx @res.prep.tls_index_sym
+        .x86_64 => x86_emit/prepareIntoObj R mod @res.prep.obj @res.prep.sym_to_obj @res.prep.text_idx @res.prep.rodata_idx @res.prep.tls_index_sym @res.prep.tls_get_addr_sym
         .aarch64 => a64_emit/prepareIntoObj R mod @res.prep.obj @res.prep.sym_to_obj @res.prep.text_idx @res.prep.rodata_idx
 
     res
@@ -109,7 +109,7 @@ public compileFuncAt = fun
     sym_sl = prep.sym_to_obj.slice ()
 
     match mod.target.arch.
-        .x86_64 => x86_emit/compileFuncWithPipeline R Rs mod sym_sl prep.tls_index_sym fid opts.verify_ir opts.opt_level opts.debug_info
+        .x86_64 => x86_emit/compileFuncWithPipeline R Rs mod sym_sl prep.tls_index_sym prep.tls_get_addr_sym fid opts.verify_ir opts.opt_level opts.debug_info
         .aarch64 => a64_emit/compileFuncWithPipeline R Rs mod sym_sl fid opts.verify_ir opts.opt_level opts.debug_info
 
 ;;; Stage 3 of staged compilation: checks verification results and merges `compiled[0..nf-1]` into
